@@ -11,6 +11,9 @@ import * as customers from "./customers.js";
 import { reverseGeocode, searchAddresses } from "./geocode.js";
 import { verifySecret } from "./util.js";
 import { monthlyReport } from "./reports.js";
+import fs from "node:fs";
+import { validateArchive, PENDING_RESTORE } from "./restore.js";
+import { dataDir } from "./db.js";
 import { hasValidBackupToken, startNightlyBackups, streamBackup } from "./backup.js";
 
 function fileBuffer(body) {
@@ -140,6 +143,54 @@ app.get("/api/admin/backup", (req, res, next) => {
   streamBackup(res).catch((err) => {
     if (res.headersSent) return;
     next(err);
+  });
+});
+
+// Authenticated restore upload. The body is the raw .tar.gz from the backup download. It is checked completely
+// first (paths, integrity, tables), parked on the disk, and applied at the next start (the app restarts itself
+// a moment after answering). On Render the service restarts automatically. After a restore, ADMIN_PASSWORD (if set)
+// becomes the admin password again and every sign-in session is ended.
+app.post("/api/admin/restore", (req, res, next) => {
+  if (hasValidBackupToken(req)) return next();
+  return requireAdmin(req, res, next);
+}, (req, res, next) => {
+  const maxBytes = (Number(process.env.RESTORE_MAX_MB) || 200) * 1024 * 1024;
+  if (Number(req.headers["content-length"] || 0) > maxBytes) {
+    req.resume();
+    return res.status(413).json({ error: `That file is over the ${Math.round(maxBytes / 1048576)} MB limit.` });
+  }
+  fs.mkdirSync(dataDir, { recursive: true });
+  const tmp = path.join(dataDir, `.upload-${randomBytes(6).toString("hex")}.tar.gz`);
+  const out = fs.createWriteStream(tmp);
+  let size = 0;
+  let aborted = false;
+  const drop = () => fs.rmSync(tmp, { force: true });
+  req.on("data", (chunk) => {
+    size += chunk.length;
+    if (size > maxBytes && !aborted) {
+      aborted = true;
+      req.unpipe(out);
+      out.destroy();
+      drop();
+      res.status(413).json({ error: `That file is over the ${Math.round(maxBytes / 1048576)} MB limit.` });
+      req.resume();
+    }
+  });
+  req.pipe(out);
+  out.on("error", (err) => { drop(); if (!aborted) next(err); });
+  out.on("finish", () => {
+    if (aborted) return;
+    if (!size) { drop(); return res.status(400).json({ error: "No file was sent. Send the .tar.gz backup as the request body." }); }
+    let counts;
+    try {
+      counts = validateArchive(tmp, dataDir);
+      fs.renameSync(tmp, path.join(dataDir, PENDING_RESTORE));
+    } catch (err) {
+      drop();
+      return res.status(err.status || 500).json({ error: err.status ? err.message : "Could not check that backup." });
+    }
+    res.status(202).json({ ok: true, restarting: true, found: counts, message: "Backup accepted. The app is restarting to apply it. Sign in again in a minute." });
+    res.on("finish", () => setTimeout(() => process.exit(0), 400));
   });
 });
 

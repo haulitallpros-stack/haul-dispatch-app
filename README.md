@@ -59,6 +59,15 @@ curl -fsS -H "Authorization: Bearer $BACKUP_TOKEN" -o "haul-$(date +%F).tar.gz" 
 
 Optional on-disk snapshots: set `BACKUP_NIGHTLY=1` and the app writes `data/backups/haul-YYYY-MM-DD.db` once a night after 2 a.m. Pacific (`BACKUP_HOUR` changes the hour) and keeps the newest 7 (`BACKUP_KEEP`). These are database-only and live on the same disk, so they protect against a bad edit, not a lost disk. Keep off-site copies too.
 
+### Restore by upload (no SSH needed)
+
+`POST /api/admin/restore` takes the backup `.tar.gz` as the raw request body. It needs an admin sign-in or `Authorization: Bearer <BACKUP_TOKEN>`.
+It refuses anything over `RESTORE_MAX_MB` (default 200), links, odd file names and databases that fail the integrity check. If all is well it answers 202, parks the file on the disk, and the app restarts itself (Render brings it back automatically; elsewhere start it again). The next start swaps the data in (old data stays in `pre-restore-<time>/`), ends every restored sign-in session, and if `ADMIN_PASSWORD` is set makes it the admin password again, so the old login from the source machine never carries over.
+
+```
+curl -sS -X POST --data-binary @haul-backup.tar.gz -H "Content-Type: application/gzip" -H "Authorization: Bearer $BACKUP_TOKEN" https://YOUR-SERVICE.onrender.com/api/admin/restore
+```
+
 ### Restore from a backup
 
 Every restore moves the current data aside to `pre-restore-<time>/` inside the data folder first, and refuses an archive that is not a valid backup. Nothing is deleted.

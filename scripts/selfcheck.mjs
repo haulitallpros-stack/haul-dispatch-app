@@ -11,7 +11,7 @@ const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "haul-check-"));
 const child = spawn(process.execPath, ["server/index.js"], {
   cwd: root,
-  env: { ...process.env, DATA_DIR: dir, PORT: "0", GEOCODE_DISABLED: "1", NODE_ENV: "test", BACKUP_TOKEN: "selfcheck-backup-token-1234" },
+  env: { ...process.env, DATA_DIR: dir, PORT: "0", GEOCODE_DISABLED: "1", NODE_ENV: "test", BACKUP_TOKEN: "selfcheck-backup-token-1234", RESTORE_MAX_MB: "1" },
   stdio: ["ignore", "pipe", "pipe"],
 });
 
@@ -549,6 +549,65 @@ try {
   })();
   assert(sessionRes.status === 200 && (await sessionRes.arrayBuffer()).byteLength > 1000, "admin session downloads a backup");
   rawDb.close();
+  // ---------- go-live: authenticated restore upload ----------
+  const upload = (pathname, headers, body, port0 = port) => fetch(`http://127.0.0.1:${port0}${pathname}`, { method: "POST", headers, body });
+  const tokenHdr = { Authorization: "Bearer selfcheck-backup-token-1234", "Content-Type": "application/gzip" };
+  assert((await upload("/api/admin/restore", { "Content-Type": "application/gzip" }, archive)).status === 401, "restore needs a login");
+  assert((await upload("/api/admin/restore", { Authorization: "Bearer nope", "Content-Type": "application/gzip" }, archive)).status === 401, "restore rejects a wrong token");
+  let driverRestore = 0;
+  try { await maria("/api/admin/restore", { method: "POST" }); } catch (err) { driverRestore = err.status; }
+  assert(driverRestore === 403, "drivers cannot restore");
+  assert((await upload("/api/admin/restore", tokenHdr, Buffer.from("this is not a backup"))).status === 400, "garbage upload refused");
+  assert((await upload("/api/admin/restore", tokenHdr, Buffer.alloc(2 * 1024 * 1024, 1))).status === 413, "oversize upload refused");
+  assert((await upload("/api/admin/restore", tokenHdr, Buffer.alloc(0))).status === 400, "empty upload refused");
+  const rs_evil = fs.mkdtempSync(path.join(os.tmpdir(), "haul-rs_evil-"));
+  fs.copyFileSync(path.join(restoreDir, "haul.db"), path.join(rs_evil, "haul.db"));
+  fs.symlinkSync("/etc/passwd", path.join(rs_evil, "uploads-link"));
+  spawnSync("tar", ["-czf", path.join(rs_evil, "rs_evil.tar.gz"), "-C", rs_evil, "haul.db", "uploads-link"]);
+  assert((await upload("/api/admin/restore", tokenHdr, fs.readFileSync(path.join(rs_evil, "rs_evil.tar.gz")))).status === 400, "archive with a link or stray file refused");
+  const rs_traversal = fs.mkdtempSync(path.join(os.tmpdir(), "haul-trav-"));
+  fs.mkdirSync(path.join(rs_traversal, "x"));
+  fs.copyFileSync(path.join(restoreDir, "haul.db"), path.join(rs_traversal, "haul.db"));
+  spawnSync("tar", ["-czf", path.join(rs_traversal, "t.tar.gz"), "-C", rs_traversal, "--transform=s,^haul.db,../haul.db,", "haul.db"]);
+  assert((await upload("/api/admin/restore", tokenHdr, fs.readFileSync(path.join(rs_traversal, "t.tar.gz")))).status === 400, "archive with .. paths refused");
+  assert(!fs.existsSync(path.join(dir, "restore-pending.tar.gz")), "a refused upload leaves nothing pending");
+
+  // Full cycle on a separate production-mode server: upload, it restarts itself, the next start applies it.
+  const rs_prodDir = fs.mkdtempSync(path.join(os.tmpdir(), "haul-prod-"));
+  const rs_prodEnv = { ...process.env, DATA_DIR: rs_prodDir, PORT: "0", GEOCODE_DISABLED: "1", ADMIN_PASSWORD: "Render-Test-Pass-42", BACKUP_TOKEN: "selfcheck-backup-token-1234" };
+  delete rs_prodEnv.NODE_ENV;
+  const rs_boot = (env) => new Promise((resolve, reject) => {
+    const proc = spawn(process.execPath, ["server/start.js"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    let started = false;
+    const exited = new Promise((done) => proc.on("exit", (code) => { done(code); if (!started) reject(new Error(`prod server exited ${code}: ${out}`)); }));
+    const timer = setTimeout(() => { proc.kill(); reject(new Error("prod server did not start: " + out)); }, 20000);
+    const onData = (buf) => { out += buf; const m = out.match(/LISTENING (\d+)/); if (m && !started) { started = true; clearTimeout(timer); resolve({ proc, exited, port: m[1], log: () => out }); } };
+    proc.stdout.on("data", onData);
+    proc.stderr.on("data", (b) => { out += b; });
+  });
+  const rs_first = await rs_boot(rs_prodEnv);
+  const rs_firstBefore = rs_first.exited;
+  const rs_upRes = await upload("/api/admin/restore", tokenHdr, archive, rs_first.port);
+  const rs_upBody = await rs_upRes.json();
+  assert(rs_upRes.status === 202 && rs_upBody.found.jobs === liveJobs, `valid restore accepted ${JSON.stringify(rs_upBody)}`);
+  assert((await rs_firstBefore) === 0, "the app restarts itself after accepting a restore");
+  assert(fs.existsSync(path.join(rs_prodDir, "restore-pending.tar.gz")), "restore is parked until the next start");
+  const rs_second = await rs_boot(rs_prodEnv);
+  assert(/RESTORED uploaded backup/.test(rs_second.log()), "next start applies the restore");
+  assert(!fs.existsSync(path.join(rs_prodDir, "restore-pending.tar.gz")), "pending file consumed");
+  assert(fs.readdirSync(rs_prodDir).some((n) => n.startsWith("pre-restore-")), "old data kept aside");
+  const rs_login = (pw, port0) => fetch(`http://127.0.0.1:${port0}/api/auth/login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username: "admin", password: pw }) });
+  assert((await rs_login("dispatch", rs_second.port)).status === 401, "the restored database's old admin password does not survive");
+  const rs_newLogin = await rs_login("Render-Test-Pass-42", rs_second.port);
+  assert(rs_newLogin.status === 200, "ADMIN_PASSWORD becomes the admin password after a restore");
+  rs_second.proc.kill();
+  await rs_second.exited;
+  const rs_prodDb = new DatabaseSync(path.join(rs_prodDir, "haul.db"), { readOnly: true });
+  assert(rs_prodDb.prepare("SELECT COUNT(*) AS n FROM jobs").get().n === liveJobs, "restored jobs are present");
+  assert(rs_prodDb.prepare("SELECT COUNT(*) AS n FROM sessions").get().n <= 1, "restored sign-in sessions were ended");
+  rs_prodDb.close();
+
   // With BACKUP_TOKEN unset, a bearer header must not open the endpoint.
   const noTokenDir = fs.mkdtempSync(path.join(os.tmpdir(), "haul-notoken-"));
   const env2 = { ...process.env, DATA_DIR: noTokenDir, PORT: "0", GEOCODE_DISABLED: "1", NODE_ENV: "test" };
