@@ -6,6 +6,7 @@ import { Gallery, Uploader } from "../components/Gallery.jsx";
 import { DvirForm } from "../components/Dvir.jsx";
 import NavigateButton from "../components/NavigateButton.jsx";
 import LocationSheet from "../components/LocationSheet.jsx";
+import { CancelDialog } from "../components/CancelDelete.jsx";
 import { byNumber, statusLabel } from "../model.js";
 
 export default function DriverDay({ user, onLogout }) {
@@ -20,6 +21,7 @@ export default function DriverDay({ user, onLogout }) {
   const [queuedPretrip, setQueuedPretrip] = useState(false);
   const [queuedOos, setQueuedOos] = useState([]);
   const [showPretrip, setShowPretrip] = useState(false);
+  const [canceling, setCanceling] = useState(null);
 
   async function refresh() {
     let body0 = null;
@@ -166,6 +168,9 @@ export default function DriverDay({ user, onLogout }) {
                   {job.status !== "done" ? <button className="btn green" type="button" disabled={job.jobType !== "junk" && !proofs[job.id]} onClick={() => job.jobType === "junk" ? write(`/api/jobs/${job.id}`, "PATCH", { status: "done" }).catch((e) => setError(e.message)) : setConfirm(job)}>Mark done</button> : null}
                 </div>
               )}
+              {cleared && job.status !== "done" ? (
+                <button className="btn secondary driver-cancel" type="button" onClick={() => setCanceling(job)}>Cancel load</button>
+              ) : null}
               <Notes job={job} onSave={(driverNotes) => write(`/api/jobs/${job.id}`, "PATCH", { driverNotes })} />
               <Uploader camera kind="photo" jobId={job.id} dumpsterId={job.dumpsterId} facilities={data.facilities} onDone={refresh} />
               {job.jobType !== "dropoff" ? <Uploader camera kind="weight_ticket" jobId={job.id} facilities={data.facilities} onDone={refresh} /> : null}
@@ -200,6 +205,18 @@ export default function DriverDay({ user, onLogout }) {
             return result;
           }}
           onClose={() => setLocating(null)}
+        />
+      ) : null}
+      {canceling ? (
+        <CancelDialog
+          job={canceling}
+          onClose={() => setCanceling(null)}
+          onDone={async (result) => {
+            setCanceling(null);
+            setData((cur) => (cur ? { ...cur, jobs: cur.jobs.filter((j) => j.id !== canceling.id) } : cur));
+            if (result?.queued) setSyncNote("Cancel saved on this phone. It will sync when the signal comes back.");
+            else if (result?.warning) setSyncNote(result.warning);
+          }}
         />
       ) : null}
       {confirm ? <ConfirmCan job={confirm} cans={data.dumpsters || []} onClose={() => setConfirm(null)} onConfirm={async (number) => {

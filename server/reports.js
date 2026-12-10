@@ -28,7 +28,7 @@ export function monthlyReport(monthInput) {
   const hi = `${addDays(next, 1)}T00:00:00.000Z`;
 
   const facilityName = new Map(db.prepare("SELECT id, name FROM facilities").all().map((f) => [f.id, f.name]));
-  const jobsById = new Map(db.prepare("SELECT id, customer_id, customer_name, job_type, facility_id FROM jobs").all().map((j) => [j.id, j]));
+  const jobsById = new Map(db.prepare("SELECT id, customer_id, customer_name, job_type, facility_id, status FROM jobs").all().map((j) => [j.id, j]));
 
   // ----- dump events: one per dump trip, or per ticketed job, merged so nothing is counted twice -----
   const events = new Map();
@@ -56,7 +56,8 @@ export function monthlyReport(monthInput) {
     ev.fee += Number(a.ticket_fee) || 0;
     ev.tickets += 1;
   }
-  const monthEvents = [...events.values()].filter((ev) => inMonth(ev.date, start, next));
+  // A canceled load is left out of every total.
+  const monthEvents = [...events.values()].filter((ev) => inMonth(ev.date, start, next) && !(ev.jobId && jobsById.get(ev.jobId)?.status === "cancelled"));
   for (const ev of monthEvents) {
     ev.tons = ev.hasLb ? ev.ticketLb / 2000 : ev.tripTons;
     if (!ev.facilityId && ev.jobId) ev.facilityId = jobsById.get(ev.jobId)?.facility_id || null;

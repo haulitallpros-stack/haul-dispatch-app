@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { api } from "./api.js";
+import { OfficeSync } from "./officeSync.jsx";
 
 const YardContext = createContext(null);
 export function useYard() {
@@ -47,6 +48,7 @@ export function YardProvider({ children }) {
   return (
     <YardContext.Provider value={{ data, error, date: date || data?.date || "", setDate, reload: () => load(dateRef.current), live, notify }}>
       {children}
+      <OfficeSync />
       {toast ? <div className="banner" role="status" style={{ position: "fixed", bottom: 16, left: 16, right: 16, zIndex: 70 }}>{toast}</div> : null}
     </YardContext.Provider>
   );

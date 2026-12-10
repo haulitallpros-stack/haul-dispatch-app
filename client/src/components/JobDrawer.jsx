@@ -5,6 +5,7 @@ import { useYard } from "../yard.jsx";
 import { Drawer, Field } from "./Shell.jsx";
 import { Gallery, Uploader } from "./Gallery.jsx";
 import NavigateButton from "./NavigateButton.jsx";
+import { CanceledBadge, LoadActions } from "./CancelDelete.jsx";
 
 const empty = (date) => ({
   customerName: "", customerPhone: "", address: "", jobType: "dropoff", sizeId: "", dumpsterId: "",
@@ -123,6 +124,13 @@ export default function JobDrawer({ job, defaultDate, onClose }) {
         {job ? <Field label="Status"><select value={form.status} onChange={set("status")}><option value="scheduled">Scheduled</option><option value="en_route">En route</option><option value="done">Done</option><option value="cancelled">Cancelled</option></select></Field> : null}
         <Field label="Notes"><textarea value={form.notes || ""} onChange={set("notes")} /></Field>
         <button className="btn" disabled={busy} type="submit">{busy ? "Saving…" : "Save job"}</button>
+        {job ? (
+          <div className="drawer-load-actions">
+            {job.status === "cancelled" ? <CanceledBadge job={job} tz={data.company?.tz} /> : null}
+            <LoadActions job={job} refresh={reload} notify={notify} compact={false} onChanged={() => onClose()} />
+          </div>
+        ) : null}
+        {job?.status === "cancelled" && job.cancelReason ? <p className="muted">Cancel reason: {job.cancelReason}{job.cancelledBy ? ` (by ${job.cancelledBy})` : ""}</p> : null}
         {job?.requestToken ? <p>Customer link (copy and send it yourself): {window.location.origin}/r/{job.requestToken}</p> : null}
       </form>
       {job ? (

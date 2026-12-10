@@ -3,6 +3,7 @@ import { api } from "../api.js";
 import { formatStamp, jobLabel } from "../model.js";
 import { Drawer } from "./Shell.jsx";
 import { Gallery } from "./Gallery.jsx";
+import { CanceledBadge } from "./CancelDelete.jsx";
 
 function statusText(s) {
   return { scheduled: "Scheduled", en_route: "En route", done: "Done", cancelled: "Cancelled" }[s] || s;
@@ -49,7 +50,7 @@ export default function CustomerHistory({ customer, onClose, onOpenJob }) {
               const photos = job.attachments.filter((a) => a.kind !== "weight_ticket");
               return (
                 <article key={job.id} className="can hist-job">
-                  <div className="row-actions"><span className={`chip ${job.jobType}`}>{jobLabel(job.jobType)}</span><span className="chip">{statusText(job.status)}</span></div>
+                  <div className="row-actions"><span className={`chip ${job.jobType}`}>{jobLabel(job.jobType)}</span>{job.status === "cancelled" ? <CanceledBadge job={job} /> : <span className="chip">{statusText(job.status)}</span>}</div>
                   <strong>{job.scheduledDate}</strong>
                   <div>{job.address}</div>
                   <div className="can-no">{job.dumpsterNumber ? `Can ${job.dumpsterNumber}` : "No can"}{job.driverName ? ` · ${job.driverName}` : " · Unassigned"}</div>

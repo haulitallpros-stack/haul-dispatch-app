@@ -517,7 +517,7 @@ th { font-weight: 600; color: var(--muted); font-size: 14px; }
 .can-chip { display: inline-flex; align-items: center; border-radius: 8px; padding: 3px 10px; font-weight: 600; font-size: 14px; background: #ffffff; border: 1px solid var(--line-strong); color: var(--ink); }
 .can-chip.tbd { border-style: dashed; color: var(--muted); font-weight: 500; }
 .assign { width: 100%; min-height: 46px; border: 1px solid var(--line-strong); border-radius: 12px; background: #ffffff; padding: 0 10px; margin-top: 10px; font-family: inherit; font-size: 15px; }
-.stop-foot { display: flex; align-items: center; justify-content: space-between; margin-top: 6px; }
+.stop-foot { display: flex; align-items: center; justify-content: space-between; margin-top: 6px; gap: 6px; flex-wrap: wrap; }
 .more-btn { appearance: none; min-height: 44px; padding: 0 4px; border: 0; background: transparent; color: var(--ink); font-weight: 600; font-size: 14px; cursor: pointer; font-family: inherit; }
 .move-btns { display: flex; gap: 6px; }
 .stop-extra { border-top: 1px solid var(--line); margin-top: 6px; padding-top: 10px; display: grid; gap: 6px; font-size: 14.5px; }
@@ -655,4 +655,31 @@ th { font-weight: 600; color: var(--muted); font-size: 14px; }
   .header-search { order: 2; flex: 1 1 200px; max-width: 320px; padding-bottom: 10px; margin-bottom: 0; }
   .bell { order: 2; padding-bottom: 10px; }
   .userchip { padding-bottom: 10px; }
+}
+
+/* ---------- Cancel / delete loads ---------- */
+.cd-back { position: fixed; inset: 0; background: rgba(35, 31, 32, 0.5); z-index: 90; display: flex; align-items: center; justify-content: center; padding: 16px; }
+.cd-modal { background: var(--bg); color: inherit; width: min(440px, 100%); max-height: calc(100vh - 32px); overflow: auto; border-radius: 16px; padding: 20px 18px; box-shadow: 0 20px 50px rgba(0,0,0,.3); }
+.cd-modal h2 { margin: 0 0 10px; font-family: var(--display); font-size: 32px; }
+.cd-actions { display: flex; gap: 10px; justify-content: flex-end; flex-wrap: wrap; margin-top: 16px; }
+.cd-actions .btn { min-height: 46px; flex: 1 1 140px; }
+.warn-note { background: var(--amber-bg); color: var(--amber-ink); border-radius: 10px; padding: 10px 12px; }
+.btn.danger { background: var(--red); color: #fff; border-color: var(--red); }
+.load-actions { display: inline-flex; gap: 6px; align-items: center; flex-wrap: nowrap; }
+.load-actions .btn { min-height: 40px; }
+.load-actions.wide { display: flex; margin-top: 12px; }
+.load-actions.wide .btn { flex: 1 1 0; min-height: 48px; }
+.cancel-btn { background: #fff; color: var(--red); border: 1.5px solid var(--red); }
+.delete-btn { background: transparent; color: var(--muted); border: 1.5px solid var(--line, #d8d2d4); }
+.chip.cancelled-badge { background: var(--red-bg); color: var(--red); font-weight: 700; }
+.drawer-load-actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line, #e5e0e2); }
+.canceled-list { margin: 18px 0; border: 1px dashed var(--red); border-radius: 12px; padding: 8px 14px; }
+.canceled-list summary { cursor: pointer; font-weight: 600; color: var(--red); min-height: 36px; display: flex; align-items: center; }
+.canceled-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 8px 0; border-top: 1px solid var(--line, #eee); flex-wrap: wrap; }
+.driver-cancel { margin-top: 10px; }
+.offline-note { position: fixed; left: 12px; bottom: 12px; z-index: 60; background: var(--charcoal); color: #fff; border-radius: 999px; padding: 6px 14px; font-size: 13px; }
+@media (max-width: 480px) {
+  .cd-back { align-items: flex-end; padding: 0; }
+  .cd-modal { border-radius: 18px 18px 0 0; width: 100%; }
+  .cd-actions .btn { flex-basis: 100%; }
 }

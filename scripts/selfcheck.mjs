@@ -624,6 +624,79 @@ try {
   assert(open.status === 401 && emptyBearer.status === 401, "bearer auth is off when BACKUP_TOKEN is unset");
   assert((await rawFetch("/api/health")).status === 200, "health check");
 
+  // ---------- cancel / delete loads ----------
+  {
+    const rawDb = new DatabaseSync(path.join(dir, "haul.db"));
+    const st = await admin("/api/state");
+    const size = st.sizes.find((x) => x.active);
+    const cans = st.dumpsters.filter((c) => !c.retired && c.sizeId === size.id && c.status === "in_yard");
+    const mk = async (extra = {}) => (await admin("/api/jobs", { method: "POST", body: { customerName: "Cancel Test Co", address: "5 Cancel Rd, Puyallup, WA", jobType: "dropoff", sizeId: size.id, scheduledDate: st.today, ...extra } })).job;
+    const j1 = await mk({ dumpsterId: cans[0].id });
+    const lookBefore = (await admin("/api/state")).availability[0].sizes.find((x) => x.sizeId === size.id).free;
+    const c1 = await admin(`/api/jobs/${j1.id}/cancel`, { method: "POST", body: { reason: "Customer called it off" } });
+    assert(c1.job.status === "cancelled" && c1.job.cancelReason === "Customer called it off" && c1.job.cancelledAt, "cancel marks the load canceled and keeps the reason");
+    assert(!c1.job.dumpsterId && c1.released.includes(cans[0].number), "cancel releases the suggested can");
+    const lookAfter = (await admin("/api/state")).availability[0].sizes.find((x) => x.sizeId === size.id).free;
+    assert(lookAfter === lookBefore + 1, "canceled load leaves the look-ahead");
+    const again = await admin(`/api/jobs/${j1.id}/cancel`, { method: "POST", body: {} });
+    assert(again.job.status === "cancelled", "cancel is idempotent (offline replay)");
+    const r1 = await admin(`/api/jobs/${j1.id}/restore`, { method: "POST", body: {} });
+    assert(r1.job.status === "scheduled" && r1.job.dumpsterId === cans[0].id && !r1.job.cancelledAt, "undo restores status and the released can");
+
+    // Finished load: cans are not moved, a warning is returned.
+    const j2 = await mk({ dumpsterId: cans[1].id });
+    await admin(`/api/jobs/${j2.id}`, { method: "PATCH", body: { status: "done" } });
+    const canBefore = (await admin("/api/state")).dumpsters.find((c) => c.id === cans[1].id).status;
+    const c2 = await admin(`/api/jobs/${j2.id}/cancel`, { method: "POST", body: {} });
+    const canAfter = (await admin("/api/state")).dumpsters.find((c) => c.id === cans[1].id).status;
+    assert(c2.job.status === "cancelled" && /already finished/.test(c2.warning || "") && canBefore === canAfter && c2.job.dumpsterId === cans[1].id, "canceling a finished load warns and does not move cans");
+    const r2 = await admin(`/api/jobs/${j2.id}/restore`, { method: "POST", body: {} });
+    assert(r2.job.status === "done", "undo of a finished load returns it to done");
+
+    // Driver rules
+    let dstat = 0;
+    try { await maria(`/api/jobs/${j1.id}/cancel`, { method: "POST", body: {} }); } catch (err) { dstat = err.status; }
+    assert(dstat === 403, "driver cannot cancel someone else's stop");
+    dstat = 0;
+    try { await maria(`/api/jobs/${j1.id}`, { method: "DELETE" }); } catch (err) { dstat = err.status; }
+    assert(dstat === 403, "driver cannot delete a load");
+    dstat = 0;
+    try { await maria(`/api/jobs/${j1.id}/restore`, { method: "POST", body: {} }); } catch (err) { dstat = err.status; }
+    assert(dstat === 403, "driver cannot undo a cancel");
+    assert((await fetch(base + `/api/jobs/${j1.id}/cancel`, { method: "POST" })).status === 401, "cancel needs a login");
+
+    // Report excludes canceled loads
+    const month = st.today.slice(0, 7);
+    const repBefore = (await admin(`/api/reports/monthly?month=${month}`)).report.totals.jobs;
+    const j3 = await mk({ dumpsterId: cans[2] ? cans[2].id : null });
+    await admin(`/api/jobs/${j3.id}`, { method: "PATCH", body: { status: "done" } });
+    const repDone = (await admin(`/api/reports/monthly?month=${month}`)).report.totals.jobs;
+    assert(repDone === repBefore + 1, "finished load counts in the report");
+    await admin(`/api/jobs/${j3.id}/cancel`, { method: "POST", body: {} });
+    assert((await admin(`/api/reports/monthly?month=${month}`)).report.totals.jobs === repBefore, "canceled load is left out of report totals");
+
+    // Delete
+    const j4 = await mk();
+    const del = await admin(`/api/jobs/${j4.id}`, { method: "DELETE" });
+    assert(del.deleted === true, "office deletes a plain load");
+    let gone = 0;
+    try { await admin(`/api/jobs/${j4.id}`); } catch (err) { gone = err.status; }
+    assert(gone === 404, "deleted load is gone");
+    assert((await admin(`/api/jobs/${j4.id}`, { method: "DELETE" })).alreadyGone === true, "delete replay is harmless");
+
+    const j5 = await mk();
+    await admin("/api/attachments", { method: "POST", body: { kind: "weight_ticket", jobId: j5.id, file: tinyPng, ticketNumber: "T-77" } });
+    const info = await admin(`/api/jobs/${j5.id}/delete-info`);
+    assert(info.records.tickets === 1, "delete-info counts tickets");
+    let blocked = null;
+    try { await admin(`/api/jobs/${j5.id}`, { method: "DELETE", body: {} }); } catch (err) { blocked = err; }
+    assert(blocked && blocked.status === 409 && blocked.data.needsConfirm, "delete with a ticket needs a second confirm");
+    assert((await admin(`/api/jobs/${j5.id}`)).job.id === j5.id, "blocked delete keeps the load");
+    const forced = await admin(`/api/jobs/${j5.id}`, { method: "DELETE", body: { confirmRecords: true } });
+    assert(forced.deleted && forced.keptRecords.tickets === 1, "confirmed delete removes the load");
+    assert(rawDb.prepare("SELECT COUNT(*) AS n FROM attachments WHERE ticket_number = 'T-77' AND job_id IS NULL").get().n === 1, "the ticket itself is kept, unlinked");
+  }
+
   console.log("selfcheck ok");
 } catch (err) {
   console.error(err);

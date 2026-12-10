@@ -382,6 +382,12 @@ app.patch("/api/jobs/:id", requireUser, asyncRoute(async (req, res) => {
   res.json(await store.updateJob(req.params.id, req.body || {}, req.user));
 }));
 
+// Cancel keeps the load in history with a "Canceled" badge. Restore (Undo) is office only.
+app.post("/api/jobs/:id/cancel", requireUser, (req, res) => res.json(store.cancelJob(req.params.id, req.body || {}, req.user)));
+app.post("/api/jobs/:id/restore", requireAdmin, (req, res) => res.json(store.restoreJob(req.params.id, req.user)));
+app.get("/api/jobs/:id/delete-info", requireAdmin, (req, res) => res.json(store.jobDeleteInfo(req.params.id)));
+app.delete("/api/jobs/:id", requireAdmin, (req, res) => res.json(store.deleteJob(req.params.id, req.body || {}, req.user)));
+
 app.get("/api/dump-trips", requireUser, (_req, res) => res.json({ trips: store.listDumpTrips() }));
 app.get("/api/dump-trips/:id", requireUser, (req, res) => res.json({ trip: store.getDumpTrip(req.params.id) }));
 app.post("/api/dump-trips", requireUser, (req, res) => {
@@ -493,7 +499,7 @@ if (process.env.NODE_ENV === "production") {
 app.use((err, _req, res, _next) => {
   const status = err.status || 500;
   if (status >= 500) console.error(err);
-  res.status(status).json({ error: status >= 500 ? "Something went wrong on the server." : err.message });
+  res.status(status).json({ error: status >= 500 ? "Something went wrong on the server." : err.message, ...(err.extra || {}) });
 });
 
 export function start() {

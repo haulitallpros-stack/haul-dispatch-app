@@ -140,3 +140,11 @@ Run the same image anywhere: `docker build -t haul-it-all . && docker run -p 300
 ## Installing on a phone (PWA)
 
 The app is an installable web app named **Haul It All Pros**, with 192 and 512 px logo icons, a maskable icon, and the charcoal theme color. It meets the install criteria over HTTPS (manifest with name, icons and `start_url`, standalone display, and a service worker). Android Chrome shows "Install app". On iPhone, open the site in Safari, tap Share, then Add to Home Screen. It will not install from plain `http://` (except `localhost`), which is another reason to deploy with the Render HTTPS address.
+
+
+## Cancel or delete a load
+
+- **Cancel** is on each stop card (home/dispatch board), the Jobs list, the Edit stop drawer, and the driver stop card. It asks for confirmation and an optional reason.
+  A canceled load keeps a red "Canceled" badge in the Jobs list and in customer history. It leaves the boards, look-ahead and the driver's list, is left out of report totals, and its suggested can is released (a finished load's cans are not moved; you get a warning). **Undo cancel** puts it back.
+- **Delete** (office only) asks "Delete permanently?". If the load has weight tickets, photos or dump trips it asks a second time. Those records are kept, only unlinked from the load. Time entries and notifications of the load are removed.
+- Cancel, undo and delete are queued on the device when offline and sync when the signal returns.

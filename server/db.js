@@ -584,3 +584,13 @@ ensureColumn("jobs", "pickup_days_on_site", "INTEGER");
 db.exec("UPDATE inspections SET sample = 1 WHERE id = 'insp-yesterday' AND sample = 0");
 db.exec("UPDATE defects SET sample = 1 WHERE id = 'defect-alarm' AND sample = 0");
 db.exec("CREATE INDEX IF NOT EXISTS idx_jobs_scheduled ON jobs(scheduled_date)");
+
+// ---------- Cancel / delete loads (additive) ----------
+// A canceled load stays in history with a "Canceled" badge. We remember the status it had before,
+// and any suggested can we released, so Undo can put things back.
+ensureColumn("jobs", "cancelled_at", "TEXT");
+ensureColumn("jobs", "cancel_reason", "TEXT NOT NULL DEFAULT ''");
+ensureColumn("jobs", "cancelled_by", "TEXT NOT NULL DEFAULT ''");
+ensureColumn("jobs", "status_before_cancel", "TEXT");
+ensureColumn("jobs", "released_dumpster_id", "TEXT");
+ensureColumn("jobs", "released_empty_dumpster_id", "TEXT");

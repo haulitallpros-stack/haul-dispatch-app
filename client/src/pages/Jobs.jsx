@@ -3,9 +3,10 @@ import { api } from "../api.js";
 import { addDays, formatDay, jobLabel } from "../model.js";
 import { useYard } from "../yard.jsx";
 import JobDrawer from "../components/JobDrawer.jsx";
+import { CanceledBadge, LoadActions } from "../components/CancelDelete.jsx";
 
 export default function Jobs({ focusJobId = "", onFocusDone }) {
-  const { data, date, setDate } = useYard();
+  const { data, date, setDate, reload, notify } = useYard();
   const [editing, setEditing] = useState(null);
   const [creating, setCreating] = useState(false);
   useEffect(() => {
@@ -27,11 +28,12 @@ export default function Jobs({ focusJobId = "", onFocusDone }) {
       <div className="list">
         {data.jobs.map((job) => (
           <article key={job.id} className="can">
-            <div className="row-actions"><span className={`chip ${job.jobType}`}>{jobLabel(job.jobType)}</span><span className="chip">{job.status.replace("_", " ")}</span>{job.sample ? <span className="chip">Sample</span> : null}</div>
+            <div className="row-actions"><span className={`chip ${job.jobType}`}>{jobLabel(job.jobType)}</span>{job.status === "cancelled" ? <CanceledBadge job={job} tz={data.company?.tz} /> : <span className="chip">{job.status.replace("_", " ")}</span>}{job.sample ? <span className="chip">Sample</span> : null}</div>
             <strong>{job.customerName}</strong>
             <div>{job.address}</div>
             <div className="can-no">{job.dumpsterNumber || "No can"} {job.driverName ? `· ${job.driverName}` : "· Unassigned"} {job.facilityName ? `· ${job.facilityName}` : ""}</div>
             <button className="btn tiny" type="button" onClick={() => setEditing(job)}>Open</button>
+            <LoadActions job={job} refresh={reload} notify={notify} />
           </article>
         ))}
       </div>

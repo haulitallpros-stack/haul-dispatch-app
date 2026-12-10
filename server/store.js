@@ -230,6 +230,7 @@ SELECT
   j.hourly_rate, j.timer_status, j.empty_dumpster_id, j.customer_id, j.return_yard_id,
   ry.name AS return_yard_name, t.yard_id AS truck_yard_id, ty.name AS truck_yard_name,
   j.sample, j.created_at, j.updated_at,
+  j.cancelled_at, j.cancel_reason, j.cancelled_by, j.status_before_cancel, j.released_dumpster_id, j.released_empty_dumpster_id,
   s.yards AS size_yards, s.label AS size_label,
   d.name AS driver_name,
   t.name AS truck_name, t.type AS truck_type, t.status AS truck_status,
@@ -386,6 +387,10 @@ function mapJob(r) {
     completedAt: r.completed_at,
     requestToken: r.request_token || null,
     sample: !!r.sample,
+    cancelledAt: r.cancelled_at || null,
+    cancelReason: r.cancel_reason || "",
+    cancelledBy: r.cancelled_by || "",
+    releasedDumpsterId: r.released_dumpster_id || null,
     createdAt: r.created_at,
     updatedAt: r.updated_at,
   };
@@ -941,6 +946,7 @@ export async function createJob(input) {
 export async function updateJob(id, input, user) {
   const existing = db.prepare("SELECT * FROM jobs WHERE id = ?").get(id);
   if (!existing) throw httpError(404, "Job not found.");
+  if (existing.status === "cancelled" && user.role === "driver") throw httpError(409, "This stop was canceled by the office.");
   if (user.role === "driver") {
     if (existing.driver_id !== user.driverId) throw httpError(403, "That stop is on someone else's route.");
     const allowed = new Set(["status", "driverNotes", "facilityId", "dumpsterNumber", "emptyDumpsterNumber", "proof"]);
@@ -1036,6 +1042,16 @@ export async function updateJob(id, input, user) {
     effectApplied = 0;
     completedAt = null;
   }
+  // The Status dropdown can also cancel or un-cancel. Keep the cancel bookkeeping in step with the Cancel button.
+  const cancelMeta = [];
+  if (nextStatus === "cancelled" && existing.status !== "cancelled") {
+    const doneBefore = existing.status === "done" || !!existing.effect_applied;
+    cancelMeta.push(["status_before_cancel", existing.status], ["cancelled_at", nowIso()], ["cancelled_by", user.name || ""]);
+    if (!doneBefore && fields.dumpsterId) cancelMeta.push(["released_dumpster_id", fields.dumpsterId]);
+    if (!doneBefore && fields.emptyDumpsterId) cancelMeta.push(["released_empty_dumpster_id", fields.emptyDumpsterId]);
+  } else if (nextStatus !== "cancelled" && existing.status === "cancelled") {
+    cancelMeta.push(["status_before_cancel", null], ["cancelled_at", null], ["cancel_reason", ""], ["cancelled_by", ""]);
+  }
   const driverChanged = (existing.driver_id || null) !== fields.driverId;
   const routeOrder = driverChanged ? nextRouteOrder(fields.scheduledDate, fields.driverId) : existing.route_order;
   db.exec("BEGIN");
@@ -1056,6 +1072,13 @@ export async function updateJob(id, input, user) {
       applyEffect(fields);
     }
     if (nextStatus !== "done" && existing.status === "done") db.prepare("UPDATE jobs SET pickup_days_on_site = NULL WHERE id = ?").run(id);
+    for (const [col, value] of cancelMeta) db.prepare(`UPDATE jobs SET ${col} = ? WHERE id = ?`).run(value, id);
+    if (nextStatus !== "cancelled" && existing.status === "cancelled" && (existing.released_dumpster_id || existing.released_empty_dumpster_id)) {
+      db.prepare("UPDATE jobs SET dumpster_id = COALESCE(dumpster_id, released_dumpster_id), empty_dumpster_id = COALESCE(empty_dumpster_id, released_empty_dumpster_id), released_dumpster_id = NULL, released_empty_dumpster_id = NULL WHERE id = ?").run(id);
+    }
+    if (nextStatus === "cancelled" && existing.status !== "cancelled" && !(existing.status === "done" || existing.effect_applied)) {
+      db.prepare("UPDATE jobs SET dumpster_id = NULL, empty_dumpster_id = NULL WHERE id = ?").run(id);
+    }
     if (becomingDone && user.role === "driver" && DUMP_JOB_TYPES.has(fields.jobType)) {
       recordDumpNotification({
         jobId: id,
@@ -2072,7 +2095,7 @@ export function driverRoute(driverId, date) {
   const driver = listDrivers().find((item) => item.id === driverId);
   if (!driver) throw httpError(404, "Driver not found.");
   const jobs = db.prepare(
-    `${JOB_SELECT} WHERE j.driver_id = ? AND j.scheduled_date = ? ORDER BY j.route_order, j.created_at`,
+    `${JOB_SELECT} WHERE j.driver_id = ? AND j.scheduled_date = ? AND j.status != 'cancelled' ORDER BY j.route_order, j.created_at`,
   ).all(driverId, day).map(mapJob);
   const pretrip = pretripBoard(day).drivers.find((item) => item.driverId === driverId) || {
     driverId,
@@ -2790,11 +2813,12 @@ export function customerHistory(customerId, { from = "", to = "" } = {}) {
     attachments: attachments.filter((a) => a.jobId === job.id),
     dumpTrips: trips.filter((t) => t.jobId === job.id),
   }));
+  const cancelledIds = new Set(jobs.filter((j) => j.status === "cancelled").map((j) => j.id));
   let totalTons = 0;
-  for (const a of attachments) if (a.kind === "weight_ticket" && a.netLb != null) totalTons += a.netLb / 2000;
+  for (const a of attachments) if (a.kind === "weight_ticket" && a.netLb != null && !cancelledIds.has(a.jobId)) totalTons += a.netLb / 2000;
   for (const t of trips) {
     const hasTicket = attachments.some((a) => a.kind === "weight_ticket" && a.jobId === t.jobId);
-    if (t.tonnage != null && !hasTicket) totalTons += t.tonnage;
+    if (t.tonnage != null && !hasTicket && !cancelledIds.has(t.jobId)) totalTons += t.tonnage;
   }
   const cansOnSite = listDumpsters().filter((c) => !c.retired && c.status === "on_site" && (
     c.customerId === customerId || (!c.customerId && c.customerName && c.customerName.toLowerCase() === customer.name.toLowerCase())
@@ -2802,7 +2826,8 @@ export function customerHistory(customerId, { from = "", to = "" } = {}) {
   return {
     customer: { id: customer.id, name: customer.name, company: customer.company },
     summary: {
-      jobs: jobs.length,
+      jobs: jobs.length - cancelledIds.size,
+      cancelled: cancelledIds.size,
       totalTons: Math.round(totalTons * 100) / 100,
       cansOnSite,
     },
@@ -2833,4 +2858,95 @@ export function searchTickets(q) {
     address: r.address || "",
     url: `/api/files/${r.id}`,
   }));
+}
+
+// ---------- Cancel / restore / delete a load ----------
+function relatedCounts(jobId) {
+  const n = (sql) => db.prepare(sql).get(jobId).n;
+  const tickets = n("SELECT COUNT(*) AS n FROM attachments WHERE job_id = ? AND kind = 'weight_ticket'");
+  const photos = n("SELECT COUNT(*) AS n FROM attachments WHERE job_id = ? AND kind = 'photo'");
+  const dumpTrips = n("SELECT COUNT(*) AS n FROM dump_trips WHERE job_id = ?");
+  return { tickets, photos, dumpTrips, total: tickets + photos + dumpTrips };
+}
+
+function canNumber(id) {
+  return id ? db.prepare("SELECT number FROM dumpsters WHERE id = ?").get(id)?.number || null : null;
+}
+
+export function cancelJob(id, input, user) {
+  const row = db.prepare("SELECT * FROM jobs WHERE id = ?").get(id);
+  if (!row) throw httpError(404, "That load no longer exists.");
+  if (user.role === "driver" && row.driver_id !== user.driverId) throw httpError(403, "That stop is on someone else's route.");
+  if (row.status === "cancelled") return { job: jobById(id), warning: null, released: [] };
+  const reason = text(input?.reason, 300, { label: "Reason" });
+  const done = row.status === "done" || !!row.effect_applied;
+  // Suggested cans on a load that never happened are released. A finished load already moved its cans, so leave them alone.
+  const releaseMain = !done && row.dumpster_id ? row.dumpster_id : null;
+  const releaseEmpty = !done && row.empty_dumpster_id ? row.empty_dumpster_id : null;
+  db.prepare(
+    `UPDATE jobs SET status='cancelled', status_before_cancel=?, cancelled_at=?, cancel_reason=?, cancelled_by=?,
+       released_dumpster_id=?, released_empty_dumpster_id=?,
+       dumpster_id=CASE WHEN ? THEN NULL ELSE dumpster_id END,
+       empty_dumpster_id=CASE WHEN ? THEN NULL ELSE empty_dumpster_id END,
+       updated_at=? WHERE id=?`,
+  ).run(
+    row.status, nowIso(), reason, user.name || "", releaseMain, releaseEmpty,
+    releaseMain ? 1 : 0, releaseEmpty ? 1 : 0, nowIso(), id,
+  );
+  changed();
+  const released = [releaseMain, releaseEmpty].map(canNumber).filter(Boolean);
+  const warning = done
+    ? "This load was already finished, so the cans were not moved. Check the can on the Cans page if it needs to change."
+    : null;
+  return { job: jobById(id), warning, released };
+}
+
+export function restoreJob(id, user) {
+  if (user.role !== "admin") throw httpError(403, "Only the office can restore a canceled load.");
+  const row = db.prepare("SELECT * FROM jobs WHERE id = ?").get(id);
+  if (!row) throw httpError(404, "That load no longer exists.");
+  if (row.status !== "cancelled") return { job: jobById(id) };
+  const back = row.status_before_cancel && row.status_before_cancel !== "cancelled" ? row.status_before_cancel : "scheduled";
+  db.prepare(
+    `UPDATE jobs SET status=?, status_before_cancel=NULL, cancelled_at=NULL, cancel_reason='', cancelled_by='',
+       dumpster_id=COALESCE(dumpster_id, released_dumpster_id), empty_dumpster_id=COALESCE(empty_dumpster_id, released_empty_dumpster_id),
+       released_dumpster_id=NULL, released_empty_dumpster_id=NULL, updated_at=? WHERE id=?`,
+  ).run(back, nowIso(), id);
+  changed();
+  return { job: jobById(id) };
+}
+
+export function jobDeleteInfo(id) {
+  const row = db.prepare("SELECT id FROM jobs WHERE id = ?").get(id);
+  if (!row) throw httpError(404, "That load no longer exists.");
+  return { records: relatedCounts(id) };
+}
+
+export function deleteJob(id, input, user) {
+  if (user.role !== "admin") throw httpError(403, "Only the office can delete a load.");
+  const row = db.prepare("SELECT * FROM jobs WHERE id = ?").get(id);
+  if (!row) return { deleted: true, alreadyGone: true };
+  const records = relatedCounts(id);
+  if (records.total > 0 && !input?.confirmRecords) {
+    const err = httpError(409, "This load has weight tickets, photos or dump trips. Cancel it instead, or confirm again to delete and keep those records.");
+    err.extra = { needsConfirm: true, records };
+    throw err;
+  }
+  db.exec("BEGIN");
+  try {
+    // Records are kept, only unlinked from the load: tickets and photos stay in the gallery, dump trips stay in the log.
+    db.prepare("UPDATE attachments SET job_id = NULL WHERE job_id = ?").run(id);
+    db.prepare("UPDATE dump_trips SET job_id = NULL WHERE job_id = ?").run(id);
+    db.prepare("DELETE FROM notification_reads WHERE notification_id IN (SELECT id FROM notifications WHERE job_id = ?)").run(id);
+    db.prepare("DELETE FROM notifications WHERE job_id = ?").run(id);
+    db.prepare("DELETE FROM time_segments WHERE job_id = ?").run(id);
+    db.prepare("DELETE FROM job_requests WHERE job_id = ?").run(id);
+    db.prepare("DELETE FROM jobs WHERE id = ?").run(id);
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+  changed();
+  return { deleted: true, keptRecords: records };
 }

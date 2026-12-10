@@ -6,6 +6,7 @@ import { useYard } from "../yard.jsx";
 import JobDrawer from "../components/JobDrawer.jsx";
 import JobIcon from "../components/JobIcon.jsx";
 import NavigateButton from "../components/NavigateButton.jsx";
+import { LoadActions } from "../components/CancelDelete.jsx";
 
 const STATUS_TEXT = { scheduled: "Scheduled", en_route: "En route", done: "Done", cancelled: "Cancelled" };
 const wide = () => typeof window !== "undefined" && window.matchMedia?.("(min-width: 900px)").matches;
@@ -89,7 +90,9 @@ export default function Dispatch({ navigate, onOpenJob, onOpenTrip }) {
   }, [data]);
 
   const tz = data?.company?.tz;
-  const columns = useMemo(() => (data ? groupJobs(data.jobs, data.drivers) : []), [data]);
+  const activeJobs = useMemo(() => (data ? data.jobs.filter((j) => j.status !== "cancelled") : []), [data]);
+  const canceledJobs = useMemo(() => (data ? data.jobs.filter((j) => j.status === "cancelled") : []), [data]);
+  const columns = useMemo(() => (data ? groupJobs(activeJobs, data.drivers) : []), [data, activeJobs]);
   if (error && !data) return <p className="error">{error}</p>;
   if (!data) return <p className="loading">Loading the board…</p>;
 
@@ -180,6 +183,7 @@ export default function Dispatch({ navigate, onOpenJob, onOpenTrip }) {
             </select>
           ) : null}
           <div className="stop-foot">
+            <LoadActions job={job} refresh={reload} notify={notify} />
             <button className="more-btn" type="button" aria-expanded={isOpen} onClick={() => setExpanded((cur) => ({ ...cur, [job.id]: !cur[job.id] }))}>{isOpen ? "Less" : "Details"}<span aria-hidden="true">{isOpen ? " ▴" : " ▾"}</span></button>
             <span className="move-btns">
               <button className="icon-btn sm" type="button" aria-label="Move earlier" onClick={() => persist(nudgeJob(data.jobs, data.drivers, job.id, -1))}>↑</button>
@@ -336,6 +340,18 @@ export default function Dispatch({ navigate, onOpenJob, onOpenTrip }) {
           </div>
         </aside>
       </div>
+
+      {canceledJobs.length ? (
+        <details className="canceled-list">
+          <summary>Canceled loads ({canceledJobs.length})</summary>
+          {canceledJobs.map((job) => (
+            <div key={job.id} className="canceled-row">
+              <span><strong>{job.customerName}</strong> · {shortAddress(job.address)}{job.cancelReason ? <span className="muted"> · {job.cancelReason}</span> : null}</span>
+              <LoadActions job={job} refresh={reload} notify={notify} />
+            </div>
+          ))}
+        </details>
+      ) : null}
 
       {!noteHidden ? (
         <p className="sample-note">Sample drivers, jobs, and dump facilities are loaded. The truck and 19 cans are the real starting fleet: 15-00 to 15-02, 21-00 to 21-13 (20 yard), and 30-00 to 30-01, all in the yard. 15-03 and 21-14 are not in the fleet.{" "}
