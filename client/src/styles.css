@@ -871,3 +871,24 @@ th { font-weight: 600; color: var(--muted); font-size: 14px; }
 .driver-v2.sun .day-picker .day-arrow, .driver-v2.sun .day-label { background: #000; color: #fff; border-color: #fff; }
 .driver-v2.sun .day-kicker, .driver-v2.sun .day-cal { color: #fff; }
 .driver-v2.sun .day-banner { background: #000; color: #ffd43b; border-color: #ffd43b; }
+
+/* ---------- Net weight: one box + tons / lbs toggle ---------- */
+.net-weight { margin: 6px 0 10px; }
+.net-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: stretch; }
+.net-row > input { width: 100%; min-width: 0; box-sizing: border-box; }
+.unit-toggle { display: flex; border: 2px solid var(--charcoal); border-radius: 12px; overflow: hidden; background: var(--card); }
+.unit-toggle button { min-width: 64px; min-height: 46px; border: 0; background: transparent; color: var(--charcoal); font-weight: 700; font-size: 16px; padding: 0 12px; cursor: pointer; }
+.unit-toggle button + button { border-left: 2px solid var(--charcoal); }
+.unit-toggle button.on { background: var(--charcoal); color: #fff; }
+.net-conv { margin: 6px 2px 0; font-size: 17px; font-weight: 600; }
+.net-conv strong { font-family: var(--display); font-size: 22px; }
+.net-weight.big .net-row > input { min-height: 60px; font-size: 26px; font-weight: 700; }
+.net-weight.big .unit-toggle button { min-height: 60px; font-size: 18px; min-width: 70px; }
+.driver-v2.sun .unit-toggle { border-color: #fff; background: #000; }
+.driver-v2.sun .unit-toggle button { color: #fff; }
+.driver-v2.sun .unit-toggle button + button { border-left-color: #fff; }
+.driver-v2.sun .unit-toggle button.on { background: #fff; color: #000; }
+/* Ticket form: keep the Ticket # / Fee printed pair inside the card on narrow phones. */
+.ticket-form .two-col { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.ticket-form .two-col > * { min-width: 0; }
+.ticket-form input, .ticket-form select { max-width: 100%; box-sizing: border-box; }

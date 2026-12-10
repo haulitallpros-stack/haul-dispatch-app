@@ -94,6 +94,18 @@ export function parseTicketText(text, facilities = []) {
     }
   }
   const toLb = (t) => (t == null ? null : Math.round(t * 2000 * 10) / 10);
+  // Which unit the net was printed in, and the number as printed, so the entry form can
+  // pre-select the tons / lbs toggle. A net worked out from gross - tare uses their unit.
+  let netUnit = null;
+  let netEntry = null;
+  if (w.net) {
+    netUnit = w.net.source === "lb" ? "lb" : "ton";
+    netEntry = netUnit === "lb" ? w.net.lb : round4(w.net.tons);
+  } else if (netTons != null) {
+    const bothLb = w.gross?.source === "lb" && w.tare?.source === "lb";
+    netUnit = bothLb ? "lb" : "ton";
+    netEntry = bothLb ? Math.round((w.gross.lb - w.tare.lb) * 10) / 10 : round4(netTons);
+  }
   const found = Boolean(ticket || grossTons != null || tareTons != null || netTons != null || ticketFee != null || facilityId);
   return {
     ticketNumber: ticket ? ticket[1] : "",
@@ -106,6 +118,8 @@ export function parseTicketText(text, facilities = []) {
     grossLb: toLb(grossTons),
     tareLb: toLb(tareTons),
     netLb: toLb(netTons),
+    netUnit,
+    netEntry,
     ticketFee,
     found,
   };

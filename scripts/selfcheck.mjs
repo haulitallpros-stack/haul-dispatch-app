@@ -376,7 +376,8 @@ try {
     assert(tonTicket.attachment.netTons === 3.45 && tonTicket.attachment.netLb === 6900, "tons entry: net = gross - tare, kept as 6900 lb: " + JSON.stringify(tonTicket.attachment));
     const rounded = await maria("/api/attachments", { method: "POST", body: { kind: "weight_ticket", jobId: "job-capitol", file: tinyPng, ticketNumber: "T-ROUND", grossTons: "14.20", tareTons: "5.10", netTons: "9.11" } });
     assert(rounded.attachment.netTons === 9.11, "a 0.01 ton rounding difference is accepted");
-    await rejects(maria("/api/attachments", { method: "POST", body: { kind: "weight_ticket", jobId: "job-capitol", file: tinyPng, grossTons: "14.20", tareTons: "5.10", netTons: "7" } }), /Gross should equal tare plus net/, "tons that don't add up");
+    const mismatch = await maria("/api/attachments", { method: "POST", body: { kind: "weight_ticket", jobId: "job-capitol", file: tinyPng, grossTons: "14.20", tareTons: "5.10", netTons: "7" } });
+    assert(mismatch.attachment.netTons === 7, "net-only: a net that doesn't match gross - tare is saved as entered (no gross check)");
     await rejects(maria("/api/attachments", { method: "POST", body: { kind: "weight_ticket", jobId: "job-capitol", file: tinyPng, netTons: "6900" } }), /in tons/, "pounds typed into a tons box");
     const { parseTicketText } = await import("../shared/ticketParse.js");
     const lbOnly = parseTicketText("TICKET 1001\nGROSS 28,400 LB\nTARE 10200  NET 18200\nFEE 96.00");
@@ -1026,6 +1027,33 @@ try {
     const done = await maria(`/api/jobs/${yJob.id}`, { method: "PATCH", body: { status: "done" } });
     assert(done.job.status === "done", "a driver who did today's DVIR can finish a stop scheduled on another day");
     await rejects(maria("/api/my/route?date=2026-13-40"), /day|date/i, "a bad date is refused");
+  }
+
+  // ---- net tons only: lbs toggle, OCR unit detection, no gross needed ----
+  {
+    const { netLbFromEntry, netFromOcr } = await import("../client/src/tons.js");
+    assert(netLbFromEntry("6900", "lb") === 6900 && netLbFromEntry("3.45", "ton") === 6900, "lbs and tons entry both give 6900 lb");
+    assert(netLbFromEntry("8,740", "lb") === 8740 && netLbFromEntry("", "ton") === null && Number.isNaN(netLbFromEntry("abc", "lb")), "commas ok; blank is null; text is invalid");
+    const lbTicket = await maria("/api/attachments", { method: "POST", body: { kind: "weight_ticket", jobId: "job-capitol", file: tinyPng, ticketNumber: "T-LBS", netLb: 8740 } });
+    assert(lbTicket.attachment.netLb === 8740 && lbTicket.attachment.netTons === 4.37, "net entered in lbs is kept as lb and read back as 4.37 tons: " + JSON.stringify({ lb: lbTicket.attachment.netLb, t: lbTicket.attachment.netTons }));
+    const netOnly = await maria("/api/attachments", { method: "POST", body: { kind: "weight_ticket", jobId: "job-capitol", file: tinyPng, ticketNumber: "T-NET", netTons: "2.5" } });
+    assert(netOnly.attachment.netTons === 2.5 && netOnly.attachment.grossLb == null && netOnly.attachment.tareLb == null, "a ticket with only net saves, no gross/tare needed");
+    const { parseTicketText } = await import("../shared/ticketParse.js");
+    const cases = [
+      ["TICKET 1\nNET 6,900 LBS", "lb", 6900, 3.45],
+      ["NET 4.37 TONS", "ton", 4.37, 4.37],
+      ["NET 8740", "lb", 8740, 4.37],
+      ["NET 3.45", "ton", 3.45, 3.45],
+      ["GROSS 28,400 LB\nTARE 19,660 LB", "lb", 8740, 4.37],
+      ["GROSS TONS 15.78\nTARE TONS 12.33", "ton", 3.45, 3.45],
+      ["Gross Wt: 31,560 lb   15.79 TN\nTare Wt: 24,660 lb   12.33 TN\nNet Wt: 6,900 lb   3.46 TN", "ton", 3.46, 3.46],
+    ];
+    for (const [text, unit, entry, tons] of cases) {
+      const r = parseTicketText(text);
+      assert(r.netUnit === unit && r.netEntry === entry && Math.abs(r.netTons - tons) < 1e-6, `OCR unit: ${JSON.stringify(text)} -> ${unit} ${entry} (${tons} tons), got ${r.netUnit} ${r.netEntry} ${r.netTons}`);
+      const form = netFromOcr(r);
+      assert(form.netUnit === unit && Number(form.netValue) === entry, "OCR fills the net box in the ticket's unit: " + JSON.stringify(form));
+    }
   }
 
   console.log("selfcheck ok");

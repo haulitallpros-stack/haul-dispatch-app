@@ -4,6 +4,8 @@ import { api } from "../api.js";
 import { useYard } from "../yard.jsx";
 import { Drawer, Field } from "../components/Shell.jsx";
 import { Gallery, Uploader } from "../components/Gallery.jsx";
+import NetWeightField from "../components/NetWeight.jsx";
+import { netLbFromEntry } from "../tons.js";
 
 export default function Facilities({ focusTripId = "", onFocusDone }) {
   const { data, reload, notify } = useYard();
@@ -78,10 +80,15 @@ function FacilityForm({ facility, onClose }) {
 function TripForm({ onClose }) {
   const { data, reload, notify } = useYard();
   const [form, setForm] = useState({ tripDate: data.today, facilityId: data.facilities[0]?.id || "", dumpsterId: "", tonnage: "", notes: "", placeCan: true });
+  const [net, setNet] = useState({ value: "", unit: "ton" });
   async function save(e) {
     e.preventDefault();
     try {
-      await api("/api/dump-trips", { method: "POST", body: { ...form, dumpsterId: form.dumpsterId || null, placeCan: form.placeCan } });
+      const lb = netLbFromEntry(net.value, net.unit);
+      if (Number.isNaN(lb)) throw new Error("Enter the net weight as a number, like 3.45 tons or 6900 lbs.");
+      // Dump trips keep tons.
+      const tonnage = lb == null ? "" : String(Math.round((lb / 2000) * 10000) / 10000);
+      await api("/api/dump-trips", { method: "POST", body: { ...form, tonnage, dumpsterId: form.dumpsterId || null, placeCan: form.placeCan } });
       notify("Dump trip logged");
       reload();
       onClose();
@@ -93,7 +100,7 @@ function TripForm({ onClose }) {
         <Field label="Date"><input type="date" value={form.tripDate} onChange={(e) => setForm({ ...form, tripDate: e.target.value })} /></Field>
         <Field label="Facility"><select value={form.facilityId} onChange={(e) => setForm({ ...form, facilityId: e.target.value })}>{data.facilities.filter((f) => f.active).map((f) => <option key={f.id} value={f.id}>{f.name}</option>)}</select></Field>
         <Field label="Can"><select value={form.dumpsterId} onChange={(e) => setForm({ ...form, dumpsterId: e.target.value })}><option value="">None</option>{data.dumpsters.filter((c) => !c.retired).map((c) => <option key={c.id} value={c.id}>{c.number}</option>)}</select></Field>
-        <Field label="Net tons"><input value={form.tonnage} onChange={(e) => setForm({ ...form, tonnage: e.target.value })} /></Field>
+        <NetWeightField id="trip-net" value={net.value} unit={net.unit} onChange={setNet} />
         <label><input type="checkbox" checked={form.placeCan} onChange={(e) => setForm({ ...form, placeCan: e.target.checked })} /> Mark that can at this facility</label>
         <Field label="Notes"><textarea value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} /></Field>
         <button className="btn" type="submit">Save trip</button>

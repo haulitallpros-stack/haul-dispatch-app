@@ -10,7 +10,9 @@ import LocationSheet from "../components/LocationSheet.jsx";
 import { CancelDialog } from "../components/CancelDelete.jsx";
 import { SiteTag } from "../components/Sites.jsx";
 import { byNumber, statusLabel } from "../model.js";
-import { tonsInput, tonsText } from "../tons.js";
+import { tonsText } from "../tons.js";
+import NetWeightField from "../components/NetWeight.jsx";
+import { netFromOcr, netLbFromEntry, tonsFromLb } from "../tons.js";
 import { ISSUE_CHOICES, NEEDS_DUMP_SITE, TICKET_TYPES, doneMessage, jobWord, mainLabel, nextAfter, pickFocus, stepFor, ticketMissing } from "../driverFlow.js";
 
 const newId = () => (crypto.randomUUID ? crypto.randomUUID() : `id-${Date.now()}-${Math.random().toString(16).slice(2)}`);
@@ -251,12 +253,10 @@ export default function DriverDay({ user, onLogout }) {
       const fields = result.ok && f.found ? {
         ticketNumber: f.ticketNumber || "",
         facilityId: f.facilityId || "",
-        grossTons: tonsInput(f.grossTons, f.grossLb),
-        tareTons: tonsInput(f.tareTons, f.tareLb),
-        netTons: tonsInput(f.netTons, f.netLb),
+        ...netFromOcr(f),
         ticketFee: f.ticketFee != null ? String(f.ticketFee) : "",
       } : {};
-      const reading = result.ok && f.found ? "Check the numbers, then save." : (result.error || "Couldn't read that ticket. Type the tons.");
+      const reading = result.ok && f.found ? (f.netUnit === "lb" ? "The ticket's net is in lbs, so lbs is selected. Check the tons below, then save." : "Check the numbers, then save.") : (result.error || "Couldn't read that ticket. Type the tons.");
       setTicketDraft((d) => (d && d.file === draft.file ? { ...d, reading, fields: { ...fields, ...pruneEmpty(d.fields) } } : d));
     } catch {
       setTicketDraft((d) => (d && d.file === draft.file ? { ...d, reading: "Couldn't read that ticket. Type the tons." } : d));
@@ -411,26 +411,27 @@ export default function DriverDay({ user, onLogout }) {
     const d = ticketDraft;
     if (!d?.file) return jobError(job.id, "Take the ticket photo first.");
     const f = d.fields || {};
-    const net = f.netTons ?? "";
-    if (net === "" && (f.grossTons ?? "") === "") return jobError(job.id, "Enter the net tons from the ticket (e.g. 3.45).");
+    const netLb = netLbFromEntry(f.netValue, f.netUnit);
+    if (netLb == null) return jobError(job.id, "Enter the net weight from the ticket (e.g. 3.45 tons, or 6900 lbs).");
+    if (Number.isNaN(netLb)) return jobError(job.id, "Enter the net weight as a number, like 3.45 tons or 6900 lbs.");
     const clientId = d.clientId || newId();
     setTicketDraft({ ...d, clientId });
+    // Saved in pounds (tons × 2000), the same way every ticket is stored.
     const body = {
       kind: "weight_ticket", jobId: job.id, file: d.file, clientId, takenAt: d.takenAt,
       ticketNumber: f.ticketNumber || "", facilityId: f.facilityId || job.facilityId || null,
-      grossTons: f.grossTons || "", tareTons: f.tareTons || "", netTons: net, ticketFee: f.ticketFee || "",
+      netLb, ticketFee: f.ticketFee || "",
     };
     setBusy("Saving ticket…");
     jobError(job.id, "");
     try {
-      const optimisticTons = net !== "" ? Number(net) : Number(f.grossTons) - Number(f.tareTons || 0);
       const result = await write("/api/attachments", "POST", body, (cur) => ({
         ...cur,
-        attachments: [...(cur.attachments || []), { id: clientId, kind: "weight_ticket", jobId: job.id, ticketNumber: body.ticketNumber, netTons: optimisticTons, url: d.file, pending: true }],
+        attachments: [...(cur.attachments || []), { id: clientId, kind: "weight_ticket", jobId: job.id, ticketNumber: body.ticketNumber, netTons: tonsFromLb(netLb), url: d.file, pending: true }],
       }));
       setTicketDraft(null);
       setTicketFor(null);
-      showFlash({ jobId: job.id, title: "Ticket saved", text: `${tonsText(Number.isFinite(optimisticTons) ? optimisticTons : null)} net${result?.queued ? " · syncs when the signal comes back" : ""}` });
+      showFlash({ jobId: job.id, title: "Ticket saved", text: `${tonsText(tonsFromLb(netLb))} net${result?.queued ? " · syncs when the signal comes back" : ""}` });
     } catch (err) {
       jobError(job.id, err.message);
     } finally {
@@ -824,9 +825,6 @@ function TicketCard({ job, flash, draft, setDraft, facilities, error, busy }) {
   const f = draft?.fields || {};
   const set = (key) => (e) => setDraft((d) => ({ ...d, fields: { ...(d?.fields || {}), [key]: e.target.value } }));
   const facilityId = f.facilityId ?? job.facilityId ?? "";
-  const gross = Number(f.grossTons);
-  const tare = Number(f.tareTons);
-  const calc = f.grossTons && f.tareTons && Number.isFinite(gross - tare) ? (gross - tare).toFixed(2) : "";
   return (
     <article className="next-stop ticket-card" aria-label="Dump ticket" data-q={job.customerName}>
       {flash ? (
@@ -841,11 +839,8 @@ function TicketCard({ job, flash, draft, setDraft, facilities, error, busy }) {
         <div className="ticket-form">
           <img className="ticket-thumb" src={draft.file} alt="Ticket photo" />
           {draft.reading ? <p className="muted">{draft.reading}</p> : null}
-          <label className="field big-field"><span>Net tons</span><input inputMode="decimal" value={f.netTons ?? ""} placeholder={calc || "e.g. 3.45"} onChange={set("netTons")} /></label>
-          <div className="two-col">
-            <label className="field"><span>Gross (tons)</span><input inputMode="decimal" value={f.grossTons ?? ""} placeholder="e.g. 15.78" onChange={set("grossTons")} /></label>
-            <label className="field"><span>Tare (tons)</span><input inputMode="decimal" value={f.tareTons ?? ""} placeholder="e.g. 12.33" onChange={set("tareTons")} /></label>
-          </div>
+          <NetWeightField big id="driver-net" value={f.netValue ?? ""} unit={f.netUnit || "ton"}
+            onChange={({ value, unit }) => setDraft((d) => ({ ...d, fields: { ...(d?.fields || {}), netValue: value, netUnit: unit } }))} />
           <label className="field"><span>Dump site</span>
             <select value={facilityId} onChange={set("facilityId")}>
               <option value="">Pick the dump site</option>

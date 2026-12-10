@@ -2143,15 +2143,11 @@ export function createAttachment(input, user) {
       if (lb != null && lb < 0) throw httpError(400, `${label} can't be negative.`);
       return lb;
     };
-    const inTons = ["grossTons", "tareTons", "netTons"].some((k) => input[k] !== undefined && input[k] !== null && input[k] !== "");
     gross = weight("grossTons", "grossLb", "Gross weight");
     tare = weight("tareTons", "tareLb", "Tare weight");
     net = weight("netTons", "netLb", "Net weight");
+    // Only the net matters now. If an older app sends just gross and tare, work the net out from them.
     if (net == null && gross != null && tare != null) net = Math.round((gross - tare) * 10) / 10;
-    // Tons are typed to 2 decimals, so allow 0.01 ton (20 lb) of rounding.
-    if (gross != null && tare != null && net != null && Math.abs(gross - tare - net) > (inTons ? 20.5 : 1)) {
-      throw httpError(400, "Gross should equal tare plus net.");
-    }
     ticketFee = optionalNumber(input.ticketFee, "Ticket fee");
   }
   const id = randomUUID();

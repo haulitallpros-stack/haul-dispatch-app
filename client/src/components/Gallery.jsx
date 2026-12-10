@@ -1,4 +1,6 @@
-import { tonsInput, tonsText } from "../tons.js";
+import { tonsText } from "../tons.js";
+import NetWeightField from "./NetWeight.jsx";
+import { netFromOcr, netLbFromEntry } from "../tons.js";
 import { poText } from "../po.js";
 import { useState } from "react";
 import { api } from "../api.js";
@@ -26,7 +28,7 @@ export function Gallery({ attachments = [], onOpen }) {
             {open.caption ? <p>{open.caption}</p> : null}
             {open.takenAt ? <p>Stamped {formatStamp(open.takenAt)}{open.gpsLat != null ? ` · ${Number(open.gpsLat).toFixed(5)}, ${Number(open.gpsLng).toFixed(5)}` : " · GPS off"}</p> : null}
             {open.kind === "weight_ticket" ? (
-              <p>Gross {tonsText(open.grossTons, open.grossLb)} · Tare {tonsText(open.tareTons, open.tareLb)} · Net <strong>{tonsText(open.netTons, open.netLb)}</strong> · Ticket fee {open.ticketFee ?? "—"} {open.facilityName ? `· ${open.facilityName}` : ""}</p>
+              <p>Net <strong>{tonsText(open.netTons, open.netLb)}</strong> · Ticket fee {open.ticketFee ?? "—"} {open.facilityName ? `· ${open.facilityName}` : ""}</p>
             ) : null}
             <button className="btn secondary" type="button" onClick={() => setOpen(null)}>Close</button>
           </div>
@@ -41,9 +43,8 @@ export function Uploader({ kind = "photo", jobId, dumpsterId, inspectionId, dump
   const [photoLabel, setPhotoLabel] = useState("before");
   const [ticketNumber, setTicketNumber] = useState("");
   const [facilityId, setFacilityId] = useState(facilities[0]?.id || "");
-  const [grossTons, setGross] = useState("");
-  const [tareTons, setTare] = useState("");
-  const [netTons, setNet] = useState("");
+  const [netValue, setNetValue] = useState("");
+  const [netUnit, setNetUnit] = useState("ton");
   const [ticketFee, setFee] = useState("");
   const [file, setFile] = useState("");
   const [reading, setReading] = useState("");
@@ -70,11 +71,11 @@ export function Uploader({ kind = "photo", jobId, dumpsterId, inspectionId, dump
         if (result.ok && fields.found) {
           if (fields.ticketNumber) setTicketNumber(fields.ticketNumber);
           if (fields.facilityId) setFacilityId(fields.facilityId);
-          setGross(tonsInput(fields.grossTons, fields.grossLb));
-          setTare(tonsInput(fields.tareTons, fields.tareLb));
-          setNet(tonsInput(fields.netTons, fields.netLb));
+          const net = netFromOcr(fields);
+          setNetValue(net.netValue);
+          setNetUnit(net.netUnit);
           if (fields.ticketFee != null) setFee(String(fields.ticketFee));
-          setReading("Check the numbers, then save. This is the fee printed on the ticket, not a customer charge.");
+          setReading(fields.netUnit === "lb" ? "The ticket's net is in lbs, so lbs is selected. Check the tons below, then save." : "Check the numbers, then save. This is the fee printed on the ticket, not a customer charge.");
         } else {
           setReading(result.error || "Couldn't read that ticket. Type the numbers.");
         }
@@ -94,14 +95,21 @@ export function Uploader({ kind = "photo", jobId, dumpsterId, inspectionId, dump
     setError("");
     try {
       if (!file) throw new Error("Add a photo first.");
+      let netLb = null;
+      if (kind === "weight_ticket") {
+        netLb = netLbFromEntry(netValue, netUnit);
+        if (Number.isNaN(netLb)) throw new Error("Enter the net weight as a number, like 3.45 tons or 6900 lbs.");
+      }
       await api("/api/attachments", {
         method: "POST",
         body: {
           kind, jobId, dumpsterId, inspectionId, dumpTripId, file, caption, photoLabel,
-          ticketNumber, facilityId: facilityId || null, grossTons, tareTons, netTons, ticketFee,
+          ticketNumber, facilityId: facilityId || null, netLb, ticketFee,
         },
       });
       setFile("");
+      setNetValue("");
+      setNetUnit("ton");
       setCaption("");
       onDone?.();
     } catch (err) {
@@ -131,9 +139,7 @@ export function Uploader({ kind = "photo", jobId, dumpsterId, inspectionId, dump
               {facilities.map((f) => <option key={f.id} value={f.id}>{f.name}</option>)}
             </select>
           </label>
-          <label className="field">Gross (tons)<input inputMode="decimal" value={grossTons} placeholder="e.g. 15.78" onChange={(e) => setGross(e.target.value)} /></label>
-          <label className="field">Tare (tons)<input inputMode="decimal" value={tareTons} placeholder="e.g. 12.33" onChange={(e) => setTare(e.target.value)} /></label>
-          <label className="field">Net (tons)<input inputMode="decimal" value={netTons} placeholder={grossTons && tareTons && Number.isFinite(grossTons - tareTons) ? (grossTons - tareTons).toFixed(2) : "e.g. 3.45"} onChange={(e) => setNet(e.target.value)} /></label>
+          <NetWeightField id="office-net" value={netValue} unit={netUnit} onChange={({ value, unit }) => { setNetValue(value); setNetUnit(unit); }} />
           <label className="field">Fee printed on the ticket<input inputMode="decimal" value={ticketFee} onChange={(e) => setFee(e.target.value)} /></label>
         </>
       ) : (
