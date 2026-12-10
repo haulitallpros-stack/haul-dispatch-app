@@ -1001,6 +1001,33 @@ try {
     fs.rmSync(legacy, { recursive: true, force: true });
   }
 
+  // ---- driver day picker: the driver's route for another day ----
+  {
+    const { addDays } = await import("../server/util.js");
+    const st = await admin("/api/state");
+    const tomorrow = addDays(st.today, 1);
+    const yesterday = addDays(st.today, -1);
+    const size = st.sizes.find((s) => s.active && s.yards === 20);
+    const mk = async (body) => (await admin("/api/jobs", { method: "POST", body: { customerName: "Day Picker Co", address: "5 Day Rd, Puyallup, WA", sizeId: size.id, driverId: "driver-maria", truckId: "truck-1", jobType: "hourly", ...body } })).job;
+    const tJob = await mk({ scheduledDate: tomorrow, customerName: "Tomorrow Day Co" });
+    const yJob = await mk({ scheduledDate: yesterday, customerName: "Yesterday Day Co" });
+    const todayRoute = await maria("/api/my/route");
+    const tRoute = await maria(`/api/my/route?date=${tomorrow}`);
+    const yRoute = await maria(`/api/my/route?date=${yesterday}`);
+    assert(tRoute.date === tomorrow && tRoute.today === st.today, "driver route accepts a date and still reports today");
+    assert(tRoute.jobs.some((j) => j.id === tJob.id) && !tRoute.jobs.some((j) => j.id === yJob.id), "tomorrow's route lists tomorrow's stops only");
+    assert(yRoute.jobs.some((j) => j.id === yJob.id) && !yRoute.jobs.some((j) => j.id === tJob.id), "yesterday's route lists yesterday's stops only");
+    assert(!todayRoute.jobs.some((j) => j.id === tJob.id || j.id === yJob.id), "today's route leaves out other days");
+    assert(tRoute.jobs.every((j) => j.scheduledDate === tomorrow) && yRoute.jobs.every((j) => j.scheduledDate === yesterday), "every stop on a picked day is scheduled that day");
+    assert(JSON.stringify(tRoute.pretripLock) === JSON.stringify(todayRoute.pretripLock), "the pre-trip lock is today's on another day");
+    const truckToday = todayRoute.pretrip.trucks.find((t) => t.truckId === "truck-1")?.status;
+    assert(tRoute.pretrip.trucks.find((t) => t.truckId === "truck-1")?.status === truckToday && truckToday === "done", "pre-trip status on another day is today's");
+    assert(!tRoute.pretripLock.locked, "maria is unlocked today");
+    const done = await maria(`/api/jobs/${yJob.id}`, { method: "PATCH", body: { status: "done" } });
+    assert(done.job.status === "done", "a driver who did today's DVIR can finish a stop scheduled on another day");
+    await rejects(maria("/api/my/route?date=2026-13-40"), /day|date/i, "a bad date is refused");
+  }
+
   console.log("selfcheck ok");
 } catch (err) {
   console.error(err);

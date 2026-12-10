@@ -1081,7 +1081,7 @@ export async function updateJob(id, input, user) {
     assertDriverPretripUnlocked(user, existing.truck_id || fields.truckId);
   }
   if (user.role === "driver" && (nextStatus === "en_route" || nextStatus === "done") && nextStatus !== existing.status) {
-    assertDriverMayMarkStop(user.driverId, fields.truckId, fields.scheduledDate);
+    assertDriverMayMarkStop(user.driverId, fields.truckId, companyToday()); // today's DVIR counts, whatever day the stop is scheduled
   }
   let effectApplied = existing.effect_applied ? 1 : 0;
   let completedAt = existing.completed_at;
@@ -2247,12 +2247,22 @@ export function driverRoute(driverId, date) {
   const jobs = db.prepare(
     `${JOB_SELECT} WHERE j.driver_id = ? AND j.scheduled_date = ? AND j.status != 'cancelled' ORDER BY j.route_order, j.created_at`,
   ).all(driverId, day).map(mapJob);
-  const pretrip = pretripBoard(day).drivers.find((item) => item.driverId === driverId) || {
+  // The pre-trip (DVIR) is always today's, even when the driver is looking at another day's stops,
+  // so the lock and the "can start/finish" check never change just because the date changed.
+  const pretrip = pretripBoard(today).drivers.find((item) => item.driverId === driverId) || {
     driverId,
     driverName: driver.name,
     trucks: [],
     untruckedStops: 0,
   };
+  if (day !== today) {
+    // Trucks used only on the viewed day still get today's DVIR status, so the phone and the server agree.
+    for (const job of jobs) {
+      if (!job.truckId || pretrip.trucks.some((t) => t.truckId === job.truckId)) continue;
+      const truck = db.prepare("SELECT name FROM trucks WHERE id = ?").get(job.truckId);
+      pretrip.trucks.push({ truckId: job.truckId, truckName: truck?.name || "Truck", ...inspectionStatus(driverId, job.truckId, today) });
+    }
+  }
   const jobIds = jobs.map((job) => job.id);
   const attachments = jobIds.length
     ? db.prepare(`${ATTACHMENT_SELECT} WHERE a.job_id IN (${jobIds.map(() => "?").join(",")}) ORDER BY a.created_at`).all(...jobIds).map(mapAttachment)
@@ -2414,7 +2424,7 @@ export function timerAction(jobId, input, user) {
   if (user.role === "driver") {
     if (job.driver_id !== user.driverId) throw httpError(403, "That stop is on someone else's route.");
     assertDriverPretripUnlocked(user, job.truck_id);
-    assertDriverMayMarkStop(user.driverId, job.truck_id, job.scheduled_date);
+    assertDriverMayMarkStop(user.driverId, job.truck_id, companyToday()); // today's DVIR counts, whatever day the stop is scheduled
   }
   const when = input.at && !Number.isNaN(Date.parse(input.at)) ? new Date(input.at).toISOString() : nowIso();
   const open = db.prepare("SELECT * FROM time_segments WHERE job_id = ? AND ended_at IS NULL").get(jobId);

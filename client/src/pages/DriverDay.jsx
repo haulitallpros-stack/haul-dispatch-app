@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { api } from "../api.js";
 import { shrinkPhoto, stampText } from "../image.js";
 import { cacheRoute, flushQueue, pendingCount, readRoute, enqueue, listQueue } from "../offline.js";
-import { formatLong, formatStamp, jobLabel, pretripLabel, PHOTO_LABELS } from "../model.js";
+import { addDays, formatDay, formatLong, formatStamp, jobLabel, pretripLabel, PHOTO_LABELS } from "../model.js";
 import { Gallery } from "../components/Gallery.jsx";
 import { DvirForm } from "../components/Dvir.jsx";
 import NavigateButton from "../components/NavigateButton.jsx";
@@ -14,6 +14,23 @@ import { tonsInput, tonsText } from "../tons.js";
 import { ISSUE_CHOICES, NEEDS_DUMP_SITE, TICKET_TYPES, doneMessage, jobWord, mainLabel, nextAfter, pickFocus, stepFor, ticketMissing } from "../driverFlow.js";
 
 const newId = () => (crypto.randomUUID ? crypto.randomUUID() : `id-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+// The day the driver picked stays picked across a refresh (sessionStorage), but a fresh app open starts on today.
+const DAY_KEY = "hiap-driver-day";
+const isDay = (v) => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v);
+function readPickedDay() {
+  try { const v = sessionStorage.getItem(DAY_KEY); return isDay(v) ? v : ""; } catch { return ""; }
+}
+function savePickedDay(day) {
+  try { if (day) sessionStorage.setItem(DAY_KEY, day); else sessionStorage.removeItem(DAY_KEY); } catch { /* private mode */ }
+}
+function dayWord(date, today) {
+  if (!date || !today || date === today) return "Today";
+  if (date === addDays(today, 1)) return "Tomorrow";
+  if (date === addDays(today, -1)) return "Yesterday";
+  const diff = Math.round((Date.parse(`${date}T00:00:00Z`) - Date.parse(`${today}T00:00:00Z`)) / 86400000);
+  return diff > 0 ? `In ${diff} days` : `${-diff} days ago`;
+}
+
 const isStandalone = () => {
   try { return window.matchMedia?.("(display-mode: standalone)").matches || navigator.standalone === true; } catch { return false; }
 };
@@ -47,6 +64,11 @@ export default function DriverDay({ user, onLogout }) {
   const [issueDraft, setIssueDraft] = useState({ reason: "", note: "", photo: null });
   const [extraDraft, setExtraDraft] = useState(null);
   const [sun, setSun] = useState(() => { try { return localStorage.getItem("hiap-sun") === "on"; } catch { return false; } });
+  const [pickedDay, setPickedDay] = useState(readPickedDay); // "" = today
+  const [dayMissing, setDayMissing] = useState(false); // offline and this day was never saved on the phone
+  const pickedRef = useRef(pickedDay);
+  const loadSeq = useRef(0);
+  const dataRef = useRef(null);
   const camRef = useRef(null);
   const libRef = useRef(null);
   const camPurpose = useRef(null);
@@ -54,29 +76,56 @@ export default function DriverDay({ user, onLogout }) {
   const jobError = (id, msg) => setJobErrors((cur) => ({ ...cur, [id]: msg }));
 
   async function refresh() {
+    const want = pickedRef.current;
+    const seq = ++loadSeq.current;
     let body0 = null;
     try {
-      const body = await api("/api/my/route");
+      const body = await api(`/api/my/route${want ? `?date=${encodeURIComponent(want)}` : ""}`);
+      if (seq !== loadSeq.current) return;
       body0 = body;
+      dataRef.current = body;
       setData(body);
+      setDayMissing(false);
       setError("");
       setOffline(false);
       await cacheRoute(body);
     } catch (err) {
-      const cached = await readRoute().catch(() => null);
+      const cached = await readRoute(want).catch(() => null);
+      if (seq !== loadSeq.current) return;
       if (cached) {
         body0 = cached;
+        dataRef.current = cached;
         setData(cached);
+        setDayMissing(false);
         setOffline(true);
-      } else setError(err.message);
+      } else if (err.offline && dataRef.current) {
+        // Offline and this day isn't saved: keep the screen, say so, and don't pass off another day's stops.
+        setDayMissing(true);
+        setOffline(true);
+      } else if (!dataRef.current) setError(err.message);
     }
     setPending(await pendingCount().catch(() => 0));
     const queue = await listQueue().catch(() => []);
+    if (!body0) body0 = dataRef.current;
     const queuedDvirs = queue.filter((item) => item.path === "/api/inspections" && item.method === "POST" && (!body0 || item.pretripDate === body0.pretripLock?.date));
     const oos = queuedDvirs.flatMap((item) => item.oosFail || []);
     setQueuedOos(oos);
     // A queued DVIR with an out-of-service defect never unlocks the loads, even before it syncs.
     setQueuedPretrip(queuedDvirs.length > 0 && oos.length === 0);
+  }
+
+  function pickDay(day, today) {
+    const next = isDay(day) && day !== today ? day : "";
+    if (next === pickedRef.current) return;
+    pickedRef.current = next;
+    setPickedDay(next);
+    savePickedDay(next);
+    setFocusId(null);
+    setTicketFor(null);
+    setTicketDraft(null);
+    setFlash(null);
+    setSheet(null);
+    refresh();
   }
 
   async function sync() {
@@ -118,7 +167,14 @@ export default function DriverDay({ user, onLogout }) {
       await enqueue({ path, method, body, ...extra });
       setPending(await pendingCount());
       if (path === "/api/inspections") setQueuedPretrip(true);
-      if (optimistic) setData((cur) => optimistic(cur));
+      if (optimistic) {
+        setData((cur) => {
+          const next = optimistic(cur);
+          dataRef.current = next;
+          cacheRoute(next).catch(() => {}); // keep the saved copy in step, so switching days offline keeps the change
+          return next;
+        });
+      }
       return { queued: true };
     };
     if (!navigator.onLine) return queueIt();
@@ -209,10 +265,14 @@ export default function DriverDay({ user, onLogout }) {
 
   if (!data) return <div className="boot">{error || "Loading your route…"}</div>;
   const tz = data.company?.tz;
-  const jobs = data.jobs || [];
-  const attachments = data.attachments || [];
+  const today = data.today;
+  const shownDay = pickedDay || data.today;
+  const notToday = shownDay !== data.today;
+  const stale = dayMissing || data.date !== shownDay; // showing a day whose stops aren't loaded (yet)
+  const jobs = stale ? [] : data.jobs || [];
+  const attachments = stale ? [] : data.attachments || [];
   const filesFor = (jobId) => attachments.filter((f) => f.jobId === jobId);
-  const locked = !!data.pretripLock?.locked && !queuedPretrip;
+  const locked = !!data.pretripLock?.locked && !queuedPretrip; // today's DVIR lock applies on every day shown
   const needsPretrip = (data.pretrip?.trucks || []).some((t) => t.status === "missing");
   const clearedFor = (job) => !job.truckId || data.pretrip?.trucks?.find((t) => t.truckId === job.truckId)?.status === "done";
   const ticketJob = ticketFor ? jobs.find((j) => j.id === ticketFor) : null;
@@ -446,7 +506,14 @@ export default function DriverDay({ user, onLogout }) {
             <button type="button" className="btn tiny secondary" onClick={() => setSyncNote("")} aria-label="Dismiss">OK</button>
           </div>
         ) : null}
-        <h1 className="driver-date">{formatLong(data.date, tz)}</h1>
+        <DayPicker shown={shownDay} today={data.today} tz={tz} onPick={(day) => pickDay(day, data.today)} />
+        {notToday ? (
+          <div className={`day-banner${shownDay < data.today ? " past" : " future"}`} role="status">
+            <span><strong>Viewing {formatDay(shownDay, tz)} ({dayWord(shownDay, data.today).toLowerCase()}), not today.</strong> Stops below are for that day.</span>
+            <button type="button" className="btn day-today" onClick={() => pickDay("", data.today)}>Today</button>
+          </div>
+        ) : null}
+        {dayMissing ? <p className="banner" role="status">You're offline and {formatDay(shownDay, tz)} isn't saved on this phone. It will load when the signal comes back.</p> : null}
         {!isStandalone() ? <p className="muted install-hint">Add this page to your home screen. Stops, photos and tickets save on the phone and sync when the signal comes back.</p> : null}
         {locked ? <LockedLoads count={data.lockedJobs || 0} lock={data.pretripLock} needsPretrip={needsPretrip} queuedOos={queuedOos} onStart={() => { setShowPretrip(true); document.getElementById("pretrip-area")?.scrollIntoView({ behavior: "smooth" }); }} /> : null}
         <div id="pretrip-area" />
@@ -462,7 +529,7 @@ export default function DriverDay({ user, onLogout }) {
             <div className="done-check" aria-hidden="true">{flash.flagged ? "⚑" : "✓"}</div>
             <h2>{flash.title}</h2>
             <p>{flash.text}</p>
-            {focus ? <p className="muted">Next stop: <strong>{focus.customerName}</strong></p> : <p className="muted">That's the last stop for today.</p>}
+            {focus ? <p className="muted">Next stop: <strong>{focus.customerName}</strong></p> : <p className="muted">That's the last stop for {notToday ? "this day" : "today"}.</p>}
           </section>
         ) : null}
 
@@ -482,8 +549,8 @@ export default function DriverDay({ user, onLogout }) {
         ) : null}
 
         {!locked && upcoming.length ? (
-          <section className="stop-list" aria-label="Later today">
-            <h3>{focus && focus.status !== "done" ? "Later today" : "Open stops"}</h3>
+          <section className="stop-list" aria-label={notToday ? "Later this day" : "Later today"}>
+            <h3>{focus && focus.status !== "done" ? (notToday ? "Later this day" : "Later today") : "Open stops"}</h3>
             {upcoming.map((job) => (
               <button key={job.id} type="button" className={`stop-row${job.issue ? " flagged" : ""}`} onClick={() => { setFocusId(job.id); setTicketFor(null); setFlash(null); window.scrollTo({ top: 0, behavior: "smooth" }); }}>
                 <span className="stop-row-no">{stopNo(job)}</span>
@@ -499,12 +566,12 @@ export default function DriverDay({ user, onLogout }) {
         ) : null}
 
         {!locked && doneToday.length ? (
-          <DoneToday jobs={doneToday} attachments={attachments} stopNo={stopNo}
+          <DoneToday jobs={doneToday} attachments={attachments} stopNo={stopNo} label={notToday ? "Done this day" : "Done today"}
             onAddTicket={(job) => { setTicketFor(job.id); setTicketDraft(null); setFlash(null); window.scrollTo({ top: 0, behavior: "smooth" }); }} />
         ) : null}
 
-        {!jobs.length && !locked && !(data.pretripLock?.locked && queuedPretrip) ? <p className="banner">No stops on this day.</p> : null}
-        {!locked && jobs.length && !focus && !flash ? <p className="banner all-done">All of today's stops are done. Nice work.</p> : null}
+        {!stale && !jobs.length && !locked && !(data.pretripLock?.locked && queuedPretrip) ? <p className="banner">{notToday ? `No stops on ${formatDay(shownDay, tz)}.` : "No stops on this day."}</p> : null}
+        {!locked && jobs.length && !focus && !flash ? <p className="banner all-done">All of {notToday ? "this day's" : "today's"} stops are done. Nice work.</p> : null}
         {data.pretripLock?.locked && queuedPretrip ? <p className="banner">Pre-trip saved on this phone and waiting to sync. Your loads will show once it syncs.</p> : null}
       </main>
 
@@ -797,13 +864,13 @@ function TicketCard({ job, flash, draft, setDraft, facilities, error, busy }) {
   );
 }
 
-function DoneToday({ jobs, attachments, stopNo, onAddTicket }) {
+function DoneToday({ jobs, attachments, stopNo, onAddTicket, label = "Done today" }) {
   const [open, setOpen] = useState(false);
   const missing = jobs.filter((j) => ticketMissing(j, attachments));
   return (
     <section className="done-today">
       <button type="button" className="done-toggle" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
-        <strong>Done today · {jobs.length}</strong>
+        <strong>{label} · {jobs.length}</strong>
         <span>{missing.length ? `${missing.length} ticket${missing.length === 1 ? "" : "s"} missing · ` : ""}{open ? "Hide" : "Show"}</span>
       </button>
       {open || missing.length ? (
@@ -1037,5 +1104,25 @@ function Places({ facilities, yards }) {
         </div>
       ) : null}
     </section>
+  );
+}
+
+// Day switcher: ‹ prev · the date (tap to open the phone's calendar) · next › · Today.
+function DayPicker({ shown, today, tz, onPick }) {
+  const notToday = shown !== today;
+  return (
+    <div className={`day-picker${notToday ? " other-day" : ""}`} role="group" aria-label="Choose a day">
+      <button type="button" className="day-arrow" aria-label="Previous day" onClick={() => onPick(addDays(shown, -1), today)}>‹</button>
+      <div className="day-center">
+        <label className="day-label">
+          <span className="day-kicker">{dayWord(shown, today)}</span>
+          <span className="driver-date">{formatLong(shown, tz)}</span>
+          <span className="day-cal" aria-hidden="true">📅 Change day</span>
+          <input className="day-input" type="date" value={shown} aria-label="Pick a day"
+            onChange={(e) => e.target.value && onPick(e.target.value, today)} />
+        </label>
+      </div>
+      <button type="button" className="day-arrow" aria-label="Next day" onClick={() => onPick(addDays(shown, 1), today)}>›</button>
+    </div>
   );
 }

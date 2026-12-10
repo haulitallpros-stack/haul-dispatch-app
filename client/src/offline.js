@@ -24,20 +24,33 @@ function txDone(tx) {
 export async function cacheRoute(data) {
   const db = await openDb();
   const tx = db.transaction("kv", "readwrite");
-  tx.objectStore("kv").put(data, "route");
+  const store = tx.objectStore("kv");
+  if (data?.date) store.put(data, `route:${data.date}`);
+  // The plain "route" slot always holds today's route, so opening the app offline still shows today.
+  if (!data?.date || !data?.today || data.date === data.today) store.put(data, "route");
   await txDone(tx);
 }
 
-export async function readRoute() {
-  const db = await openDb();
-  const tx = db.transaction("kv", "readonly");
-  const value = await new Promise((resolve, reject) => {
-    const request = tx.objectStore("kv").get("route");
+function kvGet(tx, key) {
+  return new Promise((resolve, reject) => {
+    const request = tx.objectStore("kv").get(key);
     request.onsuccess = () => resolve(request.result || null);
     request.onerror = () => reject(request.error);
   });
+}
+
+// Reads the saved route for one day. With no date (or today's date) it falls back to the plain "route" slot.
+// Returns null when that day was never saved on this phone, so another day's stops are never shown as this day's.
+export async function readRoute(date = "") {
+  const db = await openDb();
+  const tx = db.transaction("kv", "readonly");
+  const byDay = date ? await kvGet(tx, `route:${date}`) : null;
+  const plain = await kvGet(tx, "route");
   await txDone(tx);
-  return value;
+  if (byDay) return byDay;
+  if (!plain) return null;
+  if (!date || plain.date === date) return plain;
+  return null;
 }
 
 export async function enqueue(item) {

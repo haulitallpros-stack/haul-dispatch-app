@@ -850,3 +850,24 @@ th { font-weight: 600; color: var(--muted); font-size: 14px; }
 }
 .driver-v2 .topbar .btn.tiny { padding: 6px 12px; white-space: nowrap; }
 .action-bar { box-sizing: border-box; width: 100%; }
+
+/* ---------- Driver day picker: ‹ prev · tap the date · next › ---------- */
+.day-picker { display: grid; grid-template-columns: 60px minmax(0, 1fr) 60px; gap: 8px; align-items: stretch; margin: 6px 0 8px; }
+.day-picker .day-arrow { min-width: 60px; min-height: 64px; border-radius: 14px; border: 2px solid var(--charcoal); background: var(--card); color: var(--charcoal); font-size: 40px; line-height: 1; font-weight: 700; padding: 0 0 6px; cursor: pointer; }
+.day-picker .day-arrow:active { background: var(--charcoal); color: #fff; }
+.day-center { position: relative; min-width: 0; }
+.day-label { position: relative; display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 64px; padding: 4px 6px; border-radius: 14px; border: 2px dashed #9a9a9a; background: var(--card); text-align: center; cursor: pointer; overflow: hidden; }
+.day-label .driver-date { font-family: var(--display); font-size: 22px; line-height: 1.15; margin: 0; }
+.day-kicker { font-size: 12px; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+.day-cal { font-size: 12px; font-weight: 600; color: var(--muted); margin-top: 2px; }
+.day-input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; border: 0; padding: 0; margin: 0; font-size: 16px; }
+.day-label:focus-within { outline: 3px solid var(--charcoal); outline-offset: 2px; }
+.day-picker.other-day .day-label { border-style: solid; border-color: #b7791f; background: #fff4d6; }
+.day-picker.other-day .day-kicker { color: #8a5a00; }
+.day-banner { display: flex; align-items: center; gap: 10px; padding: 10px 12px; margin: 0 0 10px; border-radius: 14px; background: #fff4d6; border: 2px solid #b7791f; color: #5c3d00; font-size: 16px; }
+.day-banner.past { background: #e8eefc; border-color: #3b5bdb; color: #1c2f7a; }
+.day-banner span { flex: 1 1 auto; }
+.day-banner .day-today { flex: none; min-width: 84px; min-height: 56px; }
+.driver-v2.sun .day-picker .day-arrow, .driver-v2.sun .day-label { background: #000; color: #fff; border-color: #fff; }
+.driver-v2.sun .day-kicker, .driver-v2.sun .day-cal { color: #fff; }
+.driver-v2.sun .day-banner { background: #000; color: #ffd43b; border-color: #ffd43b; }
