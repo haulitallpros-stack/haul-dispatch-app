@@ -9,6 +9,12 @@ function tonsText(n) {
   return "";
 }
 
+// Two kinds: a dump finished, and a driver's "Couldn't complete" flag.
+export function notifTitle(n) {
+  if (n.kind === "job_issue") return `Couldn't complete${n.customerName ? ` · ${n.customerName}` : ""}`;
+  return `Dump completed${n.canNumber ? ` · Can ${n.canNumber}` : ""}`;
+}
+
 export function useNotifications(enabled) {
   const [state, setState] = useState({ notifications: [], unread: 0 });
   const [fresh, setFresh] = useState(null);
@@ -59,7 +65,7 @@ export function NotificationPanel({ notifications, unread, onClose, onOpen, onRe
         <div className="sheet-head">
           <div>
             <h2>Notifications</h2>
-            <p className="muted">{unread ? `${unread} unread` : "All caught up"} · dump completed</p>
+            <p className="muted">{unread ? `${unread} unread` : "All caught up"} · dumps and driver flags</p>
           </div>
           <button className="btn secondary tiny" type="button" onClick={onClose}>Close</button>
         </div>
@@ -69,20 +75,21 @@ export function NotificationPanel({ notifications, unread, onClose, onOpen, onRe
             <button
               key={n.id}
               type="button"
-              className={n.read ? "notif-item" : "notif-item unread"}
+              className={`${n.read ? "notif-item" : "notif-item unread"}${n.kind === "job_issue" ? " issue" : ""}`}
               onClick={() => { if (!n.read) onRead(n.id); onOpen(n); }}
             >
               <div className="notif-top">
-                <strong>Dump completed{n.canNumber ? ` · Can ${n.canNumber}` : ""}</strong>
+                <strong>{notifTitle(n)}</strong>
                 {!n.read ? <span className="notif-dot" aria-label="Unread" /> : null}
               </div>
               <div>{n.driverName ? `${n.driverName}` : "Driver"}{n.facilityName ? ` · ${n.facilityName}` : ""}</div>
-              {n.customerName ? <div>Customer: {n.customerName}</div> : null}
+              {n.kind === "job_issue" && n.detail ? <div>{n.detail}</div> : null}
+              {n.customerName && n.kind !== "job_issue" ? <div>Customer: {n.customerName}</div> : null}
               {n.ticketNumber || tonsText(n) ? <div className="muted">{n.ticketNumber ? `Ticket #${n.ticketNumber}` : ""}{n.ticketNumber && tonsText(n) ? " · " : ""}{tonsText(n)}</div> : null}
               <div className="muted">{formatStamp(n.occurredAt)}</div>
             </button>
           ))}
-          {!notifications.length ? <p className="muted">No dump notifications yet.</p> : null}
+          {!notifications.length ? <p className="muted">No notifications yet.</p> : null}
         </div>
       </div>
     </div>
@@ -98,8 +105,8 @@ export function NotificationToast({ item, onOpen, onClose }) {
   return (
     <div className="notif-toast" role="status">
       <button type="button" className="notif-toast-body" onClick={() => onOpen(item)}>
-        <strong>Dump completed{item.canNumber ? ` · Can ${item.canNumber}` : ""}</strong>
-        <span>{[item.driverName, item.facilityName].filter(Boolean).join(" · ")}</span>
+        <strong>{notifTitle(item)}</strong>
+        <span>{item.kind === "job_issue" ? [item.driverName, item.detail].filter(Boolean).join(" · ") : [item.driverName, item.facilityName].filter(Boolean).join(" · ")}</span>
       </button>
       <button type="button" className="notif-toast-close" onClick={onClose} aria-label="Dismiss">×</button>
     </div>

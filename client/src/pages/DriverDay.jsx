@@ -1,15 +1,28 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../api.js";
 import { shrinkPhoto, stampText } from "../image.js";
 import { cacheRoute, flushQueue, pendingCount, readRoute, enqueue, listQueue } from "../offline.js";
-import { formatLong, formatStamp, jobLabel, mapsUrl, pretripLabel } from "../model.js";
-import { Gallery, Uploader } from "../components/Gallery.jsx";
+import { formatLong, formatStamp, jobLabel, pretripLabel, PHOTO_LABELS } from "../model.js";
+import { Gallery } from "../components/Gallery.jsx";
 import { DvirForm } from "../components/Dvir.jsx";
 import NavigateButton from "../components/NavigateButton.jsx";
 import LocationSheet from "../components/LocationSheet.jsx";
 import { CancelDialog } from "../components/CancelDelete.jsx";
 import { SiteTag } from "../components/Sites.jsx";
 import { byNumber, statusLabel } from "../model.js";
+import { tonsInput, tonsText } from "../tons.js";
+import { ISSUE_CHOICES, NEEDS_DUMP_SITE, TICKET_TYPES, doneMessage, jobWord, mainLabel, nextAfter, pickFocus, stepFor, ticketMissing } from "../driverFlow.js";
+
+const newId = () => (crypto.randomUUID ? crypto.randomUUID() : `id-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+const isStandalone = () => {
+  try { return window.matchMedia?.("(display-mode: standalone)").matches || navigator.standalone === true; } catch { return false; }
+};
+function currentCoords() {
+  return new Promise((resolve) => {
+    if (!navigator.geolocation) return resolve(null);
+    navigator.geolocation.getCurrentPosition((pos) => resolve({ lat: pos.coords.latitude, lng: pos.coords.longitude }), () => resolve(null), { timeout: 8000, maximumAge: 60000 });
+  });
+}
 
 export default function DriverDay({ user, onLogout }) {
   const [data, setData] = useState(null);
@@ -17,7 +30,6 @@ export default function DriverDay({ user, onLogout }) {
   const [offline, setOffline] = useState(!navigator.onLine);
   const [pending, setPending] = useState(0);
   const [syncNote, setSyncNote] = useState("");
-  const [confirm, setConfirm] = useState(null);
   const [proofs, setProofs] = useState({});
   const [locating, setLocating] = useState(null);
   const [queuedPretrip, setQueuedPretrip] = useState(false);
@@ -25,6 +37,20 @@ export default function DriverDay({ user, onLogout }) {
   const [showPretrip, setShowPretrip] = useState(false);
   const [canceling, setCanceling] = useState(null);
   const [jobErrors, setJobErrors] = useState({});
+  const [focusId, setFocusId] = useState(null);
+  const [ticketFor, setTicketFor] = useState(null); // job id whose dump ticket is being added
+  const [ticketDraft, setTicketDraft] = useState(null); // { jobId, file, takenAt, fields, reading }
+  const [flash, setFlash] = useState(null); // { jobId, title, text }
+  const [cans, setCans] = useState({}); // jobId -> { full, empty, editing, facilityId }
+  const [busy, setBusy] = useState("");
+  const [sheet, setSheet] = useState(null); // { type: "issue" | "more", jobId }
+  const [issueDraft, setIssueDraft] = useState({ reason: "", note: "", photo: null });
+  const [extraDraft, setExtraDraft] = useState(null);
+  const [sun, setSun] = useState(() => { try { return localStorage.getItem("hiap-sun") === "on"; } catch { return false; } });
+  const camRef = useRef(null);
+  const libRef = useRef(null);
+  const camPurpose = useRef(null);
+  const flashTimer = useRef(null);
   const jobError = (id, msg) => setJobErrors((cur) => ({ ...cur, [id]: msg }));
 
   async function refresh() {
@@ -80,39 +106,121 @@ export default function DriverDay({ user, onLogout }) {
     window.addEventListener("offline", off);
     const es = new EventSource("/api/events");
     es.onmessage = () => { if (navigator.onLine) refresh(); };
-    return () => { window.removeEventListener("online", on); window.removeEventListener("offline", off); es.close(); };
+    return () => { window.removeEventListener("online", on); window.removeEventListener("offline", off); es.close(); clearTimeout(flashTimer.current); };
   }, []);
 
+  useEffect(() => {
+    try { localStorage.setItem("hiap-sun", sun ? "on" : "off"); } catch { /* private mode */ }
+  }, [sun]);
+
   async function write(path, method, body, optimistic, extra = {}) {
-    if (!navigator.onLine) {
+    const queueIt = async () => {
       await enqueue({ path, method, body, ...extra });
       setPending(await pendingCount());
       if (path === "/api/inspections") setQueuedPretrip(true);
       if (optimistic) setData((cur) => optimistic(cur));
       return { queued: true };
-    }
+    };
+    if (!navigator.onLine) return queueIt();
     try {
       const result = await api(path, { method, body });
       await refresh();
       return result;
     } catch (err) {
       if (err.offline) {
-        await enqueue({ path, method, body, ...extra });
-        setPending(await pendingCount());
-        if (path === "/api/inspections") setQueuedPretrip(true);
         setOffline(true);
-        if (optimistic) setData((cur) => optimistic(cur));
-        return { queued: true };
+        return queueIt();
       }
       throw err;
     }
   }
 
+  const patchJob = (id, change) => (cur) => ({ ...cur, jobs: cur.jobs.map((j) => (j.id === id ? { ...j, ...change } : j)) });
+
+  function showFlash(next, ms = 1800) {
+    clearTimeout(flashTimer.current);
+    setFlash(next);
+    flashTimer.current = setTimeout(() => setFlash(null), ms);
+  }
+
+  // ----- the shared camera: inputs stay mounted so a re-render never loses the photo -----
+  function openCamera(purpose, { library = false } = {}) {
+    camPurpose.current = purpose;
+    const input = library ? libRef.current : camRef.current;
+    if (input) { input.value = ""; input.click(); }
+  }
+
+  async function onCameraFile(event) {
+    const input = event.target;
+    const file = input.files?.[0];
+    const purpose = camPurpose.current;
+    input.value = "";
+    if (!file || !purpose) return;
+    const { kind, jobId } = purpose;
+    setBusy(kind === "ticket" ? "Preparing ticket photo…" : "Preparing photo…");
+    jobError(jobId, "");
+    try {
+      if (kind === "ticket") {
+        // Tickets keep more detail so the numbers stay readable.
+        const dataUrl = await shrinkPhoto(file, { max: 2400, quality: 0.85 });
+        const draft = { jobId, file: dataUrl, takenAt: new Date().toISOString(), fields: {}, reading: "" };
+        setTicketDraft(draft);
+        setBusy("");
+        readTicket(draft);
+        return;
+      }
+      const coords = await currentCoords();
+      const takenAt = new Date().toISOString();
+      const stamped = await shrinkPhoto(file, { max: 2000, quality: 0.8, stamp: stampText(takenAt, coords, tz) });
+      const photo = { file: stamped, takenAt, lat: coords?.lat ?? null, lng: coords?.lng ?? null };
+      if (kind === "proof") setProofs((p) => ({ ...p, [jobId]: photo }));
+      else if (kind === "issue") setIssueDraft((d) => ({ ...d, photo }));
+      else if (kind === "extra") setExtraDraft({ jobId, ...photo, label: "", caption: "" });
+    } catch (err) {
+      jobError(jobId, err.message || "Couldn't use that photo. Try again.");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function readTicket(draft) {
+    if (!navigator.onLine) {
+      setTicketDraft((d) => (d && d.file === draft.file ? { ...d, reading: "No signal, so the ticket wasn't read. Type the tons; the photo is saved with it." } : d));
+      return;
+    }
+    setTicketDraft((d) => (d && d.file === draft.file ? { ...d, reading: "Reading the ticket…" } : d));
+    try {
+      const result = await api("/api/ocr", { method: "POST", body: { file: draft.file } });
+      const f = result.fields || {};
+      const fields = result.ok && f.found ? {
+        ticketNumber: f.ticketNumber || "",
+        facilityId: f.facilityId || "",
+        grossTons: tonsInput(f.grossTons, f.grossLb),
+        tareTons: tonsInput(f.tareTons, f.tareLb),
+        netTons: tonsInput(f.netTons, f.netLb),
+        ticketFee: f.ticketFee != null ? String(f.ticketFee) : "",
+      } : {};
+      const reading = result.ok && f.found ? "Check the numbers, then save." : (result.error || "Couldn't read that ticket. Type the tons.");
+      setTicketDraft((d) => (d && d.file === draft.file ? { ...d, reading, fields: { ...fields, ...pruneEmpty(d.fields) } } : d));
+    } catch {
+      setTicketDraft((d) => (d && d.file === draft.file ? { ...d, reading: "Couldn't read that ticket. Type the tons." } : d));
+    }
+  }
+
   if (!data) return <div className="boot">{error || "Loading your route…"}</div>;
   const tz = data.company?.tz;
-  const filesFor = (jobId) => (data.attachments || []).filter((f) => f.jobId === jobId);
+  const jobs = data.jobs || [];
+  const attachments = data.attachments || [];
+  const filesFor = (jobId) => attachments.filter((f) => f.jobId === jobId);
   const locked = !!data.pretripLock?.locked && !queuedPretrip;
   const needsPretrip = (data.pretrip?.trucks || []).some((t) => t.status === "missing");
+  const clearedFor = (job) => !job.truckId || data.pretrip?.trucks?.find((t) => t.truckId === job.truckId)?.status === "done";
+  const ticketJob = ticketFor ? jobs.find((j) => j.id === ticketFor) : null;
+  const focus = locked ? null : ticketJob || pickFocus(jobs, focusId);
+  const upcoming = locked ? [] : jobs.filter((j) => j.status !== "done" && j.id !== focus?.id);
+  const doneToday = jobs.filter((j) => j.status === "done");
+  const stopNo = (job) => jobs.findIndex((j) => j.id === job.id) + 1;
+
   async function submitDvir(truck, body, meta) {
     const oos = meta?.oosLabels || [];
     const optimistic = (cur) => ({
@@ -134,15 +242,202 @@ export default function DriverDay({ user, onLogout }) {
     return result;
   }
 
+  // ----- the steps -----
+  function canState(job) {
+    const live = (data.dumpsters || []).filter((c) => !c.retired);
+    const suggested = live.find((c) => c.id === job.dumpsterId);
+    const swap = job.jobType === "swap";
+    // On a swap the office sometimes picks the empty can it is sending (still in the yard) as the suggested can.
+    const suggestedIsEmpty = swap && suggested && suggested.status === "in_yard" && !job.emptyDumpsterNumber;
+    const base = {
+      full: suggestedIsEmpty ? "" : job.dumpsterNumber || "",
+      empty: job.emptyDumpsterNumber || (suggestedIsEmpty ? suggested.number : ""),
+      editing: false,
+      facilityId: job.facilityId || ((data.facilities || []).length === 1 ? data.facilities[0].id : ""),
+    };
+    const merged = { ...base, ...(cans[job.id] || {}) };
+    // The painted number as typed ("2108") resolves to the fleet number ("21-08") for the button label.
+    merged.fullNumber = live.find((c) => norm(c.number) === norm(merged.full))?.number || "";
+    merged.emptyNumber = live.find((c) => norm(c.number) === norm(merged.empty))?.number || "";
+    return merged;
+  }
+  const setCan = (job, change) => setCans((cur) => {
+    const { fullNumber, emptyNumber, ...now } = canState(job); // derived, not stored
+    return { ...cur, [job.id]: { ...now, ...change } };
+  });
+
+  function startDriving(job) {
+    if (job.status !== "scheduled") return;
+    jobError(job.id, "");
+    write(`/api/jobs/${job.id}`, "PATCH", { status: "en_route" }, patchJob(job.id, { status: "en_route" }))
+      .catch((e) => jobError(job.id, e.message));
+  }
+
+  function arrived(job) {
+    openCamera({ kind: "proof", jobId: job.id }); // first, while the tap still counts as a user gesture
+    if (job.arrivedAt) return;
+    write(`/api/jobs/${job.id}`, "PATCH", { arrived: true }, patchJob(job.id, { status: "en_route", arrivedAt: new Date().toISOString() }))
+      .catch((e) => jobError(job.id, e.message));
+  }
+
+  async function finish(job) {
+    const c = canState(job);
+    const live = (data.dumpsters || []).filter((x) => !x.retired);
+    const full = live.find((x) => norm(x.number) === norm(c.full));
+    const empty = live.find((x) => norm(x.number) === norm(c.empty));
+    if (!full) return jobError(job.id, c.full ? `No can numbered ${c.full}.` : "Enter the can number.");
+    if (job.jobType === "swap") {
+      if (!empty) return jobError(job.id, c.empty ? `No can numbered ${c.empty}.` : "Enter the empty can you're leaving.");
+      if (empty.id === full.id) return jobError(job.id, "The empty can has to be a different number than the full one.");
+    }
+    if (NEEDS_DUMP_SITE.has(job.jobType) && !job.facilityId && !c.facilityId) return jobError(job.id, "Pick the dump site for this load.");
+    const body = { status: "done", dumpsterNumber: full.number, proof: proofs[job.id] };
+    if (job.jobType === "swap") body.emptyDumpsterNumber = empty.number;
+    if (NEEDS_DUMP_SITE.has(job.jobType) && !job.facilityId) body.facilityId = c.facilityId;
+    setBusy("Finishing…");
+    jobError(job.id, "");
+    try {
+      const result = await write(`/api/jobs/${job.id}`, "PATCH", body, patchJob(job.id, { status: "done", pendingDone: true, dumpsterNumber: full.number, emptyDumpsterNumber: empty?.number || job.emptyDumpsterNumber, issue: null }));
+      setProofs((p) => { const next = { ...p }; delete next[job.id]; return next; });
+      setCans((cur) => { const next = { ...cur }; delete next[job.id]; return next; });
+      const text = result?.queued ? "Saved on this phone. It syncs when the signal comes back." : doneMessage({ ...job, dumpsterNumber: full.number }, result?.effect);
+      afterDone(job, text);
+    } catch (err) {
+      jobError(job.id, err.message || "Couldn't finish this stop. Try again.");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  function afterDone(job, text) {
+    const word = jobWord(job.jobType);
+    const title = `${word[0].toUpperCase()}${word.slice(1)} done`;
+    setFocusId(null);
+    if (TICKET_TYPES.has(job.jobType)) {
+      // Last step for swaps and pickups: the dump ticket. "Add later" never blocks.
+      setTicketFor(job.id);
+      setTicketDraft(null);
+      showFlash({ jobId: job.id, title, text, ticket: true }, 4000);
+    } else {
+      showFlash({ jobId: job.id, title, text });
+    }
+  }
+
+  async function hourly(job, action) {
+    jobError(job.id, "");
+    const at = new Date().toISOString();
+    const status = { start: "running", resume: "running", pause: "paused", stop: "stopped" }[action];
+    try {
+      await write(`/api/jobs/${job.id}/timer`, "POST", { action, at }, patchJob(job.id, { timerStatus: status, openStartedAt: status === "running" ? at : null, status: job.status === "scheduled" ? "en_route" : job.status }));
+    } catch (err) {
+      jobError(job.id, err.message);
+    }
+  }
+
+  async function finishHourly(job) {
+    setBusy("Finishing…");
+    jobError(job.id, "");
+    try {
+      const result = await write(`/api/jobs/${job.id}`, "PATCH", { status: "done" }, patchJob(job.id, { status: "done", timerStatus: "stopped", pendingDone: true, issue: null }));
+      afterDone(job, result?.queued ? "Saved on this phone. It syncs when the signal comes back." : `${job.billableLabel || "Time"} recorded.`);
+    } catch (err) {
+      jobError(job.id, err.message);
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function saveTicket(job) {
+    const d = ticketDraft;
+    if (!d?.file) return jobError(job.id, "Take the ticket photo first.");
+    const f = d.fields || {};
+    const net = f.netTons ?? "";
+    if (net === "" && (f.grossTons ?? "") === "") return jobError(job.id, "Enter the net tons from the ticket (e.g. 3.45).");
+    const clientId = d.clientId || newId();
+    setTicketDraft({ ...d, clientId });
+    const body = {
+      kind: "weight_ticket", jobId: job.id, file: d.file, clientId, takenAt: d.takenAt,
+      ticketNumber: f.ticketNumber || "", facilityId: f.facilityId || job.facilityId || null,
+      grossTons: f.grossTons || "", tareTons: f.tareTons || "", netTons: net, ticketFee: f.ticketFee || "",
+    };
+    setBusy("Saving ticket…");
+    jobError(job.id, "");
+    try {
+      const optimisticTons = net !== "" ? Number(net) : Number(f.grossTons) - Number(f.tareTons || 0);
+      const result = await write("/api/attachments", "POST", body, (cur) => ({
+        ...cur,
+        attachments: [...(cur.attachments || []), { id: clientId, kind: "weight_ticket", jobId: job.id, ticketNumber: body.ticketNumber, netTons: optimisticTons, url: d.file, pending: true }],
+      }));
+      setTicketDraft(null);
+      setTicketFor(null);
+      showFlash({ jobId: job.id, title: "Ticket saved", text: `${tonsText(Number.isFinite(optimisticTons) ? optimisticTons : null)} net${result?.queued ? " · syncs when the signal comes back" : ""}` });
+    } catch (err) {
+      jobError(job.id, err.message);
+    } finally {
+      setBusy("");
+    }
+  }
+
+  function ticketLater() {
+    setTicketDraft(null);
+    setTicketFor(null);
+    setFlash(null);
+  }
+
+  async function submitIssue(job) {
+    const d = issueDraft;
+    if (!d.reason) return jobError(job.id, "Pick what went wrong.");
+    if (d.reason === "other" && !d.note.trim()) return jobError(job.id, "Add a short note for \"Other\".");
+    const clientId = d.clientId || newId();
+    setIssueDraft({ ...d, clientId });
+    const reasonLabel = ISSUE_CHOICES.find((r) => r.id === d.reason)?.label || "Couldn't complete";
+    setBusy("Sending…");
+    jobError(job.id, "");
+    try {
+      const result = await write(`/api/jobs/${job.id}/issue`, "POST", { reason: d.reason, note: d.note.trim(), photo: d.photo, clientId },
+        patchJob(job.id, { issue: { reason: d.reason, reasonLabel, note: d.note.trim(), at: new Date().toISOString(), by: user.name, pending: true } }));
+      setSheet(null);
+      setIssueDraft({ reason: "", note: "", photo: null });
+      setFocusId(null);
+      const next = nextAfter(jobs, job.id);
+      showFlash({ jobId: job.id, title: "Flagged for the office", text: `${reasonLabel}${result?.queued ? " · syncs when the signal comes back" : ""}. The load stays on your list${next ? `; next up: ${next.customerName}` : ""}.`, flagged: true }, 2600);
+    } catch (err) {
+      jobError(job.id, err.message);
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function saveExtra(job) {
+    const d = extraDraft;
+    if (!d?.file) return;
+    const clientId = d.clientId || newId();
+    setExtraDraft({ ...d, clientId });
+    setBusy("Saving photo…");
+    try {
+      const result = await write("/api/attachments", "POST", { kind: "photo", jobId: job.id, dumpsterId: job.dumpsterId || null, file: d.file, photoLabel: d.label, caption: d.caption, takenAt: d.takenAt, lat: d.lat, lng: d.lng, clientId },
+        (cur) => ({ ...cur, attachments: [...(cur.attachments || []), { id: clientId, kind: "photo", jobId: job.id, photoLabel: d.label, caption: d.caption, url: d.file, pending: true }] }));
+      setExtraDraft(null);
+      setSyncNote(result?.queued ? "Photo saved on this phone. It syncs when the signal comes back." : "Photo saved.");
+    } catch (err) {
+      jobError(job.id, err.message);
+    } finally {
+      setBusy("");
+    }
+  }
+
+  const sheetJob = sheet ? jobs.find((j) => j.id === sheet.jobId) : null;
+
   return (
-    <div className="driver-app">
+    <div className={`driver-app driver-v2${sun ? " sun" : ""}`}>
       <header className="topbar">
         <div className="brand"><img src="/brand/hiap-logo.png" alt="Haul It All Pros" width="104" height="36" /><span>{user.name}</span></div>
-        <button className="btn tiny secondary" type="button" onClick={onLogout} style={{ marginLeft: "auto" }}>Sign out</button>
+        <button className="btn tiny secondary sun-toggle" type="button" aria-pressed={sun} onClick={() => setSun((v) => !v)} style={{ marginLeft: "auto" }}>{sun ? "Normal" : "☀ Sun"}</button>
+        <button className="btn tiny secondary" type="button" onClick={onLogout}>Sign out</button>
       </header>
-      <main className="page">
+      <main className={`page${focus ? " has-action-bar" : ""}`}>
         <div className={offline || pending ? "offline-bar offline" : "offline-bar"}>
-          <span>{offline ? "Offline" : "Online"}{pending ? ` · ${pending} pending sync` : ""}</span>
+          <span>{offline ? "Offline · keep working" : "Online"}{pending ? ` · ${pending} waiting to sync` : ""}</span>
           {pending && !offline ? <button className="btn tiny" type="button" onClick={sync}>Sync now</button> : null}
         </div>
         {syncNote ? (
@@ -151,8 +446,8 @@ export default function DriverDay({ user, onLogout }) {
             <button type="button" className="btn tiny secondary" onClick={() => setSyncNote("")} aria-label="Dismiss">OK</button>
           </div>
         ) : null}
-        <h1 style={{ fontFamily: "var(--display)", fontSize: 42, margin: "8px 0" }}>{formatLong(data.date, tz)}</h1>
-        <p className="muted">Install this page to your home screen. Stops, the checklist, photos, and tickets queue on the phone and sync when the signal comes back.</p>
+        <h1 className="driver-date">{formatLong(data.date, tz)}</h1>
+        {!isStandalone() ? <p className="muted install-hint">Add this page to your home screen. Stops, photos and tickets save on the phone and sync when the signal comes back.</p> : null}
         {locked ? <LockedLoads count={data.lockedJobs || 0} lock={data.pretripLock} needsPretrip={needsPretrip} queuedOos={queuedOos} onStart={() => { setShowPretrip(true); document.getElementById("pretrip-area")?.scrollIntoView({ behavior: "smooth" }); }} /> : null}
         <div id="pretrip-area" />
         {(data.pretrip?.trucks || []).map((truck) => (
@@ -161,57 +456,88 @@ export default function DriverDay({ user, onLogout }) {
             : null
         ))}
         {!data.pretrip?.trucks?.length ? <p className="banner">No truck is on your route yet. The office assigns one, then today's pre-trip is required before you roll.</p> : null}
-        {data.jobs.map((job, index) => {
-          const cleared = !job.truckId || data.pretrip?.trucks?.find((t) => t.truckId === job.truckId)?.status === "done";
-          return (
-            <article key={job.id} className="stop">
-              <div className="row-actions"><span className="chip">{index + 1}</span><span className={`chip ${job.jobType}`}>{jobLabel(job.jobType)}</span><span className={`chip ${job.status}`}>{job.status.replace("_", " ")}</span></div>
-              <h2>{job.customerName}</h2>
-              <SiteTag job={job} className="stop-site" />
-              <a href={mapsUrl(job.address)}>{job.address}</a>
-              <div className="nav-row"><NavigateButton address={job.address} lat={job.lat} lng={job.lng} /></div>
-              {job.customerPhone ? <div><a href={`tel:${job.customerPhone}`}>{job.customerPhone}</a></div> : null}
-              <p className="can-no">{job.dumpsterNumber ? `Can ${job.dumpsterNumber}` : "Can not confirmed yet"}{job.sizeLabel ? ` · ${job.sizeLabel}` : ""}</p>
-              {job.effectiveReturnYardName && (data.yards || []).length > 1 && job.status !== "done" ? <div className="return-yard">Bring the can back to <strong>{job.effectiveReturnYardName}</strong>{(() => { const y = (data.yards || []).find((item) => item.name === job.effectiveReturnYardName); return y ? <NavigateButton label="Navigate to yard" address={y.address} lat={y.lat} lng={y.lng} /> : null; })()}</div> : null}
-              {job.facilityName ? (
-                <div className="dump-line">
-                  <p>Dump at {job.facilityName}<br /><a href={mapsUrl(job.facilityAddress)}>{job.facilityAddress}</a> {job.facilityPhone ? <a href={`tel:${job.facilityPhone}`}>{job.facilityPhone}</a> : null}</p>
-                  <NavigateButton label="Navigate to dump" address={job.facilityAddress} lat={(data.facilities || []).find((f) => f.id === job.facilityId)?.lat} lng={(data.facilities || []).find((f) => f.id === job.facilityId)?.lng} />
-                </div>
-              ) : null}
-              {job.notes ? <p>{job.notes}</p> : null}
-              <Gallery attachments={filesFor(job.id)} />
-              {job.jobType === "hourly" ? <HourlyTimer job={job} cleared={cleared} write={write} /> : null}
-              {!cleared ? <p className="error">Pre-trip status for {job.truckName || "this truck"}: {pretripLabel(data.pretrip?.trucks?.find((t) => t.truckId === job.truckId)?.status || "missing")}. You can't start or mark this stop yet.</p> : (
-                <div className="stack">
-                  {job.status === "scheduled" ? <button className="btn blue" type="button" onClick={() => write(`/api/jobs/${job.id}`, "PATCH", { status: "en_route" }, (cur) => ({ ...cur, jobs: cur.jobs.map((j) => j.id === job.id ? { ...j, status: "en_route" } : j) })).then(() => jobError(job.id, "")).catch((e) => jobError(job.id, e.message))}>En route</button> : null}
-                  {job.status !== "done" && job.jobType !== "hourly" ? <ProofPhoto tz={tz} onProof={(proof) => { setProofs((p) => ({ ...p, [job.id]: proof })); jobError(job.id, ""); }} onError={(msg) => jobError(job.id, msg)} /> : null}
-                  {job.status !== "done" ? <button className="btn green" type="button" disabled={job.jobType !== "hourly" && !proofs[job.id]} onClick={() => {
-                    jobError(job.id, "");
-                    if (job.jobType === "hourly") {
-                      write(`/api/jobs/${job.id}`, "PATCH", { status: "done" }, (cur) => ({ ...cur, jobs: cur.jobs.map((j) => j.id === job.id ? { ...j, status: "done", timerStatus: "stopped" } : j) }))
-                        .then((r) => { if (r?.queued) setSyncNote("Saved on this phone. It will sync when the signal comes back."); })
-                        .catch((e) => jobError(job.id, e.message));
-                    } else setConfirm(job);
-                  }}>Mark done</button> : null}
-                  {job.status !== "done" && job.jobType !== "hourly" && !proofs[job.id] ? <p className="muted hint-done">Take the proof photo first, then Mark done.</p> : null}
-                </div>
-              )}
-              {cleared && job.status !== "done" ? (
-                <button className="btn secondary driver-cancel" type="button" onClick={() => setCanceling(job)}>Cancel load</button>
-              ) : null}
-              <Notes job={job} onSave={(driverNotes) => write(`/api/jobs/${job.id}`, "PATCH", { driverNotes })} />
-              <Uploader camera kind="photo" jobId={job.id} dumpsterId={job.dumpsterId} facilities={data.facilities} onDone={refresh} />
-              {job.jobType !== "dropoff" ? <Uploader camera kind="weight_ticket" jobId={job.id} facilities={data.facilities} onDone={refresh} /> : null}
-              {jobErrors[job.id] ? <p className="error job-error" role="alert">{jobErrors[job.id]}</p> : null}
-            </article>
-          );
-        })}
-        {!data.jobs.length && !locked && !(data.pretripLock?.locked && queuedPretrip) ? <p>No stops on this day.</p> : null}
+
+        {flash && !flash.ticket ? (
+          <section className={`done-flash${flash.flagged ? " flagged" : ""}`} role="status" aria-live="assertive">
+            <div className="done-check" aria-hidden="true">{flash.flagged ? "⚑" : "✓"}</div>
+            <h2>{flash.title}</h2>
+            <p>{flash.text}</p>
+            {focus ? <p className="muted">Next stop: <strong>{focus.customerName}</strong></p> : <p className="muted">That's the last stop for today.</p>}
+          </section>
+        ) : null}
+
+        {focus && !(flash && !flash.ticket) ? (
+          ticketJob && ticketJob.id === focus.id ? (
+            <TicketCard job={focus} flash={flash?.jobId === focus.id ? flash : null} draft={ticketDraft?.jobId === focus.id ? ticketDraft : null}
+              setDraft={setTicketDraft} facilities={data.facilities || []} error={jobErrors[focus.id]} busy={busy} />
+          ) : (
+            <NextStop
+              job={focus} index={stopNo(focus)} total={jobs.length} tz={tz} data={data}
+              cleared={clearedFor(focus)} step={stepFor(focus, { proof: proofs[focus.id] })} proof={proofs[focus.id]}
+              cans={canState(focus)} setCan={(change) => setCan(focus, change)}
+              onNavigate={() => startDriving(focus)} onRetake={() => openCamera({ kind: "proof", jobId: focus.id })}
+              error={jobErrors[focus.id]}
+            />
+          )
+        ) : null}
+
+        {!locked && upcoming.length ? (
+          <section className="stop-list" aria-label="Later today">
+            <h3>{focus && focus.status !== "done" ? "Later today" : "Open stops"}</h3>
+            {upcoming.map((job) => (
+              <button key={job.id} type="button" className={`stop-row${job.issue ? " flagged" : ""}`} onClick={() => { setFocusId(job.id); setTicketFor(null); setFlash(null); window.scrollTo({ top: 0, behavior: "smooth" }); }}>
+                <span className="stop-row-no">{stopNo(job)}</span>
+                <span className="stop-row-main">
+                  <strong>{job.customerName}</strong>
+                  <span>{jobLabel(job.jobType)}{job.dumpsterNumber ? ` · Can ${job.dumpsterNumber}` : ""}{job.siteLabel ? ` · ${job.siteLabel}` : ""}</span>
+                  {job.issue ? <span className="flag-chip">⚑ {job.issue.reasonLabel}</span> : null}
+                </span>
+                <span className={`chip ${job.status}`}>{job.status === "en_route" ? "en route" : job.status}</span>
+              </button>
+            ))}
+          </section>
+        ) : null}
+
+        {!locked && doneToday.length ? (
+          <DoneToday jobs={doneToday} attachments={attachments} stopNo={stopNo}
+            onAddTicket={(job) => { setTicketFor(job.id); setTicketDraft(null); setFlash(null); window.scrollTo({ top: 0, behavior: "smooth" }); }} />
+        ) : null}
+
+        {!jobs.length && !locked && !(data.pretripLock?.locked && queuedPretrip) ? <p className="banner">No stops on this day.</p> : null}
+        {!locked && jobs.length && !focus && !flash ? <p className="banner all-done">All of today's stops are done. Nice work.</p> : null}
         {data.pretripLock?.locked && queuedPretrip ? <p className="banner">Pre-trip saved on this phone and waiting to sync. Your loads will show once it syncs.</p> : null}
-        <CanLocations cans={data.dumpsters || []} onUpdate={setLocating} />
-        <Places facilities={data.facilities || []} yards={data.yards || []} />
       </main>
+
+      {focus && !(flash && !flash.ticket) ? (
+        <ActionBar
+          job={focus} busy={busy} error={jobErrors[focus.id]}
+          mode={ticketJob && ticketJob.id === focus.id ? (ticketDraft?.jobId === focus.id ? "ticket_save" : "ticket_photo") : stepFor(focus, { proof: proofs[focus.id] })}
+          cleared={clearedFor(focus)} cans={canState(focus)}
+          onStart={() => startDriving(focus)} onArrived={() => arrived(focus)} onPhoto={() => openCamera({ kind: "proof", jobId: focus.id })}
+          onFinish={() => finish(focus)} onDifferent={() => setCan(focus, { editing: true, full: focus.jobType === "swap" ? canState(focus).full : "" })}
+          onHourly={(action) => hourly(focus, action)} onFinishHourly={() => finishHourly(focus)}
+          onTicketPhoto={() => openCamera({ kind: "ticket", jobId: focus.id })} onTicketSave={() => saveTicket(focus)} onTicketLater={ticketLater}
+          onIssue={() => { setIssueDraft({ reason: "", note: "", photo: null }); jobError(focus.id, ""); setSheet({ type: "issue", jobId: focus.id }); }}
+          onMore={() => setSheet({ type: "more", jobId: focus.id })}
+        />
+      ) : null}
+
+      <input ref={camRef} className="cam-input" type="file" accept="image/*" capture="environment" onChange={onCameraFile} aria-hidden="true" tabIndex={-1} />
+      <input ref={libRef} className="cam-input" type="file" accept="image/*" onChange={onCameraFile} aria-hidden="true" tabIndex={-1} />
+
+      {sheet?.type === "issue" && sheetJob ? (
+        <IssueSheet job={sheetJob} draft={issueDraft} setDraft={setIssueDraft} busy={busy} error={jobErrors[sheetJob.id]}
+          onPhoto={() => openCamera({ kind: "issue", jobId: sheetJob.id })}
+          onSubmit={() => submitIssue(sheetJob)} onCancelLoad={() => { setSheet(null); setCanceling(sheetJob); }} onClose={() => setSheet(null)} />
+      ) : null}
+      {sheet?.type === "more" && sheetJob ? (
+        <MoreSheet job={sheetJob} data={data} files={filesFor(sheetJob.id)} cleared={clearedFor(sheetJob)} busy={busy} error={jobErrors[sheetJob.id]}
+          extra={extraDraft?.jobId === sheetJob.id ? extraDraft : null} setExtra={setExtraDraft}
+          onPhoto={() => openCamera({ kind: "extra", jobId: sheetJob.id }, { library: true })} onSaveExtra={() => saveExtra(sheetJob)}
+          onSaveNote={(driverNotes) => write(`/api/jobs/${sheetJob.id}`, "PATCH", { driverNotes }, patchJob(sheetJob.id, { driverNotes })).then((r) => setSyncNote(r?.queued ? "Note saved on this phone." : "Note saved.")).catch((e) => jobError(sheetJob.id, e.message))}
+          onLocate={setLocating} onTicket={() => { setSheet(null); setTicketFor(sheetJob.id); setTicketDraft(null); }}
+          onCancelLoad={() => { setSheet(null); setCanceling(sheetJob); }} onClose={() => setSheet(null)} />
+      ) : null}
       {locating ? (
         <LocationSheet
           can={locating}
@@ -242,28 +568,132 @@ export default function DriverDay({ user, onLogout }) {
           onClose={() => setCanceling(null)}
           onDone={async (result) => {
             setCanceling(null);
+            setFocusId(null);
             setData((cur) => (cur ? { ...cur, jobs: cur.jobs.filter((j) => j.id !== canceling.id) } : cur));
             if (result?.queued) setSyncNote("Cancel saved on this phone. It will sync when the signal comes back.");
             else if (result?.warning) setSyncNote(result.warning);
           }}
         />
       ) : null}
-      {confirm ? <ConfirmCan job={confirm} cans={data.dumpsters || []} onClose={() => setConfirm(null)} onConfirm={async ({ number, emptyNumber }) => {
-        // Errors are thrown back to the dialog so they show right where the driver tapped (never hidden behind it).
-        const body = { status: "done", dumpsterNumber: number, proof: proofs[confirm.id] };
-        if (confirm.jobType === "swap") body.emptyDumpsterNumber = emptyNumber;
-        const result = await write(`/api/jobs/${confirm.id}`, "PATCH", body, (cur) => ({ ...cur, jobs: cur.jobs.map((j) => j.id === confirm.id ? { ...j, status: "done", pendingDone: true } : j) }));
-        if (result?.queued) setSyncNote("Marked done on this phone. It will sync when the signal comes back.");
-        else if (result?.effect) setSyncNote(result.effect);
-        setProofs((p) => { const next = { ...p }; delete next[confirm.id]; return next; });
-        jobError(confirm.id, "");
-        setConfirm(null);
-      }} /> : null}
     </div>
   );
 }
 
-function HourlyTimer({ job, cleared, write }) {
+function pruneEmpty(obj = {}) {
+  return Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== "" && v != null));
+}
+
+// ----- Next stop: one big card -----
+function NextStop({ job, index, total, tz, data, cleared, step, proof, cans, setCan, onNavigate, onRetake, error }) {
+  const swap = job.jobType === "swap";
+  const confirmRef = useRef(null);
+  // Once the proof photo is in, bring the can check up above the big button.
+  useEffect(() => {
+    if (step === "confirm") confirmRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+  }, [step, job.id]);
+  const live = (data.dumpsters || []).filter((c) => !c.retired);
+  const facility = (data.facilities || []).find((f) => f.id === job.facilityId);
+  const returnYard = job.effectiveReturnYardName && (data.yards || []).length > 1 ? (data.yards || []).find((y) => y.name === job.effectiveReturnYardName) : null;
+  const truckStatus = data.pretrip?.trucks?.find((t) => t.truckId === job.truckId)?.status || "missing";
+  return (
+    <article className={`next-stop ${job.jobType}${job.issue ? " flagged" : ""}`} aria-label="Next stop" data-q={job.customerName}>
+      <div className="next-top">
+        <span className="next-kicker">{job.status === "en_route" || job.arrivedAt ? "Current stop" : "Next stop"} · {index} of {total}</span>
+        <span className={`chip ${job.jobType}`}>{jobLabel(job.jobType)}</span>
+      </div>
+      <h2 className="next-name">{job.customerName}</h2>
+      <SiteTag job={job} className="next-site" />
+      <p className="next-addr">{job.address}</p>
+      {job.issue ? (
+        <p className="flag-banner" role="status"><strong>⚑ Flagged for the office: {job.issue.reasonLabel}</strong>{job.issue.note ? ` — ${job.issue.note}` : ""}{job.issue.pending ? " · waiting to sync" : ""}. You can still finish it.</p>
+      ) : null}
+      {job.jobType !== "hourly" ? (
+        <div className="next-cans">
+          {swap ? (
+            <>
+              <div><span className="k">Pick up full</span><strong>{cans.fullNumber ? `Can ${cans.fullNumber}` : "Can to confirm"}</strong></div>
+              <div><span className="k">Leave empty</span><strong>{cans.emptyNumber ? `Can ${cans.emptyNumber}` : "Can to confirm"}</strong></div>
+            </>
+          ) : (
+            <div><span className="k">{job.jobType === "dropoff" ? "Drop" : "Pick up"}</span><strong>{job.dumpsterNumber ? `Can ${job.dumpsterNumber}` : "Can to confirm"}</strong></div>
+          )}
+          {job.sizeLabel ? <div><span className="k">Size</span><strong>{job.sizeLabel}</strong></div> : null}
+        </div>
+      ) : null}
+      {job.notes ? <p className="next-notes"><span className="k">Office notes</span>{job.notes}</p> : null}
+      <div className="next-nav"><NavigateButton address={job.address} lat={job.lat} lng={job.lng} className="nav-big" onGo={onNavigate} /></div>
+      {facility && TICKET_TYPES.has(job.jobType) ? <p className="muted next-dump">Dump at <strong>{facility.name}</strong>{returnYard ? <> · back to <strong>{returnYard.name}</strong></> : null}</p> : null}
+
+      {!cleared ? <p className="error" role="alert">Pre-trip status for {job.truckName || "this truck"}: {pretripLabel(truckStatus)}. You can't start or finish this stop yet.</p> : null}
+
+      {job.jobType === "hourly" ? <HourlyClock job={job} /> : null}
+
+      {cleared && step !== "start" && job.jobType !== "hourly" ? (
+        <ol className="step-track" aria-label="Steps">
+          <li className={step === "arrive" ? "on" : "ok"}>Arrived</li>
+          <li className={step === "photo" || step === "arrive" ? (step === "photo" ? "on" : "") : "ok"}>Proof photo</li>
+          <li className={step === "confirm" ? "on" : ""}>{swap ? "Both cans" : "Confirm can"}</li>
+          {TICKET_TYPES.has(job.jobType) ? <li>Dump ticket</li> : null}
+        </ol>
+      ) : null}
+
+      {proof ? (
+        <div className="proof-row" ref={confirmRef}>
+          <img src={proof.file} alt="Proof photo" />
+          <div>
+            <strong>Proof photo ✓</strong>
+            <div className="muted">{formatStamp(proof.takenAt, tz)}{proof.lat != null ? ` · ${proof.lat.toFixed(5)}, ${proof.lng.toFixed(5)}` : " · GPS off"}</div>
+            <button type="button" className="btn tiny secondary" onClick={onRetake}>Retake</button>
+          </div>
+        </div>
+      ) : null}
+
+      {step === "confirm" ? (
+        <div className="can-confirm">
+          {swap ? (
+            <>
+              <CanPick label="Full can you're picking up" value={cans.full} cans={live} onChange={(full) => setCan({ full })} />
+              <CanPick label="Empty can you're leaving" value={cans.empty} cans={live} onChange={(empty) => setCan({ empty })} />
+            </>
+          ) : cans.editing || !cans.full ? (
+            <CanField label="Can number painted on the can" value={cans.full} onChange={(full) => setCan({ full, editing: true })} cans={live} autoFocus={cans.editing} />
+          ) : (
+            <p className="muted">Check the painted number matches <strong>{cans.full}</strong>, then tap the green button.</p>
+          )}
+          {NEEDS_DUMP_SITE.has(job.jobType) && !job.facilityId ? (
+            <label className="field"><span>Dump site</span>
+              <select value={cans.facilityId} onChange={(e) => setCan({ facilityId: e.target.value })}>
+                <option value="">Pick the dump site</option>
+                {(data.facilities || []).map((f) => <option key={f.id} value={f.id}>{f.name}</option>)}
+              </select>
+            </label>
+          ) : null}
+        </div>
+      ) : null}
+      {error ? <p className="error job-error" role="alert">{error}</p> : null}
+    </article>
+  );
+}
+
+// A preselected can as a big button; "Different can" switches to typing.
+function CanPick({ label, value, cans, onChange }) {
+  const [typing, setTyping] = useState(!value);
+  return (
+    <div className="can-pick">
+      <span className="k">{label}</span>
+      {typing ? (
+        <CanField label="" value={value} onChange={onChange} cans={cans} autoFocus={false} />
+      ) : (
+        <div className="can-pick-row">
+          <span className="can-chosen">Can {value} ✓</span>
+          <button type="button" className="btn secondary" onClick={() => setTyping(true)}>Different can</button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function HourlyClock({ job }) {
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
     if (job.timerStatus !== "running") return undefined;
@@ -275,16 +705,201 @@ function HourlyTimer({ job, cleared, write }) {
   const minutes = Math.round((closed + extra) / 60000);
   const label = `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
   const decimal = (Math.round((minutes / 60) * 100) / 100).toFixed(2);
-  const at = () => new Date().toISOString();
   return (
-    <div className="panel" style={{ padding: 12, margin: "8px 0" }}>
-      <strong>Timer {label} / {decimal} hrs</strong>
-      {job.hourlyRate ? <div>Rate on file ${job.hourlyRate}/hr. Shown for reference, not a bill.</div> : null}
-      <div className="stack" style={{ marginTop: 8 }}>
-        {cleared && job.timerStatus !== "running" && job.timerStatus !== "paused" ? <button className="btn" type="button" onClick={() => write(`/api/jobs/${job.id}/timer`, "POST", { action: "start", at: at() })}>Start</button> : null}
-        {cleared && job.timerStatus === "running" ? <button className="btn secondary" type="button" onClick={() => write(`/api/jobs/${job.id}/timer`, "POST", { action: "pause", at: at() })}>Pause</button> : null}
-        {cleared && job.timerStatus === "paused" ? <button className="btn" type="button" onClick={() => write(`/api/jobs/${job.id}/timer`, "POST", { action: "resume", at: at() })}>Resume</button> : null}
-        {cleared && (job.timerStatus === "running" || job.timerStatus === "paused") ? <button className="btn danger" type="button" onClick={() => write(`/api/jobs/${job.id}/timer`, "POST", { action: "stop", at: at() })}>Stop</button> : null}
+    <div className={`hourly-clock ${job.timerStatus}`}>
+      <strong>{label}</strong>
+      <span>{decimal} hrs · {job.timerStatus === "running" ? "timer running" : job.timerStatus === "paused" ? "paused" : job.timerStatus === "stopped" ? "stopped" : "not started"}</span>
+      {job.hourlyRate ? <span className="muted">Rate on file ${job.hourlyRate}/hr. Shown for reference, not a bill.</span> : null}
+    </div>
+  );
+}
+
+// ----- the one big button, in thumb reach -----
+function ActionBar({ job, mode, cleared, cans, busy, error, onStart, onArrived, onPhoto, onFinish, onDifferent, onHourly, onFinishHourly, onTicketPhoto, onTicketSave, onTicketLater, onIssue, onMore }) {
+  const label = mainLabel(job, mode, { full: cans.fullNumber || cans.full, empty: cans.emptyNumber || cans.empty, editing: cans.editing });
+  const ticket = mode === "ticket_photo" || mode === "ticket_save";
+  let main = null;
+  let side = null;
+  const big = (text, sub, onClick, extraClass = "") => (
+    <button type="button" className={`btn main-action ${extraClass}`} disabled={!!busy || !cleared} onClick={onClick}>
+      <span className="main-title">{busy || text}</span>{sub && !busy ? <span className="main-sub">{sub}</span> : null}
+    </button>
+  );
+  if (!cleared) main = big("Pre-trip needed", "finish today's DVIR first", () => {});
+  else if (mode === "ticket_photo") { main = big("Take ticket photo", "dump ticket · tons", onTicketPhoto); side = <button type="button" className="btn secondary side-action" onClick={onTicketLater}>Add later</button>; }
+  else if (mode === "ticket_save") { main = big("Save ticket", "check the tons first", onTicketSave, "green"); side = <button type="button" className="btn secondary side-action" disabled={!!busy} onClick={onTicketLater}>Add later</button>; }
+  else if (mode === "start") main = big(label.title, label.sub, onStart);
+  else if (mode === "arrive") main = big(label.title, label.sub, onArrived);
+  else if (mode === "photo") main = big(label.title, label.sub, onPhoto);
+  else if (mode === "confirm") {
+    main = big(label.title, label.sub, onFinish, "green");
+    if (job.jobType !== "swap" && cans.full && !cans.editing) side = <button type="button" className="btn secondary side-action" onClick={onDifferent}>Different can</button>;
+  } else if (mode === "hourly_idle") main = big(label.title, label.sub, () => onHourly("start"));
+  else if (mode === "hourly_running") { main = big(label.title, label.sub, () => onHourly("stop")); side = <button type="button" className="btn secondary side-action" onClick={() => onHourly("pause")}>Pause</button>; }
+  else if (mode === "hourly_paused") { main = big(label.title, label.sub, () => onHourly("resume")); side = <button type="button" className="btn secondary side-action" onClick={() => onHourly("stop")}>Stop</button>; }
+  else if (mode === "hourly_stopped") main = big(label.title, label.sub, onFinishHourly, "green");
+  return (
+    <div className="action-bar" role="region" aria-label="Stop actions">
+      {error ? <p className="error action-error" role="alert">{error}</p> : null}
+      <div className="action-main-row">{main}{side}</div>
+      {!ticket ? (
+        <div className="action-row">
+          {cleared ? <button type="button" className="btn secondary issue-btn" onClick={onIssue}>Couldn't complete</button> : null}
+          <button type="button" className="btn secondary more-btn-big" onClick={onMore}>More</button>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+// ----- dump ticket: last step of swaps and pickups -----
+function TicketCard({ job, flash, draft, setDraft, facilities, error, busy }) {
+  const f = draft?.fields || {};
+  const set = (key) => (e) => setDraft((d) => ({ ...d, fields: { ...(d?.fields || {}), [key]: e.target.value } }));
+  const facilityId = f.facilityId ?? job.facilityId ?? "";
+  const gross = Number(f.grossTons);
+  const tare = Number(f.tareTons);
+  const calc = f.grossTons && f.tareTons && Number.isFinite(gross - tare) ? (gross - tare).toFixed(2) : "";
+  return (
+    <article className="next-stop ticket-card" aria-label="Dump ticket" data-q={job.customerName}>
+      {flash ? (
+        <div className="done-inline" role="status"><span className="done-check" aria-hidden="true">✓</span><div><strong>{flash.title}</strong><div>{flash.text}</div></div></div>
+      ) : null}
+      <div className="next-top"><span className="next-kicker">Last step · dump ticket</span><span className={`chip ${job.jobType}`}>{jobLabel(job.jobType)}</span></div>
+      <h2 className="next-name">{job.customerName}</h2>
+      <SiteTag job={job} className="next-site" />
+      {!draft ? (
+        <p className="muted">Snap the scale ticket. The app reads the tons; you check them and save. No ticket yet? Tap <strong>Add later</strong>; the stop shows "ticket missing" until it's added.</p>
+      ) : (
+        <div className="ticket-form">
+          <img className="ticket-thumb" src={draft.file} alt="Ticket photo" />
+          {draft.reading ? <p className="muted">{draft.reading}</p> : null}
+          <label className="field big-field"><span>Net tons</span><input inputMode="decimal" value={f.netTons ?? ""} placeholder={calc || "e.g. 3.45"} onChange={set("netTons")} /></label>
+          <div className="two-col">
+            <label className="field"><span>Gross (tons)</span><input inputMode="decimal" value={f.grossTons ?? ""} placeholder="e.g. 15.78" onChange={set("grossTons")} /></label>
+            <label className="field"><span>Tare (tons)</span><input inputMode="decimal" value={f.tareTons ?? ""} placeholder="e.g. 12.33" onChange={set("tareTons")} /></label>
+          </div>
+          <label className="field"><span>Dump site</span>
+            <select value={facilityId} onChange={set("facilityId")}>
+              <option value="">Pick the dump site</option>
+              {facilities.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
+            </select>
+          </label>
+          <div className="two-col">
+            <label className="field"><span>Ticket #</span><input value={f.ticketNumber ?? ""} onChange={set("ticketNumber")} /></label>
+            <label className="field"><span>Fee printed</span><input inputMode="decimal" value={f.ticketFee ?? ""} onChange={set("ticketFee")} /></label>
+          </div>
+        </div>
+      )}
+      {busy ? <p className="muted">{busy}</p> : null}
+      {error ? <p className="error job-error" role="alert">{error}</p> : null}
+    </article>
+  );
+}
+
+function DoneToday({ jobs, attachments, stopNo, onAddTicket }) {
+  const [open, setOpen] = useState(false);
+  const missing = jobs.filter((j) => ticketMissing(j, attachments));
+  return (
+    <section className="done-today">
+      <button type="button" className="done-toggle" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
+        <strong>Done today · {jobs.length}</strong>
+        <span>{missing.length ? `${missing.length} ticket${missing.length === 1 ? "" : "s"} missing · ` : ""}{open ? "Hide" : "Show"}</span>
+      </button>
+      {open || missing.length ? (
+        <div className="list">
+          {(open ? jobs : missing).map((job) => (
+            <div key={job.id} className="done-row">
+              <span className="stop-row-no">✓</span>
+              <span className="stop-row-main">
+                <strong>{stopNo(job)}. {job.customerName}</strong>
+                <span>{jobLabel(job.jobType)}{job.dumpsterNumber ? ` · Can ${job.dumpsterNumber}` : ""}{job.pendingDone ? " · waiting to sync" : ""}</span>
+                {ticketMissing(job, attachments) ? <span className="flag-chip ticket">Ticket missing</span> : null}
+              </span>
+              {ticketMissing(job, attachments) ? <button type="button" className="btn secondary add-ticket" onClick={() => onAddTicket(job)}>Add ticket</button> : null}
+            </div>
+          ))}
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
+// ----- "Couldn't complete": flag it for the office without canceling -----
+function IssueSheet({ job, draft, setDraft, busy, error, onPhoto, onSubmit, onCancelLoad, onClose }) {
+  return (
+    <div className="sheet-back" onMouseDown={busy ? undefined : onClose}>
+      <div className="sheet issue-sheet" role="dialog" aria-modal="true" aria-label="Couldn't complete" onMouseDown={(e) => e.stopPropagation()}>
+        <div className="sheet-handle" aria-hidden="true" />
+        <h2>Couldn't complete?</h2>
+        <p className="muted">{job.customerName} · {jobLabel(job.jobType)}. The load stays on the board and the office is told. It is not canceled.</p>
+        <div className="reason-grid" role="radiogroup" aria-label="What went wrong">
+          {ISSUE_CHOICES.map((r) => (
+            <button key={r.id} type="button" role="radio" aria-checked={draft.reason === r.id} className={`btn reason${draft.reason === r.id ? " on" : " secondary"}`} onClick={() => setDraft((d) => ({ ...d, reason: r.id }))}>{r.label}</button>
+          ))}
+        </div>
+        <button type="button" className={`btn secondary block${draft.photo ? " proof-ok" : ""}`} onClick={onPhoto}>{draft.photo ? "Photo ✓ (retake)" : "Add a photo (optional)"}</button>
+        {draft.photo ? <img className="issue-thumb" src={draft.photo.file} alt="Problem photo" /> : null}
+        <label className="field"><span>Note {draft.reason === "other" ? "(needed for Other)" : "(optional)"}</span>
+          <textarea value={draft.note} maxLength={500} onChange={(e) => setDraft((d) => ({ ...d, note: e.target.value }))} placeholder="Car parked in front of the can" />
+        </label>
+        {error ? <p className="error" role="alert">{error}</p> : null}
+        <button type="button" className="btn block main-action danger-ish" disabled={!!busy || !draft.reason} onClick={onSubmit}><span className="main-title">{busy || "Flag for the office"}</span></button>
+        <div className="row-actions sheet-foot">
+          <button type="button" className="btn secondary" onClick={onClose} disabled={!!busy}>Back</button>
+          <button type="button" className="btn secondary danger-text" onClick={onCancelLoad} disabled={!!busy}>Cancel the load instead</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ----- More: notes, extra photos, can location, dump directions, cancel -----
+function MoreSheet({ job, data, files, cleared, busy, error, extra, setExtra, onPhoto, onSaveExtra, onSaveNote, onLocate, onTicket, onCancelLoad, onClose }) {
+  const facility = (data.facilities || []).find((f) => f.id === job.facilityId);
+  const yard = job.effectiveReturnYardName ? (data.yards || []).find((y) => y.name === job.effectiveReturnYardName) : null;
+  const can = (data.dumpsters || []).find((c) => c.id === job.dumpsterId);
+  return (
+    <div className="sheet-back" onMouseDown={onClose}>
+      <div className="sheet more-sheet" role="dialog" aria-modal="true" aria-label="More for this stop" onMouseDown={(e) => e.stopPropagation()}>
+        <div className="sheet-handle" aria-hidden="true" />
+        <div className="sheet-head"><h2>{job.customerName}</h2><button type="button" className="btn secondary tiny" onClick={onClose}>Close</button></div>
+        {job.customerPhone ? <a className="btn secondary block" href={`tel:${job.customerPhone}`}>Call {job.customerPhone}</a> : null}
+        {facility ? (
+          <div className="more-row"><div><span className="k">Dump site</span><strong>{facility.name}</strong><div className="muted">{facility.address}{job.facilityPhone ? ` · ${job.facilityPhone}` : ""}</div></div><NavigateButton label="Directions" address={facility.address} lat={facility.lat} lng={facility.lng} /></div>
+        ) : null}
+        {yard ? (
+          <div className="more-row"><div><span className="k">Bring the can back to</span><strong>{yard.name}</strong><div className="muted">{yard.address}</div></div><NavigateButton label="Directions" address={yard.address} lat={yard.lat} lng={yard.lng} /></div>
+        ) : null}
+
+        <h3>Photos</h3>
+        <Gallery attachments={files} />
+        {extra ? (
+          <div className="extra-photo">
+            <img src={extra.file} alt="New photo" />
+            <div className="reason-grid">
+              {PHOTO_LABELS.filter((l) => l.id).map((l) => (
+                <button key={l.id} type="button" className={`btn tiny${extra.label === l.id ? "" : " secondary"}`} onClick={() => setExtra((d) => ({ ...d, label: l.id }))}>{l.label}</button>
+              ))}
+            </div>
+            <label className="field"><span>Caption (optional)</span><input value={extra.caption} onChange={(e) => setExtra((d) => ({ ...d, caption: e.target.value }))} /></label>
+            <div className="row-actions">
+              <button type="button" className="btn green" disabled={!!busy} onClick={onSaveExtra}>{busy || "Save photo"}</button>
+              <button type="button" className="btn secondary" disabled={!!busy} onClick={() => setExtra(null)}>Discard</button>
+            </div>
+          </div>
+        ) : (
+          cleared ? <button type="button" className="btn secondary block camera-btn" onClick={onPhoto}>Add photo</button> : null
+        )}
+
+        <Notes job={job} onSave={onSaveNote} />
+
+        {cleared && TICKET_TYPES.has(job.jobType) ? <button type="button" className="btn secondary block" onClick={onTicket}>Add dump ticket</button> : null}
+        {can ? <button type="button" className="btn secondary block" onClick={() => onLocate(can)}>Update location of can {can.number}</button> : null}
+        <CanLocations cans={data.dumpsters || []} onUpdate={onLocate} />
+        <Places facilities={data.facilities || []} yards={data.yards || []} />
+        {error ? <p className="error" role="alert">{error}</p> : null}
+        {cleared && job.status !== "done" ? <button className="btn secondary block driver-cancel danger-text" type="button" onClick={onCancelLoad}>Cancel load</button> : null}
       </div>
     </div>
   );
@@ -324,39 +939,6 @@ function Pretrip({ truck, checklist, review, defects = [], driverName, date, tz,
   return <DvirForm truck={truck} checklist={checklist} review={review} driverName={driverName} date={date} tz={tz} onSubmit={onSubmit} />;
 }
 
-function ProofPhoto({ onProof, onError, tz }) {
-  const [label, setLabel] = useState("");
-  const [busy, setBusy] = useState(false);
-  async function onFile(event) {
-    const input = event.target;
-    const file = input.files?.[0];
-    if (!file) return;
-    setBusy(true);
-    setLabel("");
-    try {
-      const coords = await new Promise((resolve) => {
-        if (!navigator.geolocation) return resolve(null);
-        navigator.geolocation.getCurrentPosition((pos) => resolve({ lat: pos.coords.latitude, lng: pos.coords.longitude }), () => resolve(null), { timeout: 8000, maximumAge: 60000 });
-      });
-      const takenAt = new Date().toISOString();
-      const stamped = await shrinkPhoto(file, { max: 2000, quality: 0.8, stamp: stampText(takenAt, coords, tz) });
-      setLabel(coords ? `${formatStamp(takenAt, tz)} · ${coords.lat.toFixed(5)}, ${coords.lng.toFixed(5)}` : `${formatStamp(takenAt, tz)} · GPS off`);
-      onProof({ file: stamped, takenAt, lat: coords?.lat ?? null, lng: coords?.lng ?? null });
-    } catch (err) {
-      onError?.(err.message || "Couldn't use that photo. Try again.");
-    } finally {
-      setBusy(false);
-      input.value = ""; // lets the driver pick the same photo again
-    }
-  }
-  return (
-    <label className={`btn secondary ${label ? "proof-ok" : ""}`}>{busy ? "Preparing photo…" : label ? "Proof photo ✓ (retake)" : "Proof photo"}
-      <input type="file" accept="image/*" capture="environment" hidden onChange={onFile} disabled={busy} />
-      {label ? <span className="muted"> {label}</span> : null}
-    </label>
-  );
-}
-
 const norm = (v) => String(v || "").toLowerCase().replace(/^#/, "").replace(/[\s-]/g, "");
 
 function CanField({ label, value, onChange, cans, autoFocus }) {
@@ -372,49 +954,6 @@ function CanField({ label, value, onChange, cans, autoFocus }) {
         <div className="row-actions">{matches.map((c) => <button key={c.id} className="btn secondary tiny" type="button" onClick={() => onChange(c.number)}>{c.number} · {c.sizeLabel}</button>)}</div>
       ) : null}
       {q && !exact && !matches.length ? <p className="error">No can numbered {value}.</p> : null}
-    </div>
-  );
-}
-
-// Asks for the painted can number(s) and finishes the stop. A swap needs both cans: the full one going to the
-// dump and the empty one left on site. Any error shows inside this dialog.
-function ConfirmCan({ job, cans, onClose, onConfirm }) {
-  const live = cans.filter((c) => !c.retired);
-  const suggested = live.find((c) => c.id === job.dumpsterId);
-  const swap = job.jobType === "swap";
-  // On a swap the office sometimes picks the empty can it is sending (still in the yard) as the suggested can.
-  const suggestedIsEmpty = swap && suggested && suggested.status === "in_yard" && !job.emptyDumpsterNumber;
-  const [full, setFull] = useState(suggestedIsEmpty ? "" : job.dumpsterNumber || "");
-  const [empty, setEmpty] = useState(job.emptyDumpsterNumber || (suggestedIsEmpty ? suggested.number : ""));
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const fullCan = live.find((c) => norm(c.number) === norm(full));
-  const emptyCan = live.find((c) => norm(c.number) === norm(empty));
-  const ready = fullCan && (!swap || (emptyCan && emptyCan.id !== fullCan.id));
-  async function go() {
-    setBusy(true);
-    setError("");
-    try {
-      await onConfirm({ number: fullCan.number, emptyNumber: emptyCan?.number });
-    } catch (err) {
-      setError(err.message || "Couldn't finish this stop. Try again.");
-      setBusy(false);
-    }
-  }
-  return (
-    <div className="drawer-back" onMouseDown={busy ? undefined : onClose}>
-      <div className="drawer confirm-can" role="dialog" aria-label="Confirm can number" onMouseDown={(e) => e.stopPropagation()}>
-        <h2>{swap ? "Which cans?" : "Which can?"}</h2>
-        <p>Type the painted number{swap ? "s" : ""}. {swap ? "The full can goes to the dump; the empty one stays on site." : `That number is what updates inventory for this ${job.jobType.replaceAll("_", " ")}.`}</p>
-        <CanField label={swap ? "Full can you're picking up" : "Can number"} value={full} onChange={setFull} cans={live} autoFocus />
-        {swap ? <CanField label="Empty can you're leaving" value={empty} onChange={setEmpty} cans={live} /> : null}
-        {swap && fullCan && emptyCan && fullCan.id === emptyCan.id ? <p className="error">The empty can has to be a different number than the full one.</p> : null}
-        {error ? <p className="error" role="alert">{error}</p> : null}
-        <button className="btn block green" style={{ marginTop: 12 }} type="button" disabled={!ready || busy} onClick={go}>
-          {busy ? "Finishing…" : swap ? `Confirm ${fullCan ? fullCan.number : "full"} out, ${emptyCan ? emptyCan.number : "empty"} in` : `Confirm can ${fullCan ? fullCan.number : ""}`}
-        </button>
-        <button className="btn block secondary" style={{ marginTop: 8 }} type="button" disabled={busy} onClick={onClose}>Back</button>
-      </div>
     </div>
   );
 }

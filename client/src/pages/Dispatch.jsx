@@ -107,7 +107,8 @@ export default function Dispatch({ navigate, onOpenJob, onOpenTrip }) {
   const inYard = cans.filter((c) => c.status === "in_yard");
   const yardBySize = [...new Set(inYard.map((c) => c.sizeYards))].sort((a, b) => a - b)
     .map((yards) => `${yards}y ${inYard.filter((c) => c.sizeYards === yards).length}`).join(" · ");
-  const dumpsToday = notifs.filter((n) => n.occurredAt && companyDay(n.occurredAt, tz) === date);
+  const dumpNotifs = notifs.filter((n) => (n.kind || "dump_completed") === "dump_completed");
+  const dumpsToday = dumpNotifs.filter((n) => n.occurredAt && companyDay(n.occurredAt, tz) === date);
   const hourly = data.jobs.filter((job) => job.jobType === "hourly");
 
   async function persist(next) {
@@ -148,7 +149,19 @@ export default function Dispatch({ navigate, onOpenJob, onOpenTrip }) {
       ),
     });
   }
+  // "Couldn't complete" flags from the driver go to the top: the load is still open and needs a decision.
+  for (const job of data.jobs.filter((j) => j.issue && j.status !== "cancelled" && j.status !== "done")) {
+    alerts.unshift({
+      key: `issue-${job.id}`,
+      tone: "red",
+      onClick: () => document.getElementById(`stop-${job.id}`)?.scrollIntoView({ behavior: "smooth", block: "center" }),
+      text: <><strong>Couldn't complete · {job.customerName}</strong> · {job.issue.reasonLabel}{job.issue.note ? ` — ${job.issue.note}` : ""}</>,
+    });
+  }
   const shownAlerts = allAlerts ? alerts : alerts.slice(0, 3);
+  const flagAction = (job, retry) => api(`/api/jobs/${job.id}/issue/clear`, { method: "POST", body: { retry } })
+    .then(() => { notify(retry ? `${job.customerName} is back on the driver's list.` : "Flag cleared."); return reload(); })
+    .catch((e) => notify(e.message));
 
   function renderStop(job, index, column) {
     const can = data.dumpsters.find((c) => c.id === job.dumpsterId);
@@ -160,7 +173,8 @@ export default function Dispatch({ navigate, onOpenJob, onOpenTrip }) {
     return (
       <article
         key={job.id}
-        className={`stop-card ${job.jobType} ${job.status}${last ? " last" : ""}${dragId === job.id ? " dragging" : ""}`}
+        id={`stop-${job.id}`}
+        className={`stop-card ${job.jobType} ${job.status}${job.issue ? " flagged" : ""}${last ? " last" : ""}${dragId === job.id ? " dragging" : ""}`}
         draggable
         onDragStart={(e) => { if (e.target.closest("button, select, a, input")) { e.preventDefault(); return; } e.dataTransfer.setData("text/plain", job.id); setDragId(job.id); }}
         onDragEnd={() => setDragId("")}
@@ -176,6 +190,17 @@ export default function Dispatch({ navigate, onOpenJob, onOpenTrip }) {
           <button className="stop-name" type="button" aria-label={`Edit stop for ${job.customerName}`} onClick={() => setEditing(job)}>{job.customerName}</button>
           <div className="stop-addr">{shortAddress(job.address)}</div>
           <SiteTag job={job} />
+          {job.issue ? (
+            <div className="stop-flag" role="status">
+              <strong>⚑ Couldn't complete · {job.issue.reasonLabel}</strong>
+              {job.issue.note ? <span>{job.issue.note}</span> : null}
+              <span className="muted">{[job.issue.by, formatStamp(job.issue.at, tz)].filter(Boolean).join(" · ")}{job.issue.photoUrl ? <> · <a href={job.issue.photoUrl} target="_blank" rel="noreferrer">Photo</a></> : null}</span>
+              <span className="row-actions">
+                <button className="btn tiny" type="button" onClick={() => flagAction(job, true)}>Retry</button>
+                <button className="btn tiny secondary" type="button" onClick={() => flagAction(job, false)}>Clear flag</button>
+              </span>
+            </div>
+          ) : null}
           <div className="stop-chips">
             <span className={job.jobType !== "hourly" && !job.dumpsterNumber ? "can-chip tbd" : "can-chip"}>{canText}{job.sizeLabel && job.jobType !== "hourly" ? ` · ${job.sizeLabel}` : ""}</span>
           </div>
@@ -217,7 +242,7 @@ export default function Dispatch({ navigate, onOpenJob, onOpenTrip }) {
   }
 
   const visibleColumns = columns.filter((c) => c.driverId || c.jobs.length || dragId);
-  const recent = notifs.slice(0, 4);
+  const recent = dumpNotifs.slice(0, 4);
 
   return (
     <div className="home">

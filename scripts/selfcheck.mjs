@@ -428,6 +428,80 @@ try {
     const hugeBody = await huge.json();
     assert(huge.status === 413 && /too big/i.test(hugeBody.error), "oversized upload answers 413 with a readable message: " + huge.status + " " + JSON.stringify(hugeBody));
   }
+  // ---- driver redesign v2: arrived, couldn't complete, offline replays, late tickets ----
+  {
+    const { stepFor, mainLabel, pickFocus, ticketMissing, nextAfter } = await import("../client/src/driverFlow.js");
+    const st = await admin("/api/state");
+    const size = st.sizes.find((s) => s.active && s.yards === 20);
+    const fac = st.facilities.find((f) => f.active !== false)?.id;
+    const free = st.dumpsters.filter((d) => d.status === "in_yard" && !d.retired && d.sizeYards === 20);
+    assert(free.length >= 2, "two cans in the yard for the v2 checks");
+    const mk = async (body) => (await admin("/api/jobs", { method: "POST", body: { customerName: "Flow Test Co", address: "3 Flow St, Puyallup, WA", sizeId: size.id, scheduledDate: st.today, driverId: "driver-maria", truckId: "truck-1", ...body } })).job;
+    const photo = { file: tinyPng, takenAt: new Date().toISOString(), lat: 47.19, lng: -122.29 };
+
+    // Arrived: a scheduled stop goes en route and gets a time
+    const pick = await mk({ jobType: "pickup_return", dumpsterId: free[0].id, facilityId: fac });
+    assert(stepFor(pick) === "start" && /Start driving/.test(mainLabel(pick, "start").title), "flow: a new stop starts with Start driving");
+    const arrived = (await maria(`/api/jobs/${pick.id}`, { method: "PATCH", body: { arrived: true } })).job;
+    assert(arrived.status === "en_route" && arrived.arrivedAt, "Arrived marks the stop en route with a time");
+    assert(stepFor(arrived) === "photo" && stepFor(arrived, { proof: true }) === "confirm", "flow: after Arrived comes the photo, then confirm");
+    const again = (await maria(`/api/jobs/${pick.id}`, { method: "PATCH", body: { arrived: true } })).job;
+    assert(again.arrivedAt === arrived.arrivedAt, "a second Arrived keeps the first time");
+
+    // Couldn't complete: flags the load, never cancels it
+    await rejects(maria(`/api/jobs/${pick.id}/issue`, { method: "POST", body: { reason: "bogus" } }), /Pick why/, "unknown reason");
+    await rejects(maria(`/api/jobs/${pick.id}/issue`, { method: "POST", body: { reason: "other" } }), /note/i, "Other without a note");
+    const flagged = (await maria(`/api/jobs/${pick.id}/issue`, { method: "POST", body: { reason: "blocked_can", note: "Truck in the way", clientId: "issue-1", photo } })).job;
+    assert(flagged.status === "en_route" && flagged.issue?.reason === "blocked_can" && flagged.issue.photoUrl, "couldn't complete flags the load with a photo and keeps it open");
+    const replay = (await maria(`/api/jobs/${pick.id}/issue`, { method: "POST", body: { reason: "blocked_can", note: "Truck in the way", clientId: "issue-1", photo } })).job;
+    assert(replay.issue.at === flagged.issue.at, "a replayed flag from the offline queue is a no-op");
+    const notes = await admin("/api/notifications");
+    const issueNotes = (notes.notifications || notes).filter((n) => n.kind === "job_issue" && n.jobId === pick.id);
+    assert(issueNotes.length === 1 && /Can is blocked — Truck in the way/.test(issueNotes[0].detail), "the office gets one notification with the reason: " + JSON.stringify(issueNotes.map((n) => n.detail)));
+    const issuePhotos = (await admin(`/api/attachments?jobId=${pick.id}`)).attachments.filter((a) => /Couldn't complete/.test(a.caption || ""));
+    assert(issuePhotos.length === 1, "the flag photo is saved once");
+    const otherJob = await mk({ jobType: "hourly" });
+    await rejects(derek(`/api/jobs/${otherJob.id}/issue`, { method: "POST", body: { reason: "not_ready" } }), /someone else/, "a driver can't flag another driver's stop");
+    await rejects(maria(`/api/jobs/${pick.id}/issue/clear`, { method: "POST", body: {} }), /./, "a driver can't clear a flag");
+    const retried = (await admin(`/api/jobs/${pick.id}/issue/clear`, { method: "POST", body: { retry: true } })).job;
+    assert(!retried.issue && retried.status === "scheduled" && !retried.arrivedAt, "office Retry clears the flag and resets the stop");
+    await maria(`/api/jobs/${pick.id}/issue`, { method: "POST", body: { reason: "other", note: "Gate locked" } });
+
+    // finishing clears the flag; a replayed finish does not add a second proof photo
+    const doneBody = { status: "done", dumpsterNumber: free[0].number, facilityId: fac, proof: photo };
+    const done = (await maria(`/api/jobs/${pick.id}`, { method: "PATCH", body: doneBody })).job;
+    assert(done.status === "done" && !done.issue, "finishing the stop clears the flag");
+    await maria(`/api/jobs/${pick.id}`, { method: "PATCH", body: doneBody });
+    const proofs = (await admin(`/api/attachments?jobId=${pick.id}`)).attachments.filter((a) => a.kind === "photo" && !/Couldn't complete/.test(a.caption || ""));
+    assert(proofs.length === 1, "a replayed finish keeps one proof photo: " + proofs.length);
+    await rejects(maria(`/api/jobs/${pick.id}/issue`, { method: "POST", body: { reason: "not_ready" } }), /already finished/, "can't flag a finished stop");
+    assert(ticketMissing(done, []) && !ticketMissing({ ...done, jobType: "dropoff" }, []), "flow: a pickup with no ticket shows ticket missing, a drop off never does");
+
+    // ticket added later (offline queue replays it twice): saved once, fills the office's dump notification
+    const t1 = await maria("/api/attachments", { method: "POST", body: { kind: "weight_ticket", jobId: pick.id, file: tinyPng, ticketNumber: "LATE-1", netTons: "2.5", clientId: "tkt-1" } });
+    const t2 = await maria("/api/attachments", { method: "POST", body: { kind: "weight_ticket", jobId: pick.id, file: tinyPng, ticketNumber: "LATE-1", netTons: "2.5", clientId: "tkt-1" } });
+    assert(t1.attachment.id === t2.attachment.id, "a replayed ticket upload is saved once");
+    const tix = (await admin(`/api/attachments?jobId=${pick.id}`)).attachments.filter((a) => a.kind === "weight_ticket");
+    assert(tix.length === 1 && !ticketMissing(done, tix), "ticket missing clears once the ticket is in");
+    const dumpNote = ((await admin("/api/notifications")).notifications || []).find((n) => n.kind === "dump_completed" && n.jobId === pick.id);
+    assert(dumpNote && dumpNote.ticketNumber === "LATE-1" && Math.abs(dumpNote.netTons - 2.5) < 0.01, "the late ticket fills the dump notification: " + JSON.stringify(dumpNote));
+
+    // cancel still works and clears a flag
+    const drop = await mk({ jobType: "dropoff", dumpsterId: free[1].id });
+    await maria(`/api/jobs/${drop.id}/issue`, { method: "POST", body: { reason: "no_access" } });
+    const cancelled = (await maria(`/api/jobs/${drop.id}/cancel`, { method: "POST", body: { reason: "Customer cancelled" } })).job;
+    assert(cancelled.status === "cancelled" && !cancelled.issue, "cancel is still there and clears the flag");
+
+    // pure flow helpers
+    assert(mainLabel({ jobType: "dropoff", status: "en_route" }, "confirm", { full: "21-00" }).title === "Can 21-00 — tap to confirm", "flow: the preselected can is one tap");
+    assert(mainLabel({ jobType: "dropoff", status: "en_route" }, "confirm", { full: "21-09", editing: true }).title === "Finish drop off", "flow: a different can turns the button into Finish drop off");
+    assert(/Finish swap/.test(mainLabel({ jobType: "swap", status: "en_route" }, "confirm", { full: "21-08", empty: "21-07" }).title), "flow: swap confirm says Finish swap");
+    const day = [{ id: "a", status: "done", sortOrder: 1 }, { id: "b", status: "scheduled", sortOrder: 2 }, { id: "c", status: "en_route", sortOrder: 3 }];
+    assert(pickFocus(day, null)?.id === "c" && pickFocus(day, "b")?.id === "b", "flow: an en-route stop is in focus unless the driver tapped another");
+    assert(stepFor({ jobType: "hourly", status: "en_route", timerStatus: "running" }) === "hourly_running", "flow: hourly running step");
+    void nextAfter;
+    await admin(`/api/jobs/${otherJob.id}`, { method: "DELETE", body: {} });
+  }
   const trip = await admin("/api/dump-trips", {
     method: "POST",
     body: { facilityId: "fac-north", dumpsterId: "dump-21-07", tonnage: 1.2, placeCan: true, notes: "Check" },

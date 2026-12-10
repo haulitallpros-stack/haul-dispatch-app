@@ -400,6 +400,8 @@ app.patch("/api/jobs/:id", requireUser, asyncRoute(async (req, res) => {
 
 // Cancel keeps the load in history with a "Canceled" badge. Restore (Undo) is office only.
 app.post("/api/jobs/:id/cancel", requireUser, (req, res) => res.json(store.cancelJob(req.params.id, req.body || {}, req.user)));
+app.post("/api/jobs/:id/issue", requireUser, (req, res) => res.json(store.reportJobIssue(req.params.id, req.body || {}, req.user)));
+app.post("/api/jobs/:id/issue/clear", requireAdmin, (req, res) => res.json(store.clearJobIssue(req.params.id, req.body || {}, req.user)));
 app.post("/api/jobs/:id/restore", requireAdmin, (req, res) => res.json(store.restoreJob(req.params.id, req.user)));
 app.get("/api/jobs/:id/delete-info", requireAdmin, (req, res) => res.json(store.jobDeleteInfo(req.params.id)));
 app.delete("/api/jobs/:id", requireAdmin, (req, res) => res.json(store.deleteJob(req.params.id, req.body || {}, req.user)));

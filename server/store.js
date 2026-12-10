@@ -230,6 +230,15 @@ function optionalNumber(value, label) {
 
 const PHOTO_LABELS = new Set(["", "before", "after", "contents", "damage", "other"]);
 
+// "Couldn't complete" reasons a driver can pick. The load stays on the board, flagged for the office.
+export const ISSUE_REASONS = {
+  blocked_can: "Can is blocked",
+  no_access: "Can't get in",
+  overloaded: "Overloaded",
+  not_ready: "Not ready",
+  other: "Other",
+};
+
 const JOB_SELECT = `
 SELECT
   j.id, j.customer_name, j.customer_phone, j.address, j.lat, j.lng, j.job_type, j.size_id,
@@ -240,6 +249,7 @@ SELECT
   j.sample, j.created_at, j.updated_at,
   j.cancelled_at, j.cancel_reason, j.cancelled_by, j.status_before_cancel, j.released_dumpster_id, j.released_empty_dumpster_id,
   j.site_id, j.site_label, j.po_number, cs.label AS site_current_label, cs.status AS site_status,
+  j.arrived_at, j.issue_reason, j.issue_note, j.issue_at, j.issue_by, j.issue_photo_id,
   s.yards AS size_yards, s.label AS size_label,
   d.name AS driver_name,
   t.name AS truck_name, t.type AS truck_type, t.status AS truck_status,
@@ -408,6 +418,15 @@ function mapJob(r) {
     releasedDumpsterId: r.released_dumpster_id || null,
     createdAt: r.created_at,
     updatedAt: r.updated_at,
+    arrivedAt: r.arrived_at || null,
+    issue: r.issue_reason ? {
+      reason: r.issue_reason,
+      reasonLabel: ISSUE_REASONS[r.issue_reason] || "Couldn't complete",
+      note: r.issue_note || "",
+      at: r.issue_at,
+      by: r.issue_by || "",
+      photoUrl: r.issue_photo_id ? `/api/files/${r.issue_photo_id}` : null,
+    } : null,
   };
   if (r.job_type === "hourly") Object.assign(job, timerSummary(r.id));
   return job;
@@ -986,7 +1005,7 @@ export async function updateJob(id, input, user) {
   if (existing.status === "cancelled" && user.role === "driver") throw httpError(409, "This stop was canceled by the office.");
   if (user.role === "driver") {
     if (existing.driver_id !== user.driverId) throw httpError(403, "That stop is on someone else's route.");
-    const allowed = new Set(["status", "driverNotes", "facilityId", "dumpsterNumber", "emptyDumpsterNumber", "proof"]);
+    const allowed = new Set(["status", "driverNotes", "facilityId", "dumpsterNumber", "emptyDumpsterNumber", "proof", "arrived"]);
     for (const key of Object.keys(input)) {
       if (!allowed.has(key)) throw httpError(403, "Drivers can update the stop status, notes, cans, dump facility, and proof photo.");
     }
@@ -994,6 +1013,7 @@ export async function updateJob(id, input, user) {
       throw httpError(400, "Drivers can mark a stop scheduled, en route, or done.");
     }
   }
+  if (input.arrived && !input.status && existing.status === "scheduled") input = { ...input, status: "en_route" };
   const merged = {
     customerName: input.customerName !== undefined ? input.customerName : existing.customer_name,
     customerPhone: input.customerPhone !== undefined ? input.customerPhone : existing.customer_phone,
@@ -1073,7 +1093,8 @@ export async function updateJob(id, input, user) {
   if (becomingDone && user.role === "driver" && merged.jobType === "swap" && !input.emptyDumpsterNumber) {
     throw httpError(400, "Confirm the empty can number you are leaving.");
   }
-  if (input.proof) saveProof(id, input.proof, user);
+  // A replayed "done" from the offline queue must not save the proof photo twice.
+  if (input.proof && !(existing.effect_applied && nextStatus === "done")) saveProof(id, input.proof, user);
   if (becomingDone && user.role === "driver" && merged.jobType !== "hourly") {
     const photos = db.prepare("SELECT COUNT(*) AS n FROM attachments WHERE job_id = ? AND kind = 'photo'").get(id).n;
     if (!photos) throw httpError(400, "Take a proof photo before completing this stop.");
@@ -1126,6 +1147,11 @@ export async function updateJob(id, input, user) {
     if (nextStatus === "cancelled" && existing.status !== "cancelled" && !(existing.status === "done" || existing.effect_applied)) {
       db.prepare("UPDATE jobs SET dumpster_id = NULL, empty_dumpster_id = NULL WHERE id = ?").run(id);
     }
+    // Arrived is a driver step on the phone; going back to scheduled forgets it.
+    if (input.arrived && nextStatus !== "done") db.prepare("UPDATE jobs SET arrived_at = COALESCE(arrived_at, ?) WHERE id = ?").run(nowIso(), id);
+    if (nextStatus === "scheduled" && existing.status !== "scheduled") db.prepare("UPDATE jobs SET arrived_at = NULL WHERE id = ?").run(id);
+    // Finishing or canceling a flagged load clears the "Couldn't complete" flag.
+    if (nextStatus === "done" || nextStatus === "cancelled") clearIssueColumns(id);
     if (becomingDone && user.role === "driver" && DUMP_JOB_TYPES.has(fields.jobType)) {
       recordDumpNotification({
         jobId: id,
@@ -2079,7 +2105,18 @@ export function createAttachment(input, user) {
   if (dumpsterId && !db.prepare("SELECT id FROM dumpsters WHERE id = ?").get(dumpsterId)) throw httpError(400, "Dumpster not found.");
   if (inspectionId && !db.prepare("SELECT id FROM inspections WHERE id = ?").get(inspectionId)) throw httpError(400, "Inspection not found.");
   if (dumpTripId && !db.prepare("SELECT id FROM dump_trips WHERE id = ?").get(dumpTripId)) throw httpError(400, "Dump trip not found.");
+  // Uploads queued offline carry a clientId, so a retried sync returns the first copy instead of saving it twice.
+  const clientId = input.clientId ? text(String(input.clientId), 80, { label: "Client id" }) : null;
+  if (clientId) {
+    const prior = db.prepare("SELECT id, job_id, dumpster_id, inspection_id, dump_trip_id FROM attachments WHERE client_id = ? AND created_by = ?").get(clientId, user.id);
+    if (prior) {
+      return listAttachments({ jobId: prior.job_id, dumpsterId: prior.dumpster_id, inspectionId: prior.inspection_id, dumpTripId: prior.dump_trip_id }).find((item) => item.id === prior.id);
+    }
+  }
   const saved = saveDataUrl(input.file, kind === "weight_ticket" ? "ticket" : "photo");
+  const takenAt = input.takenAt && !Number.isNaN(Date.parse(input.takenAt)) ? new Date(input.takenAt).toISOString() : null;
+  const gpsLat = input.lat == null || input.lat === "" ? null : Number(input.lat);
+  const gpsLng = input.lng == null || input.lng === "" ? null : Number(input.lng);
   const caption = text(input.caption, 240, { label: "Caption" });
   let photoLabel = text(input.photoLabel || "", 20, { label: "Label" });
   if (!PHOTO_LABELS.has(photoLabel)) photoLabel = "";
@@ -2122,13 +2159,22 @@ export function createAttachment(input, user) {
     `INSERT INTO attachments (
       id, kind, job_id, dumpster_id, inspection_id, dump_trip_id, caption, photo_label,
       ticket_number, facility_id, gross_lb, tare_lb, net_lb, ticket_fee, filename, mime, byte_size,
-      created_by, sample, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+      created_by, sample, created_at, client_id, taken_at, gps_lat, gps_lng
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
   ).run(
     id, kind, jobId, dumpsterId, inspectionId, dumpTripId, caption, photoLabel,
     ticketNumber, facilityId, gross, tare, net, ticketFee, saved.filename, saved.mime, saved.byteSize,
-    user.id, nowIso(),
+    user.id, nowIso(), clientId, takenAt, Number.isFinite(gpsLat) ? gpsLat : null, Number.isFinite(gpsLng) ? gpsLng : null,
   );
+  // A ticket added after the stop was finished ("Add later") fills in that stop's dump notification.
+  if (kind === "weight_ticket" && jobId) {
+    const fac = facilityId ? db.prepare("SELECT name FROM facilities WHERE id = ?").get(facilityId) : null;
+    db.prepare(
+      `UPDATE notifications SET ticket_number = ?, net_lb = ?,
+         facility_id = COALESCE(facility_id, ?), facility_name = CASE WHEN facility_name = '' THEN ? ELSE facility_name END
+       WHERE job_id = ? AND kind = 'dump_completed' AND ticket_number = '' AND net_lb IS NULL`,
+    ).run(ticketNumber, net, facilityId, fac?.name || "", jobId);
+  }
   changed();
   return listAttachments({ jobId, dumpsterId, inspectionId, dumpTripId }).find((item) => item.id === id);
 }
@@ -2858,6 +2904,75 @@ export function recordDumpNotification({ jobId = null, dumpTripId = null, dumpst
   );
 }
 
+function clearIssueColumns(id) {
+  db.prepare("UPDATE jobs SET issue_reason = NULL, issue_note = '', issue_at = NULL, issue_by = '', issue_photo_id = NULL, issue_client_id = NULL WHERE id = ?").run(id);
+}
+
+// "Couldn't complete": the driver says why (and may add a photo). The load is NOT canceled; it stays on the
+// board with a flag and the office gets a notification.
+export function reportJobIssue(id, input, user) {
+  const row = db.prepare("SELECT * FROM jobs WHERE id = ?").get(id);
+  if (!row) throw httpError(404, "That load no longer exists.");
+  if (user.role === "driver" && row.driver_id !== user.driverId) throw httpError(403, "That stop is on someone else's route.");
+  if (row.status === "cancelled") throw httpError(409, "This stop was canceled by the office.");
+  if (row.status === "done") throw httpError(409, "This stop is already finished.");
+  const clientId = input?.clientId ? String(input.clientId).slice(0, 80) : null;
+  if (clientId && row.issue_client_id === clientId) return { job: jobById(id) }; // replayed from the offline queue
+  if (user.role === "driver") assertDriverPretripUnlocked(user, row.truck_id);
+  const reason = String(input?.reason || "");
+  if (!ISSUE_REASONS[reason]) throw httpError(400, "Pick why the stop couldn't be completed.");
+  const note = text(input?.note, 500, { label: "Note" });
+  if (reason === "other" && !note) throw httpError(400, "Add a short note for \"Other\" so the office knows what happened.");
+  let photoId = null;
+  if (input?.photo?.file) {
+    const saved = saveDataUrl(input.photo.file, "issue");
+    const takenAt = input.photo.takenAt && !Number.isNaN(Date.parse(input.photo.takenAt)) ? new Date(input.photo.takenAt).toISOString() : nowIso();
+    const lat = input.photo.lat == null || input.photo.lat === "" ? null : Number(input.photo.lat);
+    const lng = input.photo.lng == null || input.photo.lng === "" ? null : Number(input.photo.lng);
+    photoId = randomUUID();
+    db.prepare(
+      `INSERT INTO attachments (
+        id, kind, job_id, dumpster_id, inspection_id, dump_trip_id, caption, photo_label,
+        ticket_number, facility_id, gross_lb, tare_lb, net_lb, ticket_fee, filename, mime, byte_size,
+        created_by, sample, created_at, taken_at, gps_lat, gps_lng
+      ) VALUES (?, 'photo', ?, NULL, NULL, NULL, ?, 'other', '', NULL, NULL, NULL, NULL, NULL, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+    ).run(
+      photoId, id, `Couldn't complete: ${ISSUE_REASONS[reason]}`, saved.filename, saved.mime, saved.byteSize, user.id, nowIso(),
+      takenAt, Number.isFinite(lat) ? lat : null, Number.isFinite(lng) ? lng : null,
+    );
+  }
+  const stamp = nowIso();
+  db.prepare("UPDATE jobs SET issue_reason = ?, issue_note = ?, issue_at = ?, issue_by = ?, issue_photo_id = ?, issue_client_id = ?, updated_at = ? WHERE id = ?")
+    .run(reason, note, stamp, user.name || "", photoId, clientId, stamp, id);
+  const can = row.dumpster_id ? db.prepare("SELECT number FROM dumpsters WHERE id = ?").get(row.dumpster_id) : null;
+  const driver = row.driver_id ? db.prepare("SELECT name FROM drivers WHERE id = ?").get(row.driver_id) : null;
+  db.prepare(
+    `INSERT INTO notifications (id, kind, created_at, job_id, dumpster_id, can_number, driver_id, driver_name,
+      customer_id, customer_name, detail, occurred_at)
+     VALUES (?, 'job_issue', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    randomUUID(), stamp, id, row.dumpster_id || null, can?.number || "", row.driver_id || null, driver?.name || user.name || "",
+    row.customer_id || null, row.customer_name || "", `${ISSUE_REASONS[reason]}${note ? ` — ${note}` : ""} · ${String(row.job_type).replaceAll("_", " ")}`, stamp,
+  );
+  changed();
+  return { job: jobById(id) };
+}
+
+// Office: "Retry" puts the stop back on the driver's list as a fresh stop; "Clear flag" just removes the flag.
+export function clearJobIssue(id, input, user) {
+  if (user.role !== "admin") throw httpError(403, "Only the office can clear a flag.");
+  const row = db.prepare("SELECT * FROM jobs WHERE id = ?").get(id);
+  if (!row) throw httpError(404, "That load no longer exists.");
+  clearIssueColumns(id);
+  if (input?.retry && row.status === "en_route") {
+    db.prepare("UPDATE jobs SET status = 'scheduled', arrived_at = NULL, updated_at = ? WHERE id = ?").run(nowIso(), id);
+  } else {
+    db.prepare("UPDATE jobs SET updated_at = ? WHERE id = ?").run(nowIso(), id);
+  }
+  changed();
+  return { job: jobById(id) };
+}
+
 function mapNotification(r, userId) {
   return {
     id: r.id,
@@ -2875,6 +2990,7 @@ function mapNotification(r, userId) {
     netLb: r.net_lb,
     netTons: lbToTons(r.net_lb),
     tons: r.tons,
+    detail: r.detail || "",
     read: !!r.read_at,
   };
 }
@@ -3046,6 +3162,7 @@ export function cancelJob(id, input, user) {
     row.status, nowIso(), reason, user.name || "", releaseMain, releaseEmpty,
     releaseMain ? 1 : 0, releaseEmpty ? 1 : 0, nowIso(), id,
   );
+  clearIssueColumns(id);
   changed();
   const released = [releaseMain, releaseEmpty].map(canNumber).filter(Boolean);
   const warning = done

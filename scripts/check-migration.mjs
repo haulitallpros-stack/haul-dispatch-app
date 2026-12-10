@@ -1,4 +1,4 @@
-// Proves the job-sites/PO migration is safe on a database: runs it on a COPY (never the source), then checks
+// Proves the job-sites/PO and driver-app v2 migrations are safe on a database: runs it on a COPY (never the source), then checks
 // nothing was lost or changed and that booting again is a no-op.
 //
 //   node scripts/check-migration.mjs <data-dir> [--downgrade]
@@ -23,9 +23,11 @@ if (!process.argv[2] || !fs.existsSync(path.join(src, "haul.db"))) {
 
 const NEW_COLUMNS = {
   customer_sites: ["po_number", "contact_name", "contact_phone", "status", "lat", "lng", "created_at", "updated_at"],
-  jobs: ["site_id", "site_label", "po_number"],
+  jobs: ["site_id", "site_label", "po_number", "arrived_at", "issue_reason", "issue_note", "issue_at", "issue_by", "issue_photo_id", "issue_client_id"],
   dumpsters: ["site_id"],
   job_requests: ["po_number"],
+  attachments: ["client_id"],
+  notifications: ["detail"],
 };
 const MARKER = "sites_po_backfill_v1";
 
@@ -39,7 +41,7 @@ try {
   if (downgrade) {
     const db = new DatabaseSync(dbPath);
     db.prepare("DELETE FROM settings WHERE key = ?").run(MARKER);
-    for (const name of ["idx_jobs_site", "idx_jobs_po"]) db.exec(`DROP INDEX IF EXISTS ${name}`);
+    for (const name of ["idx_jobs_site", "idx_jobs_po", "idx_attachments_client"]) db.exec(`DROP INDEX IF EXISTS ${name}`);
     for (const [table, cols] of Object.entries(NEW_COLUMNS)) {
       const have = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name));
       for (const col of cols) if (have.has(col)) db.exec(`ALTER TABLE ${table} DROP COLUMN ${col}`);

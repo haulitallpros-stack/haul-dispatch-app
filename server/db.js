@@ -611,6 +611,18 @@ ensureColumn("jobs", "site_label", "TEXT NOT NULL DEFAULT ''");
 ensureColumn("jobs", "po_number", "TEXT NOT NULL DEFAULT ''");
 ensureColumn("dumpsters", "site_id", "TEXT");
 ensureColumn("job_requests", "po_number", "TEXT NOT NULL DEFAULT ''");
+// Driver app v2: "Arrived" step, "Couldn't complete" flag, offline-safe uploads, notification detail.
+// All additive and safe to run on every boot.
+ensureColumn("jobs", "arrived_at", "TEXT");
+ensureColumn("jobs", "issue_reason", "TEXT");
+ensureColumn("jobs", "issue_note", "TEXT NOT NULL DEFAULT ''");
+ensureColumn("jobs", "issue_at", "TEXT");
+ensureColumn("jobs", "issue_by", "TEXT NOT NULL DEFAULT ''");
+ensureColumn("jobs", "issue_photo_id", "TEXT");
+ensureColumn("jobs", "issue_client_id", "TEXT");
+ensureColumn("attachments", "client_id", "TEXT");
+ensureColumn("notifications", "detail", "TEXT NOT NULL DEFAULT ''");
+db.exec("CREATE INDEX IF NOT EXISTS idx_attachments_client ON attachments(client_id)");
 db.exec("CREATE INDEX IF NOT EXISTS idx_jobs_site ON jobs(site_id)");
 db.exec("CREATE INDEX IF NOT EXISTS idx_jobs_po ON jobs(po_number)");
 {
