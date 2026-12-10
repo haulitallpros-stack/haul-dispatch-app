@@ -7,6 +7,7 @@ import { DvirForm } from "../components/Dvir.jsx";
 import NavigateButton from "../components/NavigateButton.jsx";
 import LocationSheet from "../components/LocationSheet.jsx";
 import { CancelDialog } from "../components/CancelDelete.jsx";
+import { SiteTag } from "../components/Sites.jsx";
 import { byNumber, statusLabel } from "../model.js";
 
 export default function DriverDay({ user, onLogout }) {
@@ -147,6 +148,7 @@ export default function DriverDay({ user, onLogout }) {
             <article key={job.id} className="stop">
               <div className="row-actions"><span className="chip">{index + 1}</span><span className={`chip ${job.jobType}`}>{jobLabel(job.jobType)}</span><span className={`chip ${job.status}`}>{job.status.replace("_", " ")}</span></div>
               <h2>{job.customerName}</h2>
+              <SiteTag job={job} className="stop-site" />
               <a href={mapsUrl(job.address)}>{job.address}</a>
               <div className="nav-row"><NavigateButton address={job.address} lat={job.lat} lng={job.lng} /></div>
               {job.customerPhone ? <div><a href={`tel:${job.customerPhone}`}>{job.customerPhone}</a></div> : null}

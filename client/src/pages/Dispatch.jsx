@@ -5,6 +5,7 @@ import { addDays, formatDay, formatLong, formatStamp, jobLabel, pretripLabel, si
 import { useYard } from "../yard.jsx";
 import JobDrawer from "../components/JobDrawer.jsx";
 import JobIcon from "../components/JobIcon.jsx";
+import { SiteTag } from "../components/Sites.jsx";
 import NavigateButton from "../components/NavigateButton.jsx";
 import { LoadActions } from "../components/CancelDelete.jsx";
 
@@ -137,7 +138,7 @@ export default function Dispatch({ navigate, onOpenJob, onOpenTrip }) {
     alerts.push({
       key: `req-${request.id}`,
       tone: "info",
-      text: <>{request.customerName} asked for {request.kind.replaceAll("_", " ")}{request.note ? ` — ${request.note}` : ""}</>,
+      text: <>{request.customerName} asked for {request.kind.replaceAll("_", " ")}{request.poNumber || request.jobPoNumber ? ` (PO ${request.poNumber || request.jobPoNumber})` : ""}{request.siteLabel ? ` at ${request.siteLabel}` : ""}{request.note ? ` — ${request.note}` : ""}</>,
       actions: (
         <>
           <button className="btn tiny" type="button" onClick={() => api(`/api/requests/${request.id}/approve`, { method: "POST" }).then(reload)}>Approve</button>
@@ -173,6 +174,7 @@ export default function Dispatch({ navigate, onOpenJob, onOpenTrip }) {
           </div>
           <button className="stop-name" type="button" aria-label={`Edit stop for ${job.customerName}`} onClick={() => setEditing(job)}>{job.customerName}</button>
           <div className="stop-addr">{shortAddress(job.address)}</div>
+          <SiteTag job={job} />
           <div className="stop-chips">
             <span className={job.jobType !== "hourly" && !job.dumpsterNumber ? "can-chip tbd" : "can-chip"}>{canText}{job.sizeLabel && job.jobType !== "hourly" ? ` · ${job.sizeLabel}` : ""}</span>
           </div>

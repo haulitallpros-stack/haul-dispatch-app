@@ -19,6 +19,7 @@ export function Gallery({ attachments = [], onOpen }) {
           <div className="sheet" onClick={(e) => e.stopPropagation()}>
             <img src={open.url} alt={open.caption || "Attachment"} />
             <p><strong>{open.kind === "weight_ticket" ? `Ticket ${open.ticketNumber || ""}` : open.photoLabel || "Photo"}</strong> {open.dumpsterNumber ? `· can ${open.dumpsterNumber}` : ""}</p>
+            {open.poNumber || open.siteLabel ? <p>{open.siteLabel || ""}{open.siteLabel && open.poNumber ? " · " : ""}{open.poNumber ? <strong>PO {open.poNumber}</strong> : null}</p> : null}
             {open.caption ? <p>{open.caption}</p> : null}
             {open.takenAt ? <p>Stamped {formatStamp(open.takenAt)}{open.gpsLat != null ? ` · ${Number(open.gpsLat).toFixed(5)}, ${Number(open.gpsLng).toFixed(5)}` : " · GPS off"}</p> : null}
             {open.kind === "weight_ticket" ? (

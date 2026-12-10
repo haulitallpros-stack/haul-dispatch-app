@@ -8,6 +8,7 @@ export default function CustomerRequest({ token }) {
   const [kind, setKind] = useState("early_pickup");
   const [extraDays, setExtraDays] = useState("7");
   const [note, setNote] = useState("");
+  const [poNumber, setPoNumber] = useState("");
   const [sent, setSent] = useState(false);
   useEffect(() => {
     api(`/api/public/jobs/${token}`).then((d) => setJob(d.job)).catch((err) => setError(err.message));
@@ -16,7 +17,7 @@ export default function CustomerRequest({ token }) {
     event.preventDefault();
     setError("");
     try {
-      await api(`/api/public/jobs/${token}/requests`, { method: "POST", body: { kind, extraDays: Number(extraDays), note } });
+      await api(`/api/public/jobs/${token}/requests`, { method: "POST", body: { kind, extraDays: Number(extraDays), note, poNumber: poNumber.trim() } });
       setSent(true);
     } catch (err) {
       setError(err.message);
@@ -28,7 +29,7 @@ export default function CustomerRequest({ token }) {
       {error ? <p className="error">{error}</p> : null}
       {!job ? <p>Loading…</p> : (
         <>
-          <p>{job.customerName}<br />{job.address}<br />{jobLabel(job.jobType)}{job.dumpsterNumber ? ` · can ${job.dumpsterNumber}` : ""}</p>
+          <p>{job.customerName}<br />{job.address}<br />{jobLabel(job.jobType)}{job.dumpsterNumber ? ` · can ${job.dumpsterNumber}` : ""}{job.siteLabel ? <><br />Job site: {job.siteLabel}</> : null}{job.poNumber ? <><br />PO # {job.poNumber}</> : null}</p>
           {sent ? <p className="banner">Request sent. The office will follow up. Nothing is texted or emailed from here.</p> : (
             <form onSubmit={submit}>
               <div className="seg">
@@ -37,6 +38,7 @@ export default function CustomerRequest({ token }) {
                 <button type="button" aria-pressed={kind === "swap"} onClick={() => setKind("swap")}>Swap</button>
               </div>
               {kind === "extra_days" ? <label className="field">Extra days<input value={extraDays} onChange={(e) => setExtraDays(e.target.value)} /></label> : null}
+              {job.address ? <label className="field">PO # for this request (optional)<input value={poNumber} onChange={(e) => setPoNumber(e.target.value)} maxLength={60} placeholder={job.poNumber || "Optional"} /></label> : null}
               <label className="field">Note<textarea value={note} onChange={(e) => setNote(e.target.value)} /></label>
               <button className="btn" type="submit">Send request</button>
             </form>

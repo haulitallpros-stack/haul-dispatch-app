@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { seedIfEmpty } from "./seed.js";
-import { COMPANY } from "./util.js";
+import { COMPANY, normAddress } from "./util.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const rootDir = path.join(__dirname, "..");
@@ -594,3 +594,61 @@ ensureColumn("jobs", "cancelled_by", "TEXT NOT NULL DEFAULT ''");
 ensureColumn("jobs", "status_before_cancel", "TEXT");
 ensureColumn("jobs", "released_dumpster_id", "TEXT");
 ensureColumn("jobs", "released_empty_dumpster_id", "TEXT");
+
+// ---------- Job sites with PO numbers (additive, idempotent) ----------
+// Each customer can have many job sites, each with its own PO #. A job remembers the site and a snapshot of the
+// site label and PO # at booking time, so history stays right if the site is edited later.
+ensureColumn("customer_sites", "po_number", "TEXT NOT NULL DEFAULT ''");
+ensureColumn("customer_sites", "contact_name", "TEXT NOT NULL DEFAULT ''");
+ensureColumn("customer_sites", "contact_phone", "TEXT NOT NULL DEFAULT ''");
+ensureColumn("customer_sites", "status", "TEXT NOT NULL DEFAULT 'active'");
+ensureColumn("customer_sites", "lat", "REAL");
+ensureColumn("customer_sites", "lng", "REAL");
+ensureColumn("customer_sites", "created_at", "TEXT");
+ensureColumn("customer_sites", "updated_at", "TEXT");
+ensureColumn("jobs", "site_id", "TEXT");
+ensureColumn("jobs", "site_label", "TEXT NOT NULL DEFAULT ''");
+ensureColumn("jobs", "po_number", "TEXT NOT NULL DEFAULT ''");
+ensureColumn("dumpsters", "site_id", "TEXT");
+ensureColumn("job_requests", "po_number", "TEXT NOT NULL DEFAULT ''");
+db.exec("CREATE INDEX IF NOT EXISTS idx_jobs_site ON jobs(site_id)");
+db.exec("CREATE INDEX IF NOT EXISTS idx_jobs_po ON jobs(po_number)");
+{
+  const stamp = new Date().toISOString();
+  db.prepare("UPDATE customer_sites SET created_at = ? WHERE created_at IS NULL").run(stamp);
+  db.prepare("UPDATE customer_sites SET updated_at = ? WHERE updated_at IS NULL").run(stamp);
+}
+
+// One-time link of existing jobs to their customer's site when the job address matches a site address.
+// The job keeps its own address. Nothing is deleted or rewritten except the new site_id / site_label columns.
+if (!db.prepare("SELECT value FROM settings WHERE key = 'sites_po_backfill_v1'").get()) {
+  db.exec("BEGIN");
+  try {
+    const sites = db.prepare("SELECT id, customer_id, label, address FROM customer_sites ORDER BY created_at, id").all();
+    if (sites.length) {
+      const byCustomer = new Map();
+      for (const site of sites) {
+        const list = byCustomer.get(site.customer_id) || [];
+        list.push({ ...site, key: normAddress(site.address) });
+        byCustomer.set(site.customer_id, list);
+      }
+      const byName = new Map();
+      for (const c of db.prepare("SELECT id, name FROM customers").all()) {
+        const key = c.name.trim().toLowerCase();
+        byName.set(key, byName.has(key) ? null : c.id); // ambiguous names are skipped
+      }
+      const link = db.prepare("UPDATE jobs SET site_id = ?, site_label = ? WHERE id = ? AND site_id IS NULL");
+      for (const job of db.prepare("SELECT id, customer_id, customer_name, address FROM jobs WHERE site_id IS NULL").all()) {
+        const customerId = job.customer_id || byName.get(String(job.customer_name || "").trim().toLowerCase()) || null;
+        const key = normAddress(job.address);
+        const hit = customerId && key ? (byCustomer.get(customerId) || []).find((s) => s.key === key) : null;
+        if (hit) link.run(hit.id, hit.label || "", job.id);
+      }
+    }
+    db.prepare("INSERT INTO settings (key, value) VALUES ('sites_po_backfill_v1', ?)").run(new Date().toISOString());
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+}

@@ -3,6 +3,7 @@ import CustomerHistory from "../components/CustomerHistory.jsx";
 import { api, fileToDataUrl } from "../api.js";
 import { useYard } from "../yard.jsx";
 import { Drawer, Field } from "../components/Shell.jsx";
+import { SiteDialog } from "../components/Sites.jsx";
 
 const FIELDS = [
   ["name", "Customer name"],
@@ -32,6 +33,7 @@ export default function Customers({ focusCustomerId = "", onFocusDone, onOpenJob
   const [file, setFile] = useState("");
   const [q, setQ] = useState("");
   const [history, setHistory] = useState(null);
+  const [siteDlg, setSiteDlg] = useState(null); // { customer, site? }
   useEffect(() => {
     if (!focusCustomerId || !data) return;
     const c = (data.customers || []).find((x) => x.id === focusCustomerId);
@@ -81,8 +83,9 @@ export default function Customers({ focusCustomerId = "", onFocusDone, onOpenJob
             <div>{customer.company} {customer.contact ? `· ${customer.contact}` : ""}</div>
             <div>{customer.phone} {customer.mobile ? `· ${customer.mobile}` : ""} {customer.email ? `· ${customer.email}` : ""}</div>
             <div className="muted">{customer.billingAddress}</div>
-            {customer.sites.map((site) => <div key={site.id}>{site.label}: {site.address}</div>)}
+            <SiteList customer={customer} cans={data.dumpsters || []} tz={data.company?.tz} onEdit={(site) => setSiteDlg({ customer, site })} />
             <div className="row-actions">
+              <button className="btn tiny" type="button" onClick={() => setSiteDlg({ customer })}>Add site</button>
               <button className="btn tiny" type="button" onClick={() => setHistory(customer)}>History</button>
               <button className="btn tiny secondary" type="button" onClick={() => setEditing(customer)}>Edit</button>
             </div>
@@ -90,6 +93,14 @@ export default function Customers({ focusCustomerId = "", onFocusDone, onOpenJob
         ))}
       </div>
       {history ? <CustomerHistory customer={history} onClose={() => setHistory(null)} onOpenJob={onOpenJob ? (job) => { setHistory(null); onOpenJob({ jobId: job.id }); } : undefined} /> : null}
+      {siteDlg ? (
+        <SiteDialog
+          customer={siteDlg.customer}
+          site={siteDlg.site}
+          onClose={() => setSiteDlg(null)}
+          onSaved={(site, meta) => { setSiteDlg(null); notify(meta.queued ? "Site saved on this device. It will sync when you're back online." : "Site saved"); reload().catch(() => {}); }}
+        />
+      ) : null}
       {creating || editing ? <CustomerForm customer={editing} onClose={() => { setCreating(false); setEditing(null); }} /> : null}
       {preview ? (
         <Drawer title="Import preview" onClose={() => setPreview(null)}>
@@ -131,12 +142,12 @@ export default function Customers({ focusCustomerId = "", onFocusDone, onOpenJob
 
 function CustomerForm({ customer, onClose }) {
   const { reload, notify } = useYard();
-  const [form, setForm] = useState(customer || { name: "", company: "", contact: "", phone: "", mobile: "", email: "", billingAddress: "", notes: "", sites: [{ label: "Job site", address: "" }] });
+  const [form, setForm] = useState(customer || { name: "", company: "", contact: "", phone: "", mobile: "", email: "", billingAddress: "", notes: "", sites: [{ label: "Job site", address: "", poNumber: "" }] });
   const set = (key) => (e) => setForm((f) => ({ ...f, [key]: e.target.value }));
   async function save(e) {
     e.preventDefault();
     try {
-      if (customer) await api(`/api/customers/${customer.id}`, { method: "PATCH", body: form });
+      if (customer) { const { sites, ...rest } = form; await api(`/api/customers/${customer.id}`, { method: "PATCH", body: rest }); }
       else await api("/api/customers", { method: "POST", body: form });
       notify("Customer saved");
       reload();
@@ -149,16 +160,54 @@ function CustomerForm({ customer, onClose }) {
         {["name", "company", "contact", "phone", "mobile", "email", "billingAddress", "notes"].map((key) => (
           <Field key={key} label={key}><input value={form[key] || ""} onChange={set(key)} required={key === "name"} /></Field>
         ))}
-        <strong>Job sites</strong>
-        {(form.sites || []).map((site, index) => (
-          <div key={index}>
-            <Field label="Label"><input value={site.label} onChange={(e) => setForm((f) => ({ ...f, sites: f.sites.map((s, i) => i === index ? { ...s, label: e.target.value } : s) }))} /></Field>
-            <Field label="Address"><input value={site.address} onChange={(e) => setForm((f) => ({ ...f, sites: f.sites.map((s, i) => i === index ? { ...s, address: e.target.value } : s) }))} /></Field>
-          </div>
-        ))}
-        <button className="btn secondary" type="button" onClick={() => setForm((f) => ({ ...f, sites: [...(f.sites || []), { label: "Job site", address: "" }] }))}>Add site</button>
+        {customer ? <p className="muted">Job sites, PO #s and site contacts are edited from the customer card (Add site or Edit next to a site).</p> : (
+          <>
+            <strong>First job site</strong>
+            {(form.sites || []).slice(0, 1).map((site, index) => (
+              <div key={index}>
+                <Field label="Site name"><input value={site.label} onChange={(e) => setForm((f) => ({ ...f, sites: f.sites.map((s2, i) => i === index ? { ...s2, label: e.target.value } : s2) }))} /></Field>
+                <Field label="Address"><input value={site.address} onChange={(e) => setForm((f) => ({ ...f, sites: f.sites.map((s2, i) => i === index ? { ...s2, address: e.target.value } : s2) }))} /></Field>
+                <Field label="PO #"><input value={site.poNumber || ""} onChange={(e) => setForm((f) => ({ ...f, sites: f.sites.map((s2, i) => i === index ? { ...s2, poNumber: e.target.value } : s2) }))} placeholder="Optional" /></Field>
+              </div>
+            ))}
+          </>
+        )}
         <button className="btn" type="submit">Save</button>
       </form>
     </Drawer>
+  );
+}
+
+// One row per job site: its PO #, the cans there now (with days on site) and a way to edit. Closed sites fold away.
+function SiteList({ customer, cans, onEdit }) {
+  const [showClosed, setShowClosed] = useState(false);
+  const live = customer.sites.filter((s) => s.status !== "closed");
+  const closed = customer.sites.filter((s) => s.status === "closed");
+  const row = (site) => {
+    const here = cans.filter((c) => !c.retired && c.status === "on_site" && c.siteId === site.id);
+    return (
+      <div key={site.id} className={`site-card ${site.status === "closed" ? "closed" : ""}`}>
+        <div className="site-card-head">
+          <strong>{site.label || site.address}</strong>
+          <button className="btn tiny secondary" type="button" onClick={() => onEdit(site)} aria-label={`Edit site ${site.label || site.address}`}>Edit</button>
+        </div>
+        <div className="site-card-chips">
+          {site.poNumber ? <span className="po-chip">PO {site.poNumber}</span> : <span className="muted">No PO</span>}
+          {site.status === "closed" ? <span className="chip">Closed</span> : null}
+        </div>
+        <div className="muted">{site.address}</div>
+        {site.contactName || site.contactPhone ? <div className="muted">Site contact: {site.contactName}{site.contactName && site.contactPhone ? " · " : ""}{site.contactPhone ? <a href={`tel:${site.contactPhone}`}>{site.contactPhone}</a> : null}</div> : null}
+        {site.notes ? <div className="muted">{site.notes}</div> : null}
+        {here.map((c) => <div key={c.id} className="site-can"><span className="can-no">{c.number}</span> · {c.sizeLabel} · {c.daysOnSite} {c.daysOnSite === 1 ? "day" : "days"} on site</div>)}
+      </div>
+    );
+  };
+  if (!customer.sites.length) return <p className="muted">No job sites yet.</p>;
+  return (
+    <div className="site-list">
+      {live.map(row)}
+      {closed.length ? <button type="button" className="link-btn" onClick={() => setShowClosed((v) => !v)}>{showClosed ? "Hide" : "Show"} {closed.length} closed {closed.length === 1 ? "site" : "sites"}</button> : null}
+      {showClosed ? closed.map(row) : null}
+    </div>
   );
 }

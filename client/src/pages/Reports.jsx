@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { api } from "../api.js";
 import { JOB_TYPES, jobLabel } from "../model.js";
 
@@ -124,6 +124,34 @@ export default function Reports() {
                     {JOB_TYPES.map((t) => <td className="num" key={t.id}>{c.types[t.id] || "–"}</td>)}
                     <td className="num">{tons(c.tons)}</td>
                   </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : <p className="muted">No completed jobs in {report.label}.</p>}
+      </section>
+      <section className="report-card">
+        <div className="report-card-head">
+          <h2>Jobs by site and PO #</h2>
+          <button className="btn secondary tiny no-print" type="button" disabled={!customers.length} onClick={() => downloadCsv(`haul-sites-po-${report.month}.csv`, ["Customer", "Site", "PO #", "Jobs", "Tons"], customers.flatMap((c) => (c.sites || []).map((x) => [c.name, x.label || "(no site)", x.poNumber || "", x.jobs, x.tons.toFixed(2)])))}>Export CSV</button>
+        </div>
+        {customers.length ? (
+          <div className="table-wrap">
+            <table className="report-table site-report">
+              <thead>
+                <tr><th scope="col">Customer / site · PO #</th><th scope="col" className="num">Jobs</th><th scope="col" className="num">Tons</th></tr>
+              </thead>
+              <tbody>
+                {customers.map((c) => (
+                  <Fragment key={c.customerId || c.name}>
+                    <tr className="site-report-customer"><th scope="row">{c.name}</th><td className="num"><strong>{c.jobs}</strong></td><td className="num">{tons(c.tons)}</td></tr>
+                    {(c.sites || []).map((x) => (
+                      <tr key={`${x.siteId}|${x.poNumber}`} className="site-report-row">
+                        <td>{x.label || <span className="muted">(no site)</span>}{" "}{x.poNumber ? <span className="po-chip">PO {x.poNumber}</span> : <span className="muted">no PO</span>}</td>
+                        <td className="num">{x.jobs}</td><td className="num">{tons(x.tons)}</td>
+                      </tr>
+                    ))}
+                  </Fragment>
                 ))}
               </tbody>
             </table>

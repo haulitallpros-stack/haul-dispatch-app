@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import * as XLSX from "xlsx";
 import { db } from "./db.js";
-import { httpError, nowIso, text } from "./util.js";
+import { geocode } from "./geocode.js";
+import { httpError, nowIso, normAddress, text } from "./util.js";
 
 const ALIASES = {
   name: ["customer", "customer name", "customer display name", "customer full name", "name", "display name", "full name"],
@@ -159,37 +160,153 @@ function mapCustomer(row, sites) {
     billingAddress: row.billing_address,
     notes: row.notes,
     sample: !!row.sample,
-    sites: sites.map((site) => ({
-      id: site.id,
-      label: site.label,
-      address: site.address,
-      notes: site.notes,
-    })),
+    sites: sites.map(mapSite),
+  };
+}
+
+export function mapSite(site) {
+  return {
+    id: site.id,
+    customerId: site.customer_id,
+    label: site.label,
+    address: site.address,
+    notes: site.notes,
+    poNumber: site.po_number || "",
+    contactName: site.contact_name || "",
+    contactPhone: site.contact_phone || "",
+    status: site.status === "closed" ? "closed" : "active",
+    lat: site.lat ?? null,
+    lng: site.lng ?? null,
   };
 }
 
 export function listCustomers() {
   const rows = db.prepare("SELECT * FROM customers ORDER BY name COLLATE NOCASE").all();
-  const sites = db.prepare("SELECT * FROM customer_sites ORDER BY label, address").all();
+  const sites = db.prepare("SELECT * FROM customer_sites ORDER BY (status = 'closed'), label COLLATE NOCASE, address").all();
   return rows.map((row) => mapCustomer(row, sites.filter((site) => site.customer_id === row.id)));
 }
 
 export function getCustomer(id) {
   const row = db.prepare("SELECT * FROM customers WHERE id = ?").get(id);
   if (!row) return null;
-  const sites = db.prepare("SELECT * FROM customer_sites WHERE customer_id = ? ORDER BY label").all(id);
+  const sites = db.prepare("SELECT * FROM customer_sites WHERE customer_id = ? ORDER BY (status = 'closed'), label COLLATE NOCASE").all(id);
   return mapCustomer(row, sites);
 }
 
+const SITE_ID = /^[A-Za-z0-9-]{8,64}$/;
+
+function cleanSite(input, existing = null) {
+  const pick = (key, fallback) => (input[key] !== undefined ? input[key] : fallback);
+  const address = text(pick("address", existing?.address), 240, { label: "Site address" });
+  const status = pick("status", existing?.status || "active");
+  if (!["active", "closed"].includes(status)) throw httpError(400, "Site status must be Active or Closed.");
+  return {
+    address,
+    label: text(pick("label", existing?.label), 80, { label: "Site name" }),
+    poNumber: text(pick("poNumber", existing?.po_number), 60, { label: "PO #" }),
+    contactName: text(pick("contactName", existing?.contact_name), 120, { label: "Site contact" }),
+    contactPhone: text(pick("contactPhone", existing?.contact_phone), 40, { label: "Site phone" }),
+    notes: text(pick("notes", existing?.notes), 500, { label: "Site notes" }),
+    status,
+  };
+}
+
+// Saves a customer's list of sites in place: sites keep their id (so jobs stay linked). A site left off the list is
+// deleted only if nothing references it, otherwise it is closed and kept for history.
 function writeSites(customerId, sites) {
-  db.prepare("DELETE FROM customer_sites WHERE customer_id = ?").run(customerId);
-  const insert = db.prepare(
-    "INSERT INTO customer_sites (id, customer_id, label, address, notes) VALUES (?, ?, ?, ?, ?)",
-  );
-  for (const site of sites || []) {
-    const address = text(site.address, 240, { label: "Site address" });
-    if (!address) continue;
-    insert.run(randomUUID(), customerId, text(site.label, 80, { label: "Site label" }), address, text(site.notes, 500, { label: "Site notes" }));
+  const stamp = nowIso();
+  const keep = new Set();
+  for (const input of sites || []) {
+    const existing = input.id ? db.prepare("SELECT * FROM customer_sites WHERE id = ? AND customer_id = ?").get(input.id, customerId) : null;
+    const fields = cleanSite(input, existing);
+    if (!fields.address) continue;
+    if (existing) {
+      const moved = normAddr(fields.address) !== normAddr(existing.address);
+      db.prepare(
+        `UPDATE customer_sites SET label=?, address=?, po_number=?, contact_name=?, contact_phone=?, notes=?, status=?,
+           lat=CASE WHEN ? THEN NULL ELSE lat END, lng=CASE WHEN ? THEN NULL ELSE lng END, updated_at=? WHERE id=?`,
+      ).run(fields.label, fields.address, fields.poNumber, fields.contactName, fields.contactPhone, fields.notes, fields.status, moved ? 1 : 0, moved ? 1 : 0, stamp, existing.id);
+      keep.add(existing.id);
+    } else {
+      const id = input.id && SITE_ID.test(input.id) && !db.prepare("SELECT 1 FROM customer_sites WHERE id = ?").get(input.id) ? input.id : randomUUID();
+      db.prepare(
+        `INSERT INTO customer_sites (id, customer_id, label, address, notes, po_number, contact_name, contact_phone, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(id, customerId, fields.label, fields.address, fields.notes, fields.poNumber, fields.contactName, fields.contactPhone, fields.status, stamp, stamp);
+      keep.add(id);
+    }
+  }
+  for (const row of db.prepare("SELECT id FROM customer_sites WHERE customer_id = ?").all(customerId)) {
+    if (keep.has(row.id)) continue;
+    const used = db.prepare("SELECT 1 FROM jobs WHERE site_id = ? LIMIT 1").get(row.id);
+    if (used) db.prepare("UPDATE customer_sites SET status = 'closed', updated_at = ? WHERE id = ?").run(stamp, row.id);
+    else db.prepare("DELETE FROM customer_sites WHERE id = ?").run(row.id);
+  }
+}
+
+const normAddr = normAddress;
+
+export function getSite(id) {
+  const row = db.prepare("SELECT * FROM customer_sites WHERE id = ?").get(id);
+  return row ? mapSite(row) : null;
+}
+
+// Quick add (customer page or the new-load form). A client-chosen id makes a queued offline add safe to replay.
+export function createSite(customerId, input) {
+  if (!db.prepare("SELECT id FROM customers WHERE id = ?").get(customerId)) throw httpError(404, "Customer not found.");
+  if (input.id && SITE_ID.test(String(input.id))) {
+    const already = db.prepare("SELECT * FROM customer_sites WHERE id = ? AND customer_id = ?").get(input.id, customerId);
+    if (already) return mapSite(already);
+  }
+  const fields = cleanSite(input);
+  if (!fields.address) throw httpError(400, "Site address is required.");
+  const id = input.id && SITE_ID.test(String(input.id)) && !db.prepare("SELECT 1 FROM customer_sites WHERE id = ?").get(input.id) ? input.id : randomUUID();
+  const stamp = nowIso();
+  db.prepare(
+    `INSERT INTO customer_sites (id, customer_id, label, address, notes, po_number, contact_name, contact_phone, status, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(id, customerId, fields.label, fields.address, fields.notes, fields.poNumber, fields.contactName, fields.contactPhone, fields.status, stamp, stamp);
+  return getSite(id);
+}
+
+export function updateSite(id, input) {
+  const existing = db.prepare("SELECT * FROM customer_sites WHERE id = ?").get(id);
+  if (!existing) throw httpError(404, "Site not found.");
+  const fields = cleanSite(input, existing);
+  if (!fields.address) throw httpError(400, "Site address is required.");
+  const moved = normAddr(fields.address) !== normAddr(existing.address);
+  db.exec("BEGIN");
+  try {
+    db.prepare(
+      `UPDATE customer_sites SET label=?, address=?, po_number=?, contact_name=?, contact_phone=?, notes=?, status=?,
+         lat=CASE WHEN ? THEN NULL ELSE lat END, lng=CASE WHEN ? THEN NULL ELSE lng END, updated_at=? WHERE id=?`,
+    ).run(fields.label, fields.address, fields.poNumber, fields.contactName, fields.contactPhone, fields.notes, fields.status, moved ? 1 : 0, moved ? 1 : 0, nowIso(), id);
+    // Optional: carry a changed PO onto loads that have not happened yet. Finished loads keep the PO they were booked with.
+    if (input.applyToOpenLoads && fields.poNumber !== (existing.po_number || "")) {
+      db.prepare(
+        `UPDATE jobs SET po_number = ?, updated_at = ? WHERE site_id = ? AND status IN ('scheduled','en_route') AND (po_number = ? OR po_number = '')`,
+      ).run(fields.poNumber, nowIso(), id, existing.po_number || "");
+    }
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+  return getSite(id);
+}
+
+export function openLoadsForSite(id) {
+  return db.prepare("SELECT COUNT(*) AS n FROM jobs WHERE site_id = ? AND status IN ('scheduled','en_route')").get(id).n;
+}
+
+// Fills in map coordinates for sites that have none (new or moved). Safe to call any time; it respects GEOCODE_DISABLED.
+export async function geocodeSites(customerId) {
+  const rows = customerId
+    ? db.prepare("SELECT id, address FROM customer_sites WHERE customer_id = ? AND lat IS NULL").all(customerId)
+    : db.prepare("SELECT id, address FROM customer_sites WHERE lat IS NULL LIMIT 20").all();
+  for (const row of rows) {
+    const pin = await geocode(row.address).catch(() => null);
+    if (pin) db.prepare("UPDATE customer_sites SET lat = ?, lng = ? WHERE id = ? AND address = ?").run(pin.lat, pin.lng, row.id, row.address);
   }
 }
 
@@ -332,7 +449,7 @@ export function customersCsv() {
       customer.mobile,
       customer.email,
       customer.billingAddress,
-      customer.sites.map((site) => `${site.label}: ${site.address}`).join(" | "),
+      customer.sites.map((site) => `${site.label}: ${site.address}${site.poNumber ? ` (PO ${site.poNumber})` : ""}${site.status === "closed" ? " [closed]" : ""}`).join(" | "),
       customer.notes,
     ]);
   }

@@ -697,6 +697,176 @@ try {
     assert(rawDb.prepare("SELECT COUNT(*) AS n FROM attachments WHERE ticket_number = 'T-77' AND job_id IS NULL").get().n === 1, "the ticket itself is kept, unlinked");
   }
 
+  // ---------- job sites + PO # ----------
+  {
+    const rawDb = new DatabaseSync(path.join(dir, "haul.db"));
+    const st = await admin("/api/state");
+    const size = st.sizes.find((x) => x.active && x.yards === 20);
+    const yardCans = st.dumpsters.filter((c) => !c.retired && c.sizeId === size.id && c.status === "in_yard");
+    const getCust = async (id) => (await admin("/api/customers")).customers.find((c) => c.id === id);
+    const cust = (await admin("/api/customers", { method: "POST", body: { name: "Smith Builders", phone: "253-555-0101" } })).customer;
+    assert(cust.sites.length === 0, "a customer can start with no site");
+    // two sites at once, one created with a client id (so an offline create can be replayed safely)
+    const clientId = randomUUID();
+    const s1 = (await admin(`/api/customers/${cust.id}/sites`, { method: "POST", body: { id: clientId, label: "Smith Remodel – 123 Main", address: "123 Main St, Puyallup, WA", poNumber: "PO-1001", contactName: "Sam", contactPhone: "253-555-0111", notes: "Gate code 55" } })).site;
+    assert(s1.id === clientId && s1.poNumber === "PO-1001" && s1.status === "active" && s1.contactName === "Sam", "site is created with its PO, contact and status");
+    const replay = await admin(`/api/customers/${cust.id}/sites`, { method: "POST", body: { id: clientId, label: "Smith Remodel – 123 Main", address: "123 Main St, Puyallup, WA", poNumber: "PO-1001" } });
+    assert(replay.site.id === s1.id && rawDb.prepare("SELECT COUNT(*) AS n FROM customer_sites WHERE customer_id = ?").get(cust.id).n === 1, "replaying a queued site create does not duplicate it");
+    const s2 = (await admin(`/api/customers/${cust.id}/sites`, { method: "POST", body: { label: "Smith Spec House – 9 Oak", address: "9 Oak Ave, Sumner, WA", poNumber: "7788" } })).site;
+    await rejects(admin(`/api/customers/${cust.id}/sites`, { method: "POST", body: { label: "No address" } }), /address/i, "a site needs an address");
+    assert((await admin(`/api/customers/${cust.id}/sites`, { method: "POST", body: { id: "bad id!", label: "Odd", address: "1 A St, Tacoma, WA" } })).site.id !== "bad id!", "an unsafe client id is replaced");
+    assert((await getCust(cust.id)).sites.length === 3, "site list shows every site");
+    assert((await maria(`/api/customers/${cust.id}/sites`, { method: "POST", body: { label: "x", address: "1 A St" } }).then(() => false, (e) => e.status)) === 403, "drivers cannot add sites");
+
+    // booking: PO fills from the site, site address is the default
+    const j1 = (await admin("/api/jobs", { method: "POST", body: { customerName: cust.name, customerId: cust.id, siteId: s1.id, jobType: "dropoff", sizeId: size.id, scheduledDate: st.today, dumpsterId: yardCans[0].id } })).job;
+    assert(j1.siteId === s1.id && j1.poNumber === "PO-1001" && j1.address === s1.address && j1.siteLabel === s1.label, "job takes the site's address, label and PO");
+    // per-job override
+    const j2 = (await admin("/api/jobs", { method: "POST", body: { customerName: cust.name, customerId: cust.id, siteId: s1.id, poNumber: "OVR-5", jobType: "dropoff", sizeId: size.id, scheduledDate: st.today } })).job;
+    assert(j2.poNumber === "OVR-5", "a load can override the site's PO");
+    const j3 = (await admin("/api/jobs", { method: "POST", body: { customerName: cust.name, customerId: cust.id, siteId: s2.id, jobType: "dropoff", sizeId: size.id, scheduledDate: st.today } })).job;
+    assert(j3.poNumber === "7788" && j3.siteLabel.includes("Oak"), "second site on the same customer keeps its own PO");
+    // mismatches and closed sites are refused
+    const other = (await admin("/api/customers", { method: "POST", body: { name: "Other Co", sites: [{ label: "Yard", address: "1 Other Rd, Tacoma, WA" }] } })).customer;
+    await rejects(admin("/api/jobs", { method: "POST", body: { customerName: "Other Co", customerId: other.id, siteId: s1.id, jobType: "dropoff", sizeId: size.id, scheduledDate: st.today } }), /site/i, "site of another customer is refused");
+    await rejects(admin("/api/jobs", { method: "POST", body: { customerName: cust.name, siteId: "nope-nope", jobType: "dropoff", sizeId: size.id, scheduledDate: st.today } }), /site/i, "unknown site is refused");
+
+    // PO is a snapshot: editing the site PO leaves loads alone unless asked
+    const upd = await admin(`/api/sites/${s1.id}`, { method: "PATCH", body: { poNumber: "PO-2002" } });
+    assert(upd.site.poNumber === "PO-2002", "site PO is editable");
+    assert((await admin(`/api/jobs/${j1.id}`)).job.poNumber === "PO-1001", "existing load keeps the PO it was booked with");
+    const open = await admin(`/api/sites/${s1.id}/open-loads`);
+    assert(open.count >= 1, "open-loads counts loads that could take a new PO");
+    await admin(`/api/jobs/${j1.id}`, { method: "PATCH", body: { status: "done" } });
+    const apply = await admin(`/api/sites/${s1.id}`, { method: "PATCH", body: { poNumber: "PO-3003", applyToOpenLoads: true } });
+    assert((await admin(`/api/jobs/${j1.id}`)).job.poNumber === "PO-1001", "finished load keeps its PO even when open loads are updated");
+    assert((await admin(`/api/jobs/${j2.id}`)).job.poNumber === "OVR-5", "a per-load override is not overwritten");
+    const j4 = (await admin("/api/jobs", { method: "POST", body: { customerName: cust.name, customerId: cust.id, siteId: s1.id, jobType: "pickup_return", sizeId: size.id, scheduledDate: st.today } })).job;
+    assert(j4.poNumber === "PO-3003", "new load takes the current site PO");
+    await admin(`/api/sites/${s1.id}`, { method: "PATCH", body: { poNumber: "PO-4004", applyToOpenLoads: true } });
+    assert((await admin(`/api/jobs/${j4.id}`)).job.poNumber === "PO-4004", "open load follows the site PO when asked");
+    // editing the load
+    const e1 = (await admin(`/api/jobs/${j4.id}`, { method: "PATCH", body: { poNumber: "MANUAL" } })).job;
+    assert(e1.poNumber === "MANUAL" && e1.siteId === s1.id, "PO can be edited on the load");
+    const e2 = (await admin(`/api/jobs/${j4.id}`, { method: "PATCH", body: { siteId: s2.id } })).job;
+    assert(e2.siteId === s2.id && e2.poNumber === "7788" && e2.address === s2.address, "moving a load to another site takes that site's address and PO");
+    const e3 = (await admin(`/api/jobs/${j4.id}`, { method: "PATCH", body: { notes: "call first" } })).job;
+    assert(e3.poNumber === "7788" && e3.siteLabel === s2.label, "unrelated edits keep PO and site");
+
+    // close / reopen
+    await admin(`/api/sites/${s2.id}`, { method: "PATCH", body: { status: "closed" } });
+    const closedList = (await getCust(cust.id)).sites;
+    assert(closedList[closedList.length - 1].id === s2.id && closedList.at(-1).status === "closed", "closed site sorts last and stays in the list");
+    await rejects(admin("/api/jobs", { method: "POST", body: { customerName: cust.name, customerId: cust.id, siteId: s2.id, jobType: "dropoff", sizeId: size.id, scheduledDate: st.today } }), /closed/i, "closed site cannot take a new load");
+    const stillThere = (await admin(`/api/jobs/${j3.id}`)).job;
+    assert(stillThere.siteId === s2.id && stillThere.siteStatus === "closed" && stillThere.poNumber === "7788", "history on a closed site is kept");
+    await admin(`/api/customers/${cust.id}`, { method: "PATCH", body: { notes: "saved without touching sites" } });
+    assert((await getCust(cust.id)).sites.length === 3, "saving a customer keeps its sites");
+    await admin(`/api/sites/${s2.id}`, { method: "PATCH", body: { status: "active" } });
+    assert((await admin(`/api/jobs`, { method: "POST", body: { customerName: cust.name, customerId: cust.id, siteId: s2.id, jobType: "dropoff", sizeId: size.id, scheduledDate: st.today } })).job.siteId === s2.id, "reopened site can be booked");
+    // customer save with sites list keeps ids; a used site left off is closed, not deleted
+    const kept = (await admin(`/api/customers/${cust.id}`, { method: "PATCH", body: { sites: [(await getCust(cust.id)).sites.find((x) => x.id === s1.id)] } })).customer.sites;
+    assert(kept.find((x) => x.id === s1.id) && kept.find((x) => x.id === s2.id)?.status === "closed", "a site with loads that is dropped from a list is closed, not deleted");
+    await admin(`/api/sites/${s2.id}`, { method: "PATCH", body: { status: "active" } });
+
+    // ticket search by PO and by site name
+    const ticketJob = (await admin("/api/jobs", { method: "POST", body: { customerName: cust.name, customerId: cust.id, siteId: s1.id, poNumber: "PO-TICKET-9", jobType: "dropoff", sizeId: size.id, scheduledDate: st.today } })).job;
+    await admin("/api/attachments", { method: "POST", body: { kind: "weight_ticket", jobId: ticketJob.id, file: tinyPng, ticketNumber: "SITE-T-1", netLb: 4000 } });
+    const byPo = (await admin("/api/tickets/search?q=ticket-9")).results;
+    assert(byPo.length === 1 && byPo[0].poNumber === "PO-TICKET-9" && byPo[0].siteLabel === s1.label, "ticket search finds a ticket by PO #");
+    const bySite = (await admin("/api/tickets/search?q=" + encodeURIComponent("Remodel"))).results;
+    assert(bySite.some((r) => r.ticketNumber === "SITE-T-1"), "ticket search finds a ticket by site name");
+    assert((await admin("/api/tickets/search?q=SITE-T-1")).results.length === 1, "ticket number search still works");
+    assert((await admin("/api/tickets/search?q=%25")).results.length === 0, "search wildcards are not special");
+    const att = (await admin(`/api/jobs/${ticketJob.id}`)).job;
+    assert(att.poNumber === "PO-TICKET-9", "job detail shows the PO");
+
+    // can on site -> customer page groups by site
+    const can = yardCans[2];
+    const dropJob = (await admin("/api/jobs", { method: "POST", body: { customerName: cust.name, customerId: cust.id, siteId: s2.id, jobType: "dropoff", sizeId: size.id, scheduledDate: st.today, dumpsterId: can.id } })).job;
+    await admin(`/api/jobs/${dropJob.id}`, { method: "PATCH", body: { status: "done" } });
+    const placed = (await admin("/api/state")).dumpsters.find((c) => c.id === can.id);
+    assert(placed.status === "on_site" && placed.siteId === s2.id, "a dropped can is tied to its job site");
+    const hist = await admin(`/api/customers/${cust.id}/history`);
+    const hs = hist.summary.sites.find((x) => x.id === s2.id);
+    assert(hs && hs.poNumber === "7788" && hs.cans.length === 1 && hs.cans[0].number === can.number && hs.cans[0].daysOnSite >= 0, "history groups the can under its site with days on site");
+    assert(hist.summary.sites.find((x) => x.id === s1.id).cans.length === 1, "each can is listed under its own site only");
+    assert(hist.summary.sites.reduce((n, x) => n + x.jobs, 0) + hist.summary.unassigned.jobs === hist.summary.jobs, "every load is counted under exactly one site");
+    const hjob = hist.jobs.find((x) => x.id === ticketJob.id);
+    assert(hjob.attachments[0].poNumber === "PO-TICKET-9" && hjob.attachments[0].siteLabel === s1.label, "weight tickets carry the PO and site");
+    // pickup returns the can to the yard and clears its site
+    const pick = (await admin("/api/jobs", { method: "POST", body: { customerName: cust.name, customerId: cust.id, siteId: s2.id, jobType: "straight_pickup", sizeId: size.id, scheduledDate: st.today, dumpsterId: can.id, facilityId: st.facilities[0].id } })).job;
+    await admin(`/api/jobs/${pick.id}`, { method: "PATCH", body: { status: "done" } });
+    { const after = (await admin("/api/state")).dumpsters.find((c) => c.id === can.id); assert(after.siteId == null, "a picked-up can no longer belongs to a site: " + JSON.stringify({ s: after.status, site: after.siteId })); }
+
+    // monthly report: customer -> site -> PO
+    await admin(`/api/jobs/${ticketJob.id}`, { method: "PATCH", body: { status: "done", dumpsterId: yardCans[1].id } });
+    const rep = (await admin(`/api/reports/monthly?month=${st.today.slice(0, 7)}`)).report;
+    const rc = rep.customers.find((c) => c.name === cust.name);
+    assert(rc && rc.sites.length >= 2 && rc.sites.every((x) => "poNumber" in x && "label" in x && "jobs" in x && "tons" in x), "report breaks a customer down by site and PO");
+    assert(rc.sites.reduce((n, x) => n + x.jobs, 0) === rc.jobs, "site rows add up to the customer's jobs");
+    const tk = rc.sites.find((x) => x.poNumber === "PO-TICKET-9");
+    assert(tk && tk.tons === 2 && tk.label === s1.label, "tons land on the site and PO of the load");
+
+    // public customer request link: optional PO
+    const link = (await admin("/api/jobs/" + ticketJob.id)).job;
+    assert(link.requestToken, "job has a request link");
+    const pub = (await (await fetch(`${base}/api/public/jobs/${link.requestToken}`)).json()).job;
+    assert(pub.poNumber === "PO-TICKET-9" && pub.siteLabel === s1.label, "customer link shows the site and PO");
+    const made = await fetch(`${base}/api/public/jobs/${link.requestToken}/requests`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind: "early_pickup", note: "done early", poNumber: "REQ-PO-1" }) });
+    assert(made.status === 201, "request with a PO is accepted");
+    const reqs = (await admin("/api/state")).requests;
+    const mine = reqs.find((r) => r.poNumber === "REQ-PO-1");
+    assert(mine && mine.siteLabel === s1.label, "the request shows its PO and site to the office");
+    const approved = await admin(`/api/requests/${mine.id}/approve`, { method: "POST" });
+    const created = rawDb.prepare("SELECT site_id FROM jobs WHERE po_number = 'REQ-PO-1' AND id != ?").get(ticketJob.id);
+    assert(created && created.site_id === s1.id, "an approved request creates a load on the same site with the requested PO");
+
+    // driver route carries the PO and site
+    const bare = await admin("/api/customers", { method: "POST", body: { name: "No Site Co" } });
+    const plain = (await admin("/api/jobs", { method: "POST", body: { customerName: "No Site Co", address: "77 Plain Rd, Tacoma, WA", jobType: "dropoff", sizeId: size.id, scheduledDate: st.today } })).job;
+    assert(plain.siteId === null && plain.poNumber === "" && plain.address === "77 Plain Rd, Tacoma, WA", "loads without a site still work as before");
+    assert(typeof bare.customer.id === "string", "customer without a site is fine");
+    // csv export keeps working
+    assert((await fetch(base + "/api/customers.csv", { headers: { Cookie: "" } })).status === 401, "customer csv still needs login");
+    rawDb.close();
+  }
+
+  // ---------- migration of an existing (pre-sites) database ----------
+  {
+    const legacy = fs.mkdtempSync(path.join(os.tmpdir(), "haul-legacy-"));
+    const boot = (dataDir) => spawnSync(process.execPath, ["--no-warnings", "--input-type=module", "-e", 'await import("./server/db.js"); process.exit(0)'], { cwd: root, env: { ...process.env, DATA_DIR: dataDir, NODE_ENV: "test", GEOCODE_DISABLED: "1" }, encoding: "utf8" });
+    { const first = boot(legacy); assert(first.status === 0, "fresh db boots: " + first.stderr); }
+    const ldb = new DatabaseSync(path.join(legacy, "haul.db"));
+    const now = new Date().toISOString();
+    const size = ldb.prepare("SELECT id FROM sizes LIMIT 1").get();
+    ldb.prepare("INSERT INTO customers (id, name, created_at, updated_at) VALUES ('c-old-1', 'Legacy Roofing', ?, ?), ('c-old-2', 'Legacy Paving', ?, ?)").run(now, now, now, now);
+    const addSite = ldb.prepare("INSERT INTO customer_sites (id, customer_id, label, address, notes) VALUES (?, ?, ?, ?, ?)");
+    addSite.run("site-old-1", "c-old-1", "Main job", "500 Pine St., Puyallup, WA", "");
+    addSite.run("site-old-2", "c-old-1", "Second job", "12 Elm Ave, Tacoma, WA", "gate");
+    addSite.run("site-old-3", "c-old-2", "Paving yard", "9 Cedar Rd, Sumner, WA", "");
+    const addJob = ldb.prepare("INSERT INTO jobs (id, customer_name, customer_id, address, job_type, size_id, scheduled_date, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'dropoff', ?, '2026-01-05', ?, ?, ?)");
+    addJob.run("job-old-1", "Legacy Roofing", "c-old-1", "500 pine st puyallup wa", size.id, "done", now, now); // same place, different punctuation
+    addJob.run("job-old-2", "Legacy Roofing", null, "12 Elm Ave, Tacoma, WA", size.id, "scheduled", now, now); // no customer id: matched by exact name
+    addJob.run("job-old-3", "Legacy Roofing", "c-old-1", "77 Somewhere Else, WA", size.id, "done", now, now); // not a saved site: stays as typed
+    addJob.run("job-old-4", "Legacy Paving", "c-old-2", "12 Elm Ave, Tacoma, WA", size.id, "done", now, now); // another customer's site address: not linked
+    ldb.prepare("DELETE FROM settings WHERE key = 'sites_po_backfill_v1'").run(); // make the next boot run the backfill again
+    ldb.close();
+    const run = spawnSync(process.execPath, ["scripts/check-migration.mjs", legacy, "--downgrade"], { cwd: root, encoding: "utf8" });
+    assert(run.status === 0 && /MIGRATION OK/.test(run.stdout), "migration check passes on a legacy database: " + run.stdout + run.stderr);
+    // and on the real thing, for real: the copy is migrated in place so we can look at the rows
+    assert(boot(legacy).status === 0, "legacy db boots with the new code");
+    const mdb = new DatabaseSync(path.join(legacy, "haul.db"));
+    const rows = Object.fromEntries(mdb.prepare("SELECT id, site_id, site_label, address, po_number FROM jobs").all().map((r) => [r.id, r]));
+    assert(rows["job-old-1"].site_id === "site-old-1" && rows["job-old-1"].address === "500 pine st puyallup wa" && rows["job-old-1"].site_label === "Main job", "punctuation-only differences link; the job keeps its own address");
+    assert(rows["job-old-2"].site_id === "site-old-2", "a load with no customer id links by exact customer name");
+    assert(rows["job-old-3"].site_id === null && rows["job-old-4"].site_id === null, "addresses that are not that customer's site are left alone");
+    assert(rows["job-old-1"].po_number === "", "existing loads start with no PO");
+    assert(mdb.prepare("SELECT COUNT(*) AS n FROM customer_sites WHERE id LIKE 'site-old-%' AND status = 'active' AND po_number = ''").get().n === 3, "existing sites become active with no PO");
+    mdb.close();
+    fs.rmSync(legacy, { recursive: true, force: true });
+  }
+
   console.log("selfcheck ok");
 } catch (err) {
   console.error(err);

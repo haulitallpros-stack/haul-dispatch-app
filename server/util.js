@@ -114,3 +114,8 @@ export function companyPublic() {
     yardLng: COMPANY.yardLng,
   };
 }
+
+// Compare two street addresses loosely (case, punctuation and spacing do not matter).
+export function normAddress(value) {
+  return String(value || "").toLowerCase().replace(/[.,#]/g, " ").replace(/\s+/g, " ").trim();
+}

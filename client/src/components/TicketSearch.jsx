@@ -24,8 +24,8 @@ export default function TicketSearch({ onPick }) {
       <input
         className="search"
         type="search"
-        placeholder="Search ticket #"
-        aria-label="Search by ticket number"
+        placeholder="Ticket #, PO # or site"
+        aria-label="Search by ticket number, PO number or site name"
         value={q}
         onFocus={() => setOpen(true)}
         onChange={(e) => { setQ(e.target.value); setOpen(true); }}
@@ -33,12 +33,13 @@ export default function TicketSearch({ onPick }) {
       {open && q.trim() ? (
         <div className="ticket-results" role="listbox">
           {results === null ? <p className="muted">Searching…</p> : null}
-          {results && !results.length ? <p className="muted">No ticket matches “{q}”.</p> : null}
+          {results && !results.length ? <p className="muted">No ticket, PO or site matches “{q}”.</p> : null}
           {(results || []).map((r) => (
             <button key={r.attachmentId} type="button" className="ticket-result" onClick={() => { setOpen(false); setQ(""); onPick(r); }}>
               <img src={r.url} alt="" />
               <span>
-                <strong>Ticket #{r.ticketNumber}</strong>
+                <strong>Ticket #{r.ticketNumber || "—"}{r.poNumber ? ` · PO ${r.poNumber}` : ""}</strong>
+                {r.siteLabel ? <span>{r.siteLabel}</span> : null}
                 <span>{r.customerName || "No customer"}{r.scheduledDate ? ` · ${r.scheduledDate}` : ""}{r.jobType ? ` · ${jobLabel(r.jobType)}` : ""}</span>
                 <span className="muted">{r.netLb != null ? `${(r.netLb / 2000).toFixed(2)} tons net` : ""}{r.jobId ? "" : " · not linked to a job"}</span>
               </span>

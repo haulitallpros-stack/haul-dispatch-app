@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { db } from "./db.js";
 import { geocode, reverseGeocode } from "./geocode.js";
 import { removeUpload, saveDataUrl } from "./files.js";
-import { listCustomers } from "./customers.js";
+import { listCustomers, mapSite } from "./customers.js";
 import {
   COMPANY,
   DUMPSTER_STATUSES,
@@ -11,6 +11,7 @@ import {
   TRUCK_STATUSES,
   addDays,
   assertDate,
+  normAddress,
   assertEnum,
   assertPin,
   companyDate,
@@ -231,6 +232,7 @@ SELECT
   ry.name AS return_yard_name, t.yard_id AS truck_yard_id, ty.name AS truck_yard_name,
   j.sample, j.created_at, j.updated_at,
   j.cancelled_at, j.cancel_reason, j.cancelled_by, j.status_before_cancel, j.released_dumpster_id, j.released_empty_dumpster_id,
+  j.site_id, j.site_label, j.po_number, cs.label AS site_current_label, cs.status AS site_status,
   s.yards AS size_yards, s.label AS size_label,
   d.name AS driver_name,
   t.name AS truck_name, t.type AS truck_type, t.status AS truck_status,
@@ -238,6 +240,7 @@ SELECT
   ed.number AS empty_dumpster_number,
   f.name AS facility_name, f.address AS facility_address, f.phone AS facility_phone, f.hours AS facility_hours
 FROM jobs j
+LEFT JOIN customer_sites cs ON cs.id = j.site_id
 LEFT JOIN sizes s ON s.id = j.size_id
 LEFT JOIN drivers d ON d.id = j.driver_id
 LEFT JOIN trucks t ON t.id = j.truck_id
@@ -329,6 +332,7 @@ function mapDumpster(r) {
     facilityId: r.facility_id,
     facilityName: r.facility_name || null,
     customerId: r.customer_id || null,
+    siteId: r.status === "on_site" ? r.site_id || null : null,
     yardId: r.yard_id || null,
     yardName: r.yard_name || null,
     locationSince: r.location_since,
@@ -387,6 +391,10 @@ function mapJob(r) {
     completedAt: r.completed_at,
     requestToken: r.request_token || null,
     sample: !!r.sample,
+    siteId: r.site_id || null,
+    siteLabel: r.site_label || r.site_current_label || "",
+    siteStatus: r.site_id ? (r.site_status || null) : null,
+    poNumber: r.po_number || "",
     cancelledAt: r.cancelled_at || null,
     cancelReason: r.cancel_reason || "",
     cancelledBy: r.cancelled_by || "",
@@ -405,6 +413,8 @@ function mapAttachment(r) {
     jobId: r.job_id,
     dumpsterId: r.dumpster_id,
     dumpsterNumber: r.dumpster_number || null,
+    poNumber: r.job_po_number || "",
+    siteLabel: r.job_site_label || "",
     inspectionId: r.inspection_id,
     resultItemId: r.result_item_id || null,
     dumpTripId: r.dump_trip_id,
@@ -437,10 +447,13 @@ LEFT JOIN yards y ON y.id = du.yard_id
 `;
 
 const ATTACHMENT_SELECT = `
-SELECT a.*, f.name AS facility_name, du.number AS dumpster_number
+SELECT a.*, f.name AS facility_name, du.number AS dumpster_number,
+  aj.po_number AS job_po_number, COALESCE(NULLIF(aj.site_label, ''), acs.label) AS job_site_label
 FROM attachments a
 LEFT JOIN facilities f ON f.id = a.facility_id
 LEFT JOIN dumpsters du ON du.id = a.dumpster_id
+LEFT JOIN jobs aj ON aj.id = a.job_id
+LEFT JOIN customer_sites acs ON acs.id = aj.site_id
 `;
 
 export function listTrucks() {
@@ -467,7 +480,16 @@ export function listFacilities() {
 }
 
 export function listDumpsters() {
-  return db.prepare(`${DUMPSTER_SELECT} ORDER BY du.number`).all().map(mapDumpster);
+  const cans = db.prepare(`${DUMPSTER_SELECT} ORDER BY du.number`).all().map(mapDumpster);
+  // Cans placed by hand (Update location) have no site link: match their address to a job site instead.
+  if (cans.some((c) => c.status === "on_site" && !c.siteId)) {
+    const byAddress = new Map();
+    for (const site of db.prepare("SELECT id, address, status FROM customer_sites ORDER BY (status = 'closed') DESC").all()) byAddress.set(normAddress(site.address), site.id);
+    for (const can of cans) {
+      if (can.status === "on_site" && !can.siteId) can.siteId = byAddress.get(normAddress(can.address)) || null;
+    }
+  }
+  return cans;
 }
 
 export function listJobs(date) {
@@ -763,7 +785,7 @@ export async function updateDumpster(id, input) {
   const saved = await dumpsterLocation(status, { ...existingToInput(existing), ...input }, existing);
   try {
     db.prepare(
-      `UPDATE dumpsters SET number=?, size_id=?, status=?, customer_name=?, address=?, lat=?, lng=?, facility_id=?, location_since=?, notes=?, yard_id=?, updated_at=? WHERE id=?`,
+      `UPDATE dumpsters SET number=?, size_id=?, status=?, customer_name=?, address=?, lat=?, lng=?, facility_id=?, location_since=?, notes=?, yard_id=?, updated_at=?, site_id=NULL WHERE id=?`,
     ).run(
       number, sizeId, status, saved.customerName, saved.address, saved.lat, saved.lng,
       saved.facilityId, saved.locationSince, saved.notes, saved.yardId, nowIso(), id,
@@ -937,7 +959,7 @@ export async function createJob(input) {
     nextRouteOrder(fields.scheduledDate, fields.driverId), stamp, stamp,
   );
   const warning = availabilityWarning(fields);
-  db.prepare("UPDATE jobs SET request_token = ?, customer_id = ? WHERE id = ?").run(randomBytes(9).toString("hex"), fields.customerId, id);
+  db.prepare("UPDATE jobs SET request_token = ?, customer_id = ?, site_id = ?, site_label = ?, po_number = ? WHERE id = ?").run(randomBytes(9).toString("hex"), fields.customerId, fields.siteId, fields.siteLabel, fields.poNumber, id);
   db.prepare("UPDATE jobs SET return_yard_id = ? WHERE id = ?").run(fields.returnYardId, id);
   changed();
   return { job: jobById(id), effect: null, warning };
@@ -960,7 +982,9 @@ export async function updateJob(id, input, user) {
   const merged = {
     customerName: input.customerName !== undefined ? input.customerName : existing.customer_name,
     customerPhone: input.customerPhone !== undefined ? input.customerPhone : existing.customer_phone,
-    address: input.address !== undefined ? input.address : existing.address,
+    // Moving a load to another job site (without typing an address) takes that site's address.
+    address: input.address !== undefined ? input.address
+      : (input.siteId && input.siteId !== existing.site_id ? "" : existing.address),
     jobType: input.jobType !== undefined ? input.jobType : existing.job_type,
     sizeId: input.sizeId !== undefined ? input.sizeId : existing.size_id,
     scheduledDate: input.scheduledDate !== undefined ? input.scheduledDate : existing.scheduled_date,
@@ -975,8 +999,14 @@ export async function updateJob(id, input, user) {
     customerId: input.customerId !== undefined ? input.customerId || null : existing.customer_id,
     returnYardId: input.returnYardId !== undefined ? input.returnYardId || null : existing.return_yard_id,
     status: input.status !== undefined ? input.status : existing.status,
+    siteId: input.siteId !== undefined ? input.siteId || null : existing.site_id,
+    poNumber: input.poNumber !== undefined
+      ? input.poNumber
+      : (input.siteId !== undefined && (input.siteId || null) !== (existing.site_id || null) ? undefined : existing.po_number),
   };
   if (user.role === "driver") {
+    merged.siteId = existing.site_id;
+    merged.poNumber = existing.po_number;
     merged.customerName = existing.customer_name;
     merged.customerPhone = existing.customer_phone;
     merged.address = existing.address;
@@ -1060,12 +1090,14 @@ export async function updateJob(id, input, user) {
       `UPDATE jobs SET
         customer_name=?, customer_phone=?, address=?, lat=?, lng=?, job_type=?, size_id=?, scheduled_date=?,
         notes=?, driver_notes=?, driver_id=?, truck_id=?, dumpster_id=?, empty_dumpster_id=?, facility_id=?,
-        hourly_rate=?, customer_id=?, return_yard_id=?, status=?, route_order=?, effect_applied=?, completed_at=?, updated_at=?
+        hourly_rate=?, customer_id=?, return_yard_id=?, status=?, route_order=?, effect_applied=?, completed_at=?, updated_at=?,
+        site_id=?, site_label=?, po_number=?
       WHERE id=?`,
     ).run(
       fields.customerName, fields.customerPhone, fields.address, fields.lat, fields.lng, fields.jobType, fields.sizeId,
       fields.scheduledDate, fields.notes, fields.driverNotes, fields.driverId, fields.truckId, fields.dumpsterId,
-      fields.emptyDumpsterId, fields.facilityId, fields.hourlyRate, fields.customerId, fields.returnYardId, nextStatus, routeOrder, effectApplied, completedAt, nowIso(), id,
+      fields.emptyDumpsterId, fields.facilityId, fields.hourlyRate, fields.customerId, fields.returnYardId, nextStatus, routeOrder, effectApplied, completedAt, nowIso(),
+      fields.siteId, fields.siteLabel, fields.poNumber, id,
     );
     if (becomingDone && fields.jobType !== "hourly") {
       recordDaysOnSite(id, fields, completedAt);
@@ -1122,7 +1154,22 @@ function failedLabels(inspectionId) {
 async function jobFields(input, existing) {
   const customerName = text(input.customerName, 120, { required: true, label: "Customer" });
   const customerPhone = text(input.customerPhone, 40, { label: "Phone" });
-  const address = text(input.address, 240, { required: true, label: "Address" });
+  // A chosen job site supplies the address when none was typed, and the PO # unless one is given for this load.
+  let site = null;
+  const siteId = input.siteId || null;
+  if (siteId) {
+    site = db.prepare("SELECT * FROM customer_sites WHERE id = ?").get(siteId);
+    if (!site) throw httpError(400, "That job site is not on file.");
+    if (input.customerId && site.customer_id !== input.customerId) throw httpError(400, "That job site belongs to a different customer.");
+    if (site.status === "closed" && existing?.site_id !== siteId) throw httpError(400, "That job site is closed. Reopen it on the customer page first.");
+  }
+  const address = text(input.address || site?.address, 240, { required: true, label: "Address" });
+  const poNumber = text(
+    input.poNumber !== undefined && input.poNumber !== null ? input.poNumber : (existing && existing.site_id === siteId ? existing.po_number : site?.po_number),
+    60,
+    { label: "PO #" },
+  );
+  const siteLabel = site ? (existing && existing.site_id === siteId && existing.site_label ? existing.site_label : site.label || "") : "";
   const jobType = assertEnum(input.jobType, JOB_TYPES, "Job type");
   const scheduledDate = assertDate(input.scheduledDate, "Scheduled date");
   const notes = text(input.notes, 2000, { label: "Notes" });
@@ -1164,14 +1211,25 @@ async function jobFields(input, existing) {
   let lat = existing?.lat ?? null;
   let lng = existing?.lng ?? null;
   if (!existing || existing.address !== address) {
-    const pin = await geocode(address);
-    lat = pin?.lat ?? null;
-    lng = pin?.lng ?? null;
+    if (site && site.lat != null && normAddress(site.address) === normAddress(address)) {
+      lat = site.lat;
+      lng = site.lng;
+    } else {
+      const pin = await geocode(address);
+      lat = pin?.lat ?? null;
+      lng = pin?.lng ?? null;
+      if (site && pin && site.lat == null && normAddress(site.address) === normAddress(address)) {
+        db.prepare("UPDATE customer_sites SET lat = ?, lng = ? WHERE id = ?").run(pin.lat, pin.lng, site.id);
+      }
+    }
   }
   return {
     customerName, customerPhone, address, lat, lng, jobType, sizeId, scheduledDate, notes, driverNotes,
     driverId, truckId, dumpsterId, emptyDumpsterId, facilityId, hourlyRate,
-    customerId: input.customerId || null,
+    customerId: input.customerId || site?.customer_id || null,
+    siteId: site ? site.id : null,
+    siteLabel,
+    poNumber,
     returnYardId,
   };
 }
@@ -1201,14 +1259,14 @@ function placeOnSite(canId, fields, stamp, today, keepStart) {
   const started = keepStart ? (existing?.rental_started_at || existing?.dropped_at || stamp) : stamp;
   db.prepare(
     `UPDATE dumpsters SET status='on_site', yard_id=NULL, customer_name=?, address=?, lat=?, lng=?, facility_id=NULL,
-      location_since=?, dropped_at=?, rental_started_at=?, updated_at=? WHERE id=?`,
-  ).run(fields.customerName, fields.address, fields.lat, fields.lng, today, stamp, started, stamp, canId);
+      location_since=?, dropped_at=?, rental_started_at=?, updated_at=?, site_id=?, customer_id=COALESCE(?, customer_id) WHERE id=?`,
+  ).run(fields.customerName, fields.address, fields.lat, fields.lng, today, stamp, started, stamp, fields.siteId || null, fields.customerId || null, canId);
 }
 
 function returnToYard(canId, stamp, today, yard) {
   db.prepare(
     `UPDATE dumpsters SET status='in_yard', yard_id=?, customer_name='', address=?, lat=?, lng=?, facility_id=NULL,
-      location_since=?, dropped_at=NULL, rental_started_at=NULL, updated_at=? WHERE id=?`,
+      location_since=?, dropped_at=NULL, rental_started_at=NULL, updated_at=?, site_id=NULL WHERE id=?`,
   ).run(yard.id, yard.address, yard.lat, yard.lng, today, stamp, canId);
 }
 
@@ -1322,7 +1380,7 @@ export function createDumpTrip(input, user) {
     ).run(id, tripDate, facility.id, dumpsterId, jobId, tonnage, notes, user.id, nowIso());
     if (placeCan) {
       db.prepare(
-        `UPDATE dumpsters SET status='at_dump', yard_id=NULL, customer_name='', address=?, lat=?, lng=?, facility_id=?, location_since=?, updated_at=? WHERE id=?`,
+        `UPDATE dumpsters SET status='at_dump', yard_id=NULL, customer_name='', address=?, lat=?, lng=?, facility_id=?, location_since=?, updated_at=?, site_id=NULL WHERE id=?`,
       ).run(facility.address, facility.lat, facility.lng, facility.id, tripDate, nowIso(), dumpsterId);
     }
     if (user.role === "driver") {
@@ -2390,7 +2448,7 @@ function maintenanceReminders() {
 
 export function listRequests(status) {
   const rows = db.prepare(
-    `SELECT r.*, j.customer_name, j.address, j.job_type, j.request_token, du.number AS dumpster_number
+    `SELECT r.*, j.customer_name, j.address, j.job_type, j.request_token, j.site_label, j.po_number AS job_po_number, du.number AS dumpster_number
      FROM job_requests r JOIN jobs j ON j.id = r.job_id
      LEFT JOIN dumpsters du ON du.id = j.dumpster_id
      ${status ? "WHERE r.status = ?" : ""} ORDER BY r.created_at DESC`,
@@ -2405,6 +2463,9 @@ export function listRequests(status) {
     kind: row.kind,
     extraDays: row.extra_days,
     note: row.note,
+    poNumber: row.po_number || "",
+    jobPoNumber: row.job_po_number || "",
+    siteLabel: row.site_label || "",
     status: row.status,
     createdAt: row.created_at,
   }));
@@ -2421,6 +2482,8 @@ export function publicJob(token) {
     dumpsterNumber: job.dumpsterNumber,
     scheduledDate: job.scheduledDate,
     status: job.status,
+    siteLabel: job.siteLabel,
+    poNumber: job.poNumber,
   };
 }
 
@@ -2435,9 +2498,9 @@ export function createCustomerRequest(token, input) {
   }
   const id = randomUUID();
   db.prepare(
-    `INSERT INTO job_requests (id, job_id, kind, extra_days, note, status, created_at)
-     VALUES (?, ?, ?, ?, ?, 'pending', ?)`,
-  ).run(id, job.id, kind, extra, text(input.note, 500, { label: "Note" }), nowIso());
+    `INSERT INTO job_requests (id, job_id, kind, extra_days, note, status, created_at, po_number)
+     VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)`,
+  ).run(id, job.id, kind, extra, text(input.note, 500, { label: "Note" }), nowIso(), text(input.poNumber, 60, { label: "PO #" }));
   changed();
   return { id, status: "pending" };
 }
@@ -2453,7 +2516,10 @@ export async function resolveRequest(id, decision, user) {
         customerName: job.customerName,
         customerPhone: job.customerPhone,
         address: job.address,
-        jobType: "pickup",
+        jobType: "straight_pickup",
+        customerId: job.customerId,
+        siteId: job.siteId,
+        poNumber: request.po_number || job.poNumber,
         sizeId: job.sizeId,
         dumpsterId: job.dumpsterId,
         facilityId: job.facilityId,
@@ -2466,6 +2532,9 @@ export async function resolveRequest(id, decision, user) {
         customerPhone: job.customerPhone,
         address: job.address,
         jobType: "swap",
+        customerId: job.customerId,
+        siteId: job.siteId,
+        poNumber: request.po_number || job.poNumber,
         sizeId: job.sizeId,
         dumpsterId: job.dumpsterId,
         facilityId: job.facilityId,
@@ -2478,6 +2547,7 @@ export async function resolveRequest(id, decision, user) {
         nowIso(),
         job.id,
       );
+      if (request.po_number && !job.poNumber) db.prepare("UPDATE jobs SET po_number = ? WHERE id = ?").run(request.po_number, job.id);
     }
   }
   db.prepare("UPDATE job_requests SET status = ?, resolved_at = ? WHERE id = ?").run(
@@ -2630,7 +2700,7 @@ export async function updateDumpsterLocation(id, input, user) {
   try {
     db.prepare(
       `UPDATE dumpsters SET status=?, customer_name=?, customer_id=?, address=?, lat=?, lng=?, facility_id=?,
-        location_since=?, dropped_at=?, rental_started_at=?, yard_id=?, updated_at=? WHERE id=?`,
+        location_since=?, dropped_at=?, rental_started_at=?, yard_id=?, updated_at=?, site_id=NULL WHERE id=?`,
     ).run(status, customerName, customerId, address, lat, lng, facilityId, locationSince, droppedAt, startedAt, newYardId, now, id);
     db.prepare(
       `INSERT INTO dumpster_location_history (
@@ -2820,9 +2890,27 @@ export function customerHistory(customerId, { from = "", to = "" } = {}) {
     const hasTicket = attachments.some((a) => a.kind === "weight_ticket" && a.jobId === t.jobId);
     if (t.tonnage != null && !hasTicket && !cancelledIds.has(t.jobId)) totalTons += t.tonnage;
   }
+  const siteRows = listSiteRows(customerId);
+  const siteIds = new Set(siteRows.map((x) => x.id));
   const cansOnSite = listDumpsters().filter((c) => !c.retired && c.status === "on_site" && (
-    c.customerId === customerId || (!c.customerId && c.customerName && c.customerName.toLowerCase() === customer.name.toLowerCase())
-  )).map((c) => ({ id: c.id, number: c.number, sizeLabel: c.sizeLabel, address: c.address, daysOnSite: c.daysOnSite, droppedAt: c.droppedAt }));
+    c.customerId === customerId || (c.siteId && siteIds.has(c.siteId)) || (!c.customerId && c.customerName && c.customerName.toLowerCase() === customer.name.toLowerCase())
+  )).map((c) => ({ id: c.id, number: c.number, sizeLabel: c.sizeLabel, address: c.address, daysOnSite: c.daysOnSite, droppedAt: c.droppedAt, siteId: c.siteId && siteIds.has(c.siteId) ? c.siteId : null }));
+  // Per job site: its PO #, the cans there now, and the loads and tons booked against it.
+  const tonsByJob = new Map();
+  for (const a of attachments) if (a.kind === "weight_ticket" && a.netLb != null && a.jobId) tonsByJob.set(a.jobId, (tonsByJob.get(a.jobId) || 0) + a.netLb / 2000);
+  for (const t of trips) if (t.tonnage != null && t.jobId && !attachments.some((a) => a.kind === "weight_ticket" && a.jobId === t.jobId)) tonsByJob.set(t.jobId, (tonsByJob.get(t.jobId) || 0) + t.tonnage);
+  const sites = siteRows.map((site) => {
+    const siteJobs = jobs.filter((j) => j.siteId === site.id && j.status !== "cancelled");
+    return {
+      ...site,
+      cans: cansOnSite.filter((c) => c.siteId === site.id),
+      jobs: siteJobs.length,
+      openJobs: siteJobs.filter((j) => j.status === "scheduled" || j.status === "en_route").length,
+      tons: Math.round(siteJobs.reduce((sum, j) => sum + (tonsByJob.get(j.id) || 0), 0) * 100) / 100,
+    };
+  });
+  const otherJobs = jobs.filter((j) => !j.siteId || !siteIds.has(j.siteId)).filter((j) => j.status !== "cancelled");
+  const otherCans = cansOnSite.filter((c) => !c.siteId);
   return {
     customer: { id: customer.id, name: customer.name, company: customer.company },
     summary: {
@@ -2830,21 +2918,36 @@ export function customerHistory(customerId, { from = "", to = "" } = {}) {
       cancelled: cancelledIds.size,
       totalTons: Math.round(totalTons * 100) / 100,
       cansOnSite,
+      sites,
+      unassigned: {
+        cans: otherCans,
+        jobs: otherJobs.length,
+        tons: Math.round(otherJobs.reduce((sum, j) => sum + (tonsByJob.get(j.id) || 0), 0) * 100) / 100,
+      },
     },
     jobs: history,
   };
 }
 
+function listSiteRows(customerId) {
+  return db.prepare("SELECT * FROM customer_sites WHERE customer_id = ? ORDER BY (status = 'closed'), label COLLATE NOCASE, address").all(customerId).map(mapSite);
+}
+
 export function searchTickets(q) {
   const needle = String(q || "").trim();
   if (!needle) return [];
+  const like = `%${needle.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+  // Finds a weight ticket by its number, or any ticket on a load whose PO # or job site name matches.
   return db.prepare(
     `SELECT a.id, a.ticket_number, a.net_lb, a.ticket_fee, a.job_id, a.dump_trip_id,
-       j.customer_name, j.customer_id, j.scheduled_date, j.job_type, j.address
-     FROM attachments a LEFT JOIN jobs j ON j.id = a.job_id
-     WHERE a.kind = 'weight_ticket' AND a.ticket_number LIKE ? ESCAPE '\\'
+       j.customer_name, j.customer_id, j.scheduled_date, j.job_type, j.address, j.po_number,
+       COALESCE(NULLIF(j.site_label, ''), cs.label) AS site_label
+     FROM attachments a LEFT JOIN jobs j ON j.id = a.job_id LEFT JOIN customer_sites cs ON cs.id = j.site_id
+     WHERE a.kind = 'weight_ticket' AND (
+       a.ticket_number LIKE ? ESCAPE '\\' OR j.po_number LIKE ? ESCAPE '\\' OR j.site_label LIKE ? ESCAPE '\\' OR cs.label LIKE ? ESCAPE '\\'
+     )
      ORDER BY a.created_at DESC LIMIT 20`,
-  ).all(`%${needle.replace(/[\\%_]/g, (c) => `\\${c}`)}%`).map((r) => ({
+  ).all(like, like, like, like).map((r) => ({
     attachmentId: r.id,
     ticketNumber: r.ticket_number,
     netLb: r.net_lb,
@@ -2856,6 +2959,8 @@ export function searchTickets(q) {
     scheduledDate: r.scheduled_date || null,
     jobType: r.job_type || null,
     address: r.address || "",
+    poNumber: r.po_number || "",
+    siteLabel: r.site_label || "",
     url: `/api/files/${r.id}`,
   }));
 }

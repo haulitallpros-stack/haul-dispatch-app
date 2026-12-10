@@ -276,16 +276,32 @@ app.get("/api/customers.csv", requireAdmin, (_req, res) => {
   res.send(customers.customersCsv());
 });
 app.get("/api/customers", requireAdmin, (_req, res) => res.json({ customers: customers.listCustomers() }));
-app.post("/api/customers", requireAdmin, (req, res) => {
+app.post("/api/customers", requireAdmin, asyncRoute(async (req, res) => {
   const customer = customers.createCustomer(req.body || {});
+  await customers.geocodeSites(customer.id);
   store.touch();
-  res.status(201).json({ customer });
-});
-app.patch("/api/customers/:id", requireAdmin, (req, res) => {
+  res.status(201).json({ customer: customers.getCustomer(customer.id) });
+}));
+app.patch("/api/customers/:id", requireAdmin, asyncRoute(async (req, res) => {
   const customer = customers.updateCustomer(req.params.id, req.body || {});
+  await customers.geocodeSites(customer.id);
   store.touch();
-  res.json({ customer });
-});
+  res.json({ customer: customers.getCustomer(customer.id) });
+}));
+// Job sites: quick add from the customer page or the new-load form, edit the PO #, close or reopen.
+app.post("/api/customers/:id/sites", requireAdmin, asyncRoute(async (req, res) => {
+  const site = customers.createSite(req.params.id, req.body || {});
+  await customers.geocodeSites(req.params.id);
+  store.touch();
+  res.status(201).json({ site: customers.getSite(site.id) });
+}));
+app.patch("/api/sites/:id", requireAdmin, asyncRoute(async (req, res) => {
+  const site = customers.updateSite(req.params.id, req.body || {});
+  await customers.geocodeSites(site.customerId);
+  store.touch();
+  res.json({ site: customers.getSite(site.id) });
+}));
+app.get("/api/sites/:id/open-loads", requireAdmin, (req, res) => res.json({ count: customers.openLoadsForSite(req.params.id) }));
 app.post("/api/customers/import/preview", requireAdmin, (req, res, next) => {
   try {
     res.json(customers.previewImport(fileBuffer(req.body || {}), req.body?.mapping));

@@ -28,7 +28,8 @@ export function monthlyReport(monthInput) {
   const hi = `${addDays(next, 1)}T00:00:00.000Z`;
 
   const facilityName = new Map(db.prepare("SELECT id, name FROM facilities").all().map((f) => [f.id, f.name]));
-  const jobsById = new Map(db.prepare("SELECT id, customer_id, customer_name, job_type, facility_id, status FROM jobs").all().map((j) => [j.id, j]));
+  const siteLabelById = new Map(db.prepare("SELECT id, label, address FROM customer_sites").all().map((x) => [x.id, x.label || x.address]));
+  const jobsById = new Map(db.prepare("SELECT id, customer_id, customer_name, job_type, facility_id, status, site_id, site_label, po_number FROM jobs").all().map((j) => [j.id, j]));
 
   // ----- dump events: one per dump trip, or per ticketed job, merged so nothing is counted twice -----
   const events = new Map();
@@ -80,7 +81,7 @@ export function monthlyReport(monthInput) {
 
   // ----- jobs finished this month -----
   const doneRows = db.prepare(
-    `SELECT id, customer_id, customer_name, job_type, scheduled_date, completed_at, pickup_days_on_site
+    `SELECT id, customer_id, customer_name, job_type, scheduled_date, completed_at, pickup_days_on_site, site_id, site_label, po_number
      FROM jobs WHERE status = 'done' AND (
        (completed_at IS NOT NULL AND completed_at >= ? AND completed_at < ?)
        OR (completed_at IS NULL AND scheduled_date >= ? AND scheduled_date < ?))`,
@@ -90,21 +91,40 @@ export function monthlyReport(monthInput) {
   const ensureCustomer = (job) => {
     const key = job.customer_id || `name:${String(job.customer_name || "").trim().toLowerCase()}`;
     if (!customers.has(key)) {
-      customers.set(key, { customerId: job.customer_id || null, name: job.customer_name || "(no name)", jobs: 0, tons: 0, types: Object.fromEntries(TYPE_ORDER.map((t) => [t, 0])) });
+      customers.set(key, { customerId: job.customer_id || null, name: job.customer_name || "(no name)", jobs: 0, tons: 0, types: Object.fromEntries(TYPE_ORDER.map((t) => [t, 0])), siteMap: new Map() });
     }
     return customers.get(key);
   };
+  // Under each customer, one row per job site and PO # (the PO the load was booked with).
+  const siteRow = (customer, job) => {
+    const key = `${job.site_id || ""}|${job.po_number || ""}`;
+    if (!customer.siteMap.has(key)) {
+      customer.siteMap.set(key, { siteId: job.site_id || null, label: job.site_label || siteLabelById.get(job.site_id) || "", poNumber: job.po_number || "", jobs: 0, tons: 0 });
+    }
+    return customer.siteMap.get(key);
+  };
   for (const job of doneRows) {
     const row = ensureCustomer(job);
+    siteRow(row, job).jobs += 1;
     row.jobs += 1;
     if (row.types[job.job_type] != null) row.types[job.job_type] += 1;
   }
   for (const ev of monthEvents) {
     const job = ev.jobId ? jobsById.get(ev.jobId) : null;
-    if (job) ensureCustomer(job).tons += ev.tons;
+    if (job) {
+      const row = ensureCustomer(job);
+      row.tons += ev.tons;
+      siteRow(row, job).tons += ev.tons;
+    }
   }
   const customerRows = [...customers.values()]
-    .map((r) => ({ ...r, tons: round2(r.tons) }))
+    .map(({ siteMap, ...r }) => ({
+      ...r,
+      tons: round2(r.tons),
+      sites: [...siteMap.values()]
+        .map((x) => ({ ...x, tons: round2(x.tons) }))
+        .sort((a, b) => b.jobs - a.jobs || b.tons - a.tons || a.label.localeCompare(b.label) || a.poNumber.localeCompare(b.poNumber)),
+    }))
     .sort((a, b) => b.jobs - a.jobs || b.tons - a.tons || a.name.localeCompare(b.name));
 
   // ----- hourly trucking hours -----

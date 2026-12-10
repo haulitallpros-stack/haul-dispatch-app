@@ -1,15 +1,17 @@
 import { useEffect, useState } from "react";
 import { api } from "../api.js";
+import { sendOrQueue } from "../queue.js";
 import { JOB_TYPES } from "../model.js";
 import { useYard } from "../yard.jsx";
 import { Drawer, Field } from "./Shell.jsx";
 import { Gallery, Uploader } from "./Gallery.jsx";
 import NavigateButton from "./NavigateButton.jsx";
 import { CanceledBadge, LoadActions } from "./CancelDelete.jsx";
+import { SiteDialog, SiteTag, activeSites } from "./Sites.jsx";
 
 const empty = (date) => ({
   customerName: "", customerPhone: "", address: "", jobType: "dropoff", sizeId: "", dumpsterId: "",
-  facilityId: "", scheduledDate: date, driverId: "", truckId: "", notes: "", status: "scheduled",
+  facilityId: "", scheduledDate: date, driverId: "", truckId: "", notes: "", status: "scheduled", customerId: "", siteId: "", poNumber: "",
 });
 
 export default function JobDrawer({ job, defaultDate, onClose }) {
@@ -19,12 +21,46 @@ export default function JobDrawer({ job, defaultDate, onClose }) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [files, setFiles] = useState([]);
+  const [siteDialog, setSiteDialog] = useState(false);
+  const [localSites, setLocalSites] = useState([]); // sites added offline, not on the server yet
   const set = (key) => (e) => setForm((f) => ({ ...f, [key]: e.target.value }));
 
   useEffect(() => {
     if (!job) return;
     api(`/api/attachments?jobId=${job.id}`).then((d) => setFiles(d.attachments)).catch(() => {});
   }, [job]);
+
+  const customer = (data.customers || []).find((c) => c.id === form.customerId);
+  const customerSites = [...(customer?.sites || []), ...localSites.filter((x) => x.customerId === form.customerId && !(customer?.sites || []).some((y) => y.id === x.id))];
+  const pickable = customerSites.filter((x) => x.status !== "closed" || x.id === form.siteId);
+  const chosenSite = customerSites.find((x) => x.id === form.siteId);
+
+  // Picking a site fills the address and the PO #. The PO # can still be changed for this one load.
+  function applySite(site, owner) {
+    setForm((f) => ({
+      ...f,
+      customerId: owner?.id || f.customerId,
+      customerName: owner?.name || f.customerName,
+      customerPhone: owner?.phone || owner?.mobile || f.customerPhone,
+      siteId: site.id,
+      address: site.address,
+      poNumber: site.poNumber || "",
+    }));
+  }
+  function pickCustomer(id) {
+    const picked = (data.customers || []).find((item) => item.id === id);
+    setForm((f) => ({
+      ...f,
+      customerId: id,
+      customerName: picked?.name || f.customerName,
+      customerPhone: picked?.phone || picked?.mobile || f.customerPhone,
+      siteId: "",
+      poNumber: "",
+    }));
+    // Only one active site: use it without asking.
+    const live = activeSites(picked);
+    if (picked && live.length === 1) applySite(live[0], picked);
+  }
 
   const sizes = data.sizes.filter((s) => s.active || s.id === form.sizeId);
   const cans = data.dumpsters.filter((c) => !c.retired && (!form.sizeId || c.sizeId === form.sizeId));
@@ -39,13 +75,14 @@ export default function JobDrawer({ job, defaultDate, onClose }) {
     setBusy(true);
     setError("");
     try {
-      const body = { ...form, sizeId: form.jobType === "junk" ? null : form.sizeId, dumpsterId: form.dumpsterId || null, facilityId: dumping ? form.facilityId || null : null, returnYardId: yardBound ? form.returnYardId || null : null, driverId: form.driverId || null, truckId: form.truckId || null };
+      const body = { ...form, customerId: form.customerId || null, siteId: form.siteId || null, poNumber: form.poNumber || "", sizeId: form.jobType === "junk" ? null : form.sizeId, dumpsterId: form.dumpsterId || null, facilityId: dumping ? form.facilityId || null : null, returnYardId: yardBound ? form.returnYardId || null : null, driverId: form.driverId || null, truckId: form.truckId || null };
       const result = job
-        ? await api(`/api/jobs/${job.id}`, { method: "PATCH", body })
-        : await api("/api/jobs", { method: "POST", body });
+        ? await sendOrQueue(`/api/jobs/${job.id}`, "PATCH", body)
+        : await sendOrQueue("/api/jobs", "POST", body);
+      if (result.queued) notify("Saved on this device. It will sync when you're back online.");
       if (result.effect) notify(result.effect);
       if (result.warning) notify(result.warning);
-      await reload();
+      await reload().catch(() => {});
       onClose();
     } catch (err) {
       setError(err.message);
@@ -56,44 +93,54 @@ export default function JobDrawer({ job, defaultDate, onClose }) {
 
   return (
     <Drawer title={job ? job.customerName : "New job"} onClose={onClose}>
+      {job && (job.siteLabel || job.poNumber) ? <p className="drawer-site"><SiteTag job={job} /></p> : null}
       <form onSubmit={save}>
         {error ? <p className="error">{error}</p> : null}
         <Field label="Customer">
-          <select value={form.customerId || ""} onChange={(e) => {
-            const customer = (data.customers || []).find((item) => item.id === e.target.value);
-            setForm((f) => ({
-              ...f,
-              customerId: e.target.value,
-              customerName: customer?.name || f.customerName,
-              customerPhone: customer?.phone || customer?.mobile || f.customerPhone,
-              address: customer?.sites?.[0]?.address || customer?.billingAddress || f.address,
-            }));
-          }}>
+          <select value={form.customerId || ""} onChange={(e) => pickCustomer(e.target.value)}>
             <option value="">Type a name, or pick a saved customer</option>
             {(data.customers || []).map((customer) => <option key={customer.id} value={customer.id}>{customer.name}</option>)}
           </select>
         </Field>
         {form.customerId ? (
-          <div className="seg">
-            {(data.customers.find((c) => c.id === form.customerId)?.sites || []).map((site) => (
-              <button type="button" key={site.id} onClick={() => setForm((f) => ({ ...f, address: site.address }))}>{site.label || site.address}</button>
-            ))}
-          </div>
+          <Field label="Job site" hint={pickable.length > 1 ? "This customer has more than one site. Pick the one this load is for." : ""}>
+            <div className="site-picker">
+              {pickable.map((site) => (
+                <button type="button" key={site.id} className="site-opt" aria-pressed={form.siteId === site.id} onClick={() => applySite(site, customer)}>
+                  <strong>{site.label || site.address}</strong>
+                  <span>{site.address}</span>
+                  {site.poNumber ? <span className="po-chip">PO {site.poNumber}</span> : null}
+                  {site.status === "closed" ? <span className="chip">Closed</span> : null}
+                </button>
+              ))}
+              {form.siteId ? <button type="button" className="site-opt other" onClick={() => setForm((f) => ({ ...f, siteId: "" }))}>Use a different address</button> : null}
+              <button type="button" className="site-opt add" onClick={() => setSiteDialog(true)}>+ New site</button>
+            </div>
+          </Field>
         ) : null}
+        <Field label="PO #" hint={chosenSite ? (form.poNumber === (chosenSite.poNumber || "") ? "From the job site." : `Overridden for this load. The site's PO is ${chosenSite.poNumber || "blank"}.`) : "Optional. Shows on the board, driver stop and reports."}>
+          <input className="po-input" value={form.poNumber || ""} onChange={set("poNumber")} maxLength={60} placeholder="Optional" autoCapitalize="characters" />
+        </Field>
         <Field label="Or search sites"><input value={siteQuery} onChange={(e) => setSiteQuery(e.target.value)} placeholder="Previous address or can on site" /></Field>
         {siteQuery ? (
           <div className="stack">
             {(data.customers || []).flatMap((c) => c.sites.map((s) => ({ ...s, customer: c }))).filter((s) => `${s.address} ${s.customer.name}`.toLowerCase().includes(siteQuery.toLowerCase())).slice(0, 6).map((s) => (
-              <button type="button" className="btn secondary" key={s.id} onClick={() => setForm((f) => ({ ...f, customerId: s.customer.id, customerName: s.customer.name, customerPhone: s.customer.phone, address: s.address }))}>{s.customer.name} · {s.address}</button>
+              <button type="button" className="btn secondary" key={s.id} onClick={() => applySite(s, s.customer)}>{s.customer.name} · {s.label ? `${s.label} · ` : ""}{s.address}{s.poNumber ? ` · PO ${s.poNumber}` : ""}</button>
             ))}
             {data.dumpsters.filter((c) => c.status === "on_site" && `${c.number} ${c.address} ${c.customerName}`.toLowerCase().includes(siteQuery.toLowerCase())).slice(0, 6).map((c) => (
-              <button type="button" className="btn secondary" key={c.id} onClick={() => setForm((f) => ({ ...f, jobType: "swap", address: c.address, customerName: c.customerName || f.customerName, dumpsterId: c.id, sizeId: c.sizeId }))}>Can {c.number} on site · start a swap</button>
+              <button type="button" className="btn secondary" key={c.id} onClick={() => {
+                const owner = (data.customers || []).find((x) => x.id === c.customerId || x.sites.some((st) => st.id === c.siteId));
+                const site = owner?.sites.find((st) => st.id === c.siteId);
+                setForm((f) => ({ ...f, jobType: "swap", address: c.address, customerName: c.customerName || f.customerName, dumpsterId: c.id, sizeId: c.sizeId }));
+                if (site) applySite(site, owner);
+              }}>Can {c.number} on site · start a swap</button>
             ))}
           </div>
         ) : null}
         <Field label="Name on the stop"><input value={form.customerName} onChange={set("customerName")} required /></Field>
         <Field label="Phone"><input value={form.customerPhone || ""} onChange={set("customerPhone")} /></Field>
         <Field label="Address"><input value={form.address} onChange={set("address")} required /></Field>
+        {job?.siteId && job.siteStatus === "closed" ? <p className="muted">This site is closed. The load keeps it for history.</p> : null}
         {job && form.address ? <div className="nav-row" style={{ marginTop: -6, marginBottom: 14 }}><NavigateButton address={form.address} lat={form.address === job.address ? job.lat : null} lng={form.address === job.address ? job.lng : null} label="Navigate to stop" /></div> : null}
         <Field label="Job type"><div className="seg big">{JOB_TYPES.map((t) => <button type="button" key={t.id} aria-pressed={form.jobType === t.id} onClick={() => setForm((f) => ({ ...f, jobType: t.id }))}>{t.label}</button>)}</div></Field>
         {form.jobType !== "junk" ? (
@@ -140,6 +187,19 @@ export default function JobDrawer({ job, defaultDate, onClose }) {
           <Uploader kind="photo" jobId={job.id} dumpsterId={job.dumpsterId} facilities={data.facilities} onDone={() => api(`/api/attachments?jobId=${job.id}`).then((d) => setFiles(d.attachments))} />
           {job.jobType !== "dropoff" ? <Uploader kind="weight_ticket" jobId={job.id} dumpTripId={data.dumpTrips.find((t) => t.jobId === job.id)?.id} facilities={data.facilities} onDone={() => api(`/api/attachments?jobId=${job.id}`).then((d) => setFiles(d.attachments))} /> : null}
         </>
+      ) : null}
+      {siteDialog ? (
+        <SiteDialog
+          customer={customer}
+          quick
+          onClose={() => setSiteDialog(false)}
+          onSaved={async (site, meta) => {
+            setSiteDialog(false);
+            if (meta.queued) setLocalSites((list) => [...list, site]);
+            else await reload().catch(() => {});
+            applySite(site, customer);
+          }}
+        />
       ) : null}
     </Drawer>
   );

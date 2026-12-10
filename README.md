@@ -148,3 +148,31 @@ The app is an installable web app named **Haul It All Pros**, with 192 and 512 p
   A canceled load keeps a red "Canceled" badge in the Jobs list and in customer history. It leaves the boards, look-ahead and the driver's list, is left out of report totals, and its suggested can is released (a finished load's cans are not moved; you get a warning). **Undo cancel** puts it back.
 - **Delete** (office only) asks "Delete permanently?". If the load has weight tickets, photos or dump trips it asks a second time. Those records are kept, only unlinked from the load. Time entries and notifications of the load are removed.
 - Cancel, undo and delete are queued on the device when offline and sync when the signal returns.
+
+## Job sites and PO #s
+
+Many customers run several jobs at once, each with its own PO #. Each customer can have any number of **job sites**:
+name (e.g. "Smith Remodel – 123 Main"), address (geocoded for maps), PO # (optional), site contact and phone, notes, and a status of **Active** or **Closed**.
+Closed sites are hidden when booking but stay in history and reports.
+
+- **Add or edit a site** from the customer card (Add site / Edit) or from inside the New job form (+ New site). Both ask only for the name, address and PO # at first.
+- **Booking.** Pick the customer, then the site. If the customer has just one active site it is chosen for you. The PO # fills in from the site and can be changed for that one load.
+- **The PO # is a snapshot.** The load keeps the PO # (and site name) it was booked with. Changing a site's PO # later does not rewrite old loads. When you change a PO # the app offers to update the site's **open** loads (scheduled or en route, and not ones with their own override); finished loads are never touched.
+- **Where it shows.** Board and Jobs cards, the driver's stop card, the load drawer, weight tickets and photos (in history and the lightbox), customer history (grouped by site with the cans there and days on site), ticket search (type a ticket #, a PO # or a site name), the monthly report (customer → site → PO, with its own CSV), and the customer request link (optional PO # field).
+- **Cans.** A can dropped for a site is tied to that site until it is picked up, so the customer page can list cans per site.
+- Site changes and new loads are saved on the device when offline and sync later, in order. New sites get their id on the device, so replays never duplicate them.
+
+### Upgrading an existing database
+
+The upgrade runs when the server starts (on Render too). It only adds columns, so it is safe to repeat, and nothing is deleted or rewritten:
+existing sites become Active with no PO, and a load with no site yet is linked to a customer's site only if its address matches that site's address exactly (ignoring case, punctuation and spacing). Loads keep their own address either way.
+A marker in `settings` (`sites_po_backfill_v1`) means the link-up happens once.
+
+To rehearse it on a copy (the source is never changed):
+
+```
+node scripts/check-migration.mjs <data-dir-with-haul.db>            # a database from the old version
+node scripts/check-migration.mjs <data-dir> --downgrade             # strip the new columns first, then migrate
+```
+
+It prints row counts before and after, checks that every existing value is unchanged, and boots a second time to confirm that is a no-op. `npm test` runs this on a legacy-shaped database too.

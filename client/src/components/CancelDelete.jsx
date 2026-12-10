@@ -1,27 +1,10 @@
 import { useEffect, useState } from "react";
 import { api } from "../api.js";
-import { enqueue } from "../offline.js";
+import { sendOrQueue } from "../queue.js";
 import { formatStamp } from "../model.js";
 
 
-// Sends a change now, or saves it on the device when offline so it syncs later.
-async function sendOrQueue(path, method, body) {
-  if (!navigator.onLine) {
-    await enqueue({ path, method, body });
-    return { queued: true };
-  }
-  try {
-    return await api(path, { method, body });
-  } catch (err) {
-    if (err.offline) {
-      await enqueue({ path, method, body });
-      return { queued: true };
-    }
-    throw err;
-  }
-}
-
-function Modal({ title, onClose, children }) {
+export function Modal({ title, onClose, children }) {
   return (
     <div className="cd-back" onMouseDown={onClose}>
       <div className="cd-modal" role="dialog" aria-modal="true" aria-label={title} onMouseDown={(e) => e.stopPropagation()}>

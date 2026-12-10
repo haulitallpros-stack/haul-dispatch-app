@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { api } from "../api.js";
 import { addDays, formatDay, jobLabel } from "../model.js";
 import { useYard } from "../yard.jsx";
+import { SiteTag } from "../components/Sites.jsx";
 import JobDrawer from "../components/JobDrawer.jsx";
 import { CanceledBadge, LoadActions } from "../components/CancelDelete.jsx";
 
@@ -31,6 +32,7 @@ export default function Jobs({ focusJobId = "", onFocusDone }) {
             <div className="row-actions"><span className={`chip ${job.jobType}`}>{jobLabel(job.jobType)}</span>{job.status === "cancelled" ? <CanceledBadge job={job} tz={data.company?.tz} /> : <span className="chip">{job.status.replace("_", " ")}</span>}{job.sample ? <span className="chip">Sample</span> : null}</div>
             <strong>{job.customerName}</strong>
             <div>{job.address}</div>
+            <SiteTag job={job} />
             <div className="can-no">{job.dumpsterNumber || "No can"} {job.driverName ? `· ${job.driverName}` : "· Unassigned"} {job.facilityName ? `· ${job.facilityName}` : ""}</div>
             <button className="btn tiny" type="button" onClick={() => setEditing(job)}>Open</button>
             <LoadActions job={job} refresh={reload} notify={notify} />
