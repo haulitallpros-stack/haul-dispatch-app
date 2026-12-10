@@ -1,5 +1,8 @@
+import { tonsInput, tonsText } from "../tons.js";
+import { poText } from "../po.js";
 import { useState } from "react";
-import { api, fileToDataUrl } from "../api.js";
+import { api } from "../api.js";
+import { shrinkPhoto } from "../image.js";
 import { PHOTO_LABELS, formatStamp } from "../model.js";
 
 export function Gallery({ attachments = [], onOpen }) {
@@ -19,11 +22,11 @@ export function Gallery({ attachments = [], onOpen }) {
           <div className="sheet" onClick={(e) => e.stopPropagation()}>
             <img src={open.url} alt={open.caption || "Attachment"} />
             <p><strong>{open.kind === "weight_ticket" ? `Ticket ${open.ticketNumber || ""}` : open.photoLabel || "Photo"}</strong> {open.dumpsterNumber ? `· can ${open.dumpsterNumber}` : ""}</p>
-            {open.poNumber || open.siteLabel ? <p>{open.siteLabel || ""}{open.siteLabel && open.poNumber ? " · " : ""}{open.poNumber ? <strong>PO {open.poNumber}</strong> : null}</p> : null}
+            {open.poNumber || open.siteLabel ? <p>{open.siteLabel || ""}{open.siteLabel && open.poNumber ? " · " : ""}{open.poNumber ? <strong>{poText(open.poNumber)}</strong> : null}</p> : null}
             {open.caption ? <p>{open.caption}</p> : null}
             {open.takenAt ? <p>Stamped {formatStamp(open.takenAt)}{open.gpsLat != null ? ` · ${Number(open.gpsLat).toFixed(5)}, ${Number(open.gpsLng).toFixed(5)}` : " · GPS off"}</p> : null}
             {open.kind === "weight_ticket" ? (
-              <p>Gross {open.grossLb ?? "—"} lb · Tare {open.tareLb ?? "—"} · Net {open.netLb ?? "—"} · Ticket fee {open.ticketFee ?? "—"} {open.facilityName ? `· ${open.facilityName}` : ""}</p>
+              <p>Gross {tonsText(open.grossTons, open.grossLb)} · Tare {tonsText(open.tareTons, open.tareLb)} · Net <strong>{tonsText(open.netTons, open.netLb)}</strong> · Ticket fee {open.ticketFee ?? "—"} {open.facilityName ? `· ${open.facilityName}` : ""}</p>
             ) : null}
             <button className="btn secondary" type="button" onClick={() => setOpen(null)}>Close</button>
           </div>
@@ -38,9 +41,9 @@ export function Uploader({ kind = "photo", jobId, dumpsterId, inspectionId, dump
   const [photoLabel, setPhotoLabel] = useState("before");
   const [ticketNumber, setTicketNumber] = useState("");
   const [facilityId, setFacilityId] = useState(facilities[0]?.id || "");
-  const [grossLb, setGross] = useState("");
-  const [tareLb, setTare] = useState("");
-  const [netLb, setNet] = useState("");
+  const [grossTons, setGross] = useState("");
+  const [tareTons, setTare] = useState("");
+  const [netTons, setNet] = useState("");
   const [ticketFee, setFee] = useState("");
   const [file, setFile] = useState("");
   const [reading, setReading] = useState("");
@@ -49,10 +52,15 @@ export function Uploader({ kind = "photo", jobId, dumpsterId, inspectionId, dump
 
   async function onFile(event) {
     setError("");
-    const chosen = event.target.files?.[0];
+    const input = event.target;
+    const chosen = input.files?.[0];
     if (!chosen) return;
     try {
-      const dataUrl = await fileToDataUrl(chosen);
+      setReading("Preparing photo…");
+      // Tickets keep more detail so the numbers stay readable.
+      const dataUrl = await shrinkPhoto(chosen, kind === "weight_ticket" ? { max: 2400, quality: 0.85 } : { max: 2000, quality: 0.8 });
+      input.value = "";
+      setReading("");
       setFile(dataUrl);
       if (kind !== "weight_ticket") return;
       setReading("Reading the ticket…");
@@ -62,9 +70,9 @@ export function Uploader({ kind = "photo", jobId, dumpsterId, inspectionId, dump
         if (result.ok && fields.found) {
           if (fields.ticketNumber) setTicketNumber(fields.ticketNumber);
           if (fields.facilityId) setFacilityId(fields.facilityId);
-          if (fields.grossLb != null) setGross(String(fields.grossLb));
-          if (fields.tareLb != null) setTare(String(fields.tareLb));
-          if (fields.netLb != null) setNet(String(fields.netLb));
+          setGross(tonsInput(fields.grossTons, fields.grossLb));
+          setTare(tonsInput(fields.tareTons, fields.tareLb));
+          setNet(tonsInput(fields.netTons, fields.netLb));
           if (fields.ticketFee != null) setFee(String(fields.ticketFee));
           setReading("Check the numbers, then save. This is the fee printed on the ticket, not a customer charge.");
         } else {
@@ -74,6 +82,8 @@ export function Uploader({ kind = "photo", jobId, dumpsterId, inspectionId, dump
         setReading("Couldn't read that ticket. Type the numbers.");
       }
     } catch (err) {
+      input.value = "";
+      setReading("");
       setError(err.message);
     }
   }
@@ -88,7 +98,7 @@ export function Uploader({ kind = "photo", jobId, dumpsterId, inspectionId, dump
         method: "POST",
         body: {
           kind, jobId, dumpsterId, inspectionId, dumpTripId, file, caption, photoLabel,
-          ticketNumber, facilityId: facilityId || null, grossLb, tareLb, netLb, ticketFee,
+          ticketNumber, facilityId: facilityId || null, grossTons, tareTons, netTons, ticketFee,
         },
       });
       setFile("");
@@ -121,9 +131,9 @@ export function Uploader({ kind = "photo", jobId, dumpsterId, inspectionId, dump
               {facilities.map((f) => <option key={f.id} value={f.id}>{f.name}</option>)}
             </select>
           </label>
-          <label className="field">Gross lb<input inputMode="decimal" value={grossLb} onChange={(e) => setGross(e.target.value)} /></label>
-          <label className="field">Tare lb<input inputMode="decimal" value={tareLb} onChange={(e) => setTare(e.target.value)} /></label>
-          <label className="field">Net lb<input inputMode="decimal" value={netLb} onChange={(e) => setNet(e.target.value)} /></label>
+          <label className="field">Gross (tons)<input inputMode="decimal" value={grossTons} placeholder="e.g. 15.78" onChange={(e) => setGross(e.target.value)} /></label>
+          <label className="field">Tare (tons)<input inputMode="decimal" value={tareTons} placeholder="e.g. 12.33" onChange={(e) => setTare(e.target.value)} /></label>
+          <label className="field">Net (tons)<input inputMode="decimal" value={netTons} placeholder={grossTons && tareTons && Number.isFinite(grossTons - tareTons) ? (grossTons - tareTons).toFixed(2) : "e.g. 3.45"} onChange={(e) => setNet(e.target.value)} /></label>
           <label className="field">Fee printed on the ticket<input inputMode="decimal" value={ticketFee} onChange={(e) => setFee(e.target.value)} /></label>
         </>
       ) : (

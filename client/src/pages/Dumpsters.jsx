@@ -95,7 +95,7 @@ export default function Dumpsters() {
         <strong>Sizes</strong>
         <div className="row-actions" style={{ marginTop: 8 }}>
           {data.sizes.map((s) => (
-            <button key={s.id} className="btn tiny secondary" type="button" onClick={() => api(`/api/sizes/${s.id}`, { method: "PATCH", body: { active: !s.active } }).then(reload)}>
+            <button key={s.id} className="btn tiny secondary" type="button" onClick={() => api(`/api/sizes/${s.id}`, { method: "PATCH", body: { active: !s.active } }).then(reload).catch((e) => notify(e.message))}>
               {s.label}{s.active ? "" : " (retired)"}
             </button>
           ))}

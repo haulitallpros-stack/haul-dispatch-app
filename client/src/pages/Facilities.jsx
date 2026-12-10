@@ -1,3 +1,4 @@
+import { tonsText } from "../tons.js";
 import { useEffect, useState } from "react";
 import { api } from "../api.js";
 import { useYard } from "../yard.jsx";
@@ -36,7 +37,7 @@ export default function Facilities({ focusTripId = "", onFocusDone }) {
       <div className="list">
         {data.dumpTrips.map((t) => (
           <article key={t.id} className="can">
-            <strong>{t.tripDate}</strong> · {t.facilityName} {t.dumpsterNumber ? `· can ${t.dumpsterNumber}` : ""} {t.tonnage != null ? `· ${t.tonnage} tons` : ""}
+            <strong>{t.tripDate}</strong> · {t.facilityName} {t.dumpsterNumber ? `· can ${t.dumpsterNumber}` : ""} {t.tonnage != null ? `· ${tonsText(t.tonnage)}` : ""}
             <div>{t.notes}</div>
             <button className="btn tiny" type="button" onClick={() => setTrip(t)}>Open</button>
           </article>
@@ -107,7 +108,7 @@ function TripDetail({ trip, onClose }) {
   useEffect(() => { api(`/api/attachments?dumpTripId=${trip.id}`).then((d) => setFiles(d.attachments)).catch(() => {}); }, [trip.id]);
   return (
     <Drawer title={`${trip.facilityName} · ${trip.dumpsterNumber || "no can"}`} onClose={onClose}>
-      <p>{trip.tripDate} {trip.tonnage != null ? `· ${trip.tonnage} tons` : ""}</p>
+      <p>{trip.tripDate} {trip.tonnage != null ? `· ${tonsText(trip.tonnage)}` : ""}</p>
       <p>{trip.notes}</p>
       <Gallery attachments={files} />
       <Uploader kind="weight_ticket" dumpTripId={trip.id} dumpsterId={trip.dumpsterId} facilities={data.facilities} onDone={() => api(`/api/attachments?dumpTripId=${trip.id}`).then((d) => setFiles(d.attachments))} />

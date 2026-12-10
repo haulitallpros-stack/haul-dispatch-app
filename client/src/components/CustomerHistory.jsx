@@ -1,3 +1,5 @@
+import { tonsText, toTons } from "../tons.js";
+import { poText } from "../po.js";
 import { useEffect, useState } from "react";
 import { api } from "../api.js";
 import { formatStamp, jobLabel } from "../model.js";
@@ -35,7 +37,7 @@ export default function CustomerHistory({ customer, onClose, onOpenJob }) {
         <>
           <div className="tiles hist-tiles">
             <div className="tile"><b>{data.summary.jobs}</b>Jobs</div>
-            <div className="tile"><b>{data.summary.totalTons}</b>Total tons</div>
+            <div className="tile"><b>{tonsText(data.summary.totalTons, null, { unit: false })}</b>Total tons</div>
             <div className="tile"><b>{data.summary.cansOnSite.length}</b>Cans on site now</div>
           </div>
           {(() => {
@@ -50,11 +52,11 @@ export default function CustomerHistory({ customer, onClose, onOpenJob }) {
                       <section key={site.id} className={`site-group ${site.status === "closed" ? "closed" : ""} ${siteFilter === site.id ? "picked" : ""}`}>
                         <button type="button" className="site-group-head" aria-pressed={siteFilter === site.id} onClick={() => setSiteFilter(siteFilter === site.id ? "" : site.id)}>
                           <strong>{site.label || site.address}</strong>
-                          {site.poNumber ? <span className="po-chip">PO {site.poNumber}</span> : <span className="muted">No PO</span>}
+                          {site.poNumber ? <span className="po-chip">{poText(site.poNumber)}</span> : <span className="muted">No PO</span>}
                           {site.status === "closed" ? <span className="chip">Closed</span> : null}
                         </button>
                         <div className="muted">{site.address}</div>
-                        <div className="site-stats">{site.jobs} {site.jobs === 1 ? "load" : "loads"} · {site.tons} tons{site.openJobs ? ` · ${site.openJobs} open` : ""}</div>
+                        <div className="site-stats">{site.jobs} {site.jobs === 1 ? "load" : "loads"} · {tonsText(site.tons)}{site.openJobs ? ` · ${site.openJobs} open` : ""}</div>
                         {site.cans.map((c) => (
                           <div key={c.id} className="site-can"><span className="can-no">{c.number}</span> · {c.sizeLabel} · {c.daysOnSite} {c.daysOnSite === 1 ? "day" : "days"} on site</div>
                         ))}
@@ -65,7 +67,7 @@ export default function CustomerHistory({ customer, onClose, onOpenJob }) {
                         <button type="button" className="site-group-head" aria-pressed={siteFilter === "none"} onClick={() => setSiteFilter(siteFilter === "none" ? "" : "none")}>
                           <strong>Other addresses</strong><span className="muted">not tied to a saved site</span>
                         </button>
-                        <div className="site-stats">{unassigned.jobs} {unassigned.jobs === 1 ? "load" : "loads"} · {unassigned.tons} tons</div>
+                        <div className="site-stats">{unassigned.jobs} {unassigned.jobs === 1 ? "load" : "loads"} · {tonsText(unassigned.tons)}</div>
                         {unassigned.cans.map((c) => (
                           <div key={c.id} className="site-can"><span className="can-no">{c.number}</span> · {c.sizeLabel} · {c.daysOnSite} {c.daysOnSite === 1 ? "day" : "days"} on site<div className="muted">{c.address}</div></div>
                         ))}
@@ -121,15 +123,15 @@ export default function CustomerHistory({ customer, onClose, onOpenJob }) {
 
 function TicketRow({ t }) {
   const [open, setOpen] = useState(false);
-  const tons = t.netLb != null ? (t.netLb / 2000).toFixed(2) : null;
+  const tons = toTons(t.netTons, t.netLb);
   return (
     <>
       <button type="button" className="hist-ticket" onClick={() => setOpen(true)}>
         <img src={t.url} alt="" />
         <span>
           <strong>Ticket #{t.ticketNumber || "—"}</strong>
-          {t.poNumber || t.siteLabel ? <span className="muted">{t.siteLabel}{t.siteLabel && t.poNumber ? " · " : ""}{t.poNumber ? `PO ${t.poNumber}` : ""}</span> : null}
-          <span className="muted">{tons != null ? `${tons} tons (${Math.round(t.netLb).toLocaleString()} lb net)` : "Net weight not read"}</span>
+          {t.poNumber || t.siteLabel ? <span className="muted">{t.siteLabel}{t.siteLabel && t.poNumber ? " · " : ""}{t.poNumber ? `${poText(t.poNumber)}` : ""}</span> : null}
+          <span className="muted">{tons != null ? `${tonsText(tons)} net` : "Net weight not read"}</span>
           <span className="muted">{t.ticketFee != null ? `Ticket fee $${Number(t.ticketFee).toFixed(2)}` : "No fee on ticket"}</span>
         </span>
       </button>
@@ -137,8 +139,8 @@ function TicketRow({ t }) {
         <div className="lightbox" onClick={() => setOpen(false)}>
           <div className="sheet" onClick={(e) => e.stopPropagation()}>
             <img src={t.url} alt="Weight ticket" />
-            <p><strong>Ticket #{t.ticketNumber || "—"}</strong>{t.poNumber ? ` · PO ${t.poNumber}` : ""}{t.siteLabel ? ` · ${t.siteLabel}` : ""}</p>
-            <p>Net {t.netLb ?? "—"} lb · Fee {t.ticketFee ?? "—"}{t.facilityName ? ` · ${t.facilityName}` : ""}</p>
+            <p><strong>Ticket #{t.ticketNumber || "—"}</strong>{t.poNumber ? ` · ${poText(t.poNumber)}` : ""}{t.siteLabel ? ` · ${t.siteLabel}` : ""}</p>
+            <p>Net {tonsText(t.netTons, t.netLb)} · Fee {t.ticketFee ?? "—"}{t.facilityName ? ` · ${t.facilityName}` : ""}</p>
             <button className="btn secondary" type="button" onClick={() => setOpen(false)}>Close</button>
           </div>
         </div>

@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api.js";
 import { formatStamp } from "../model.js";
+import { tonsText as formatTons } from "../tons.js";
 
 function tonsText(n) {
-  if (n.netLb != null) return `${(n.netLb / 2000).toFixed(2)} tons (${Math.round(n.netLb).toLocaleString()} lb net)`;
-  if (n.tons != null) return `${n.tons} tons`;
+  if (n.netLb != null || n.netTons != null) return `${formatTons(n.netTons, n.netLb)} net`;
+  if (n.tons != null) return formatTons(n.tons);
   return "";
 }
 

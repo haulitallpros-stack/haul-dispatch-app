@@ -1,3 +1,4 @@
+import { poText } from "../po.js";
 import { Fragment, useEffect, useState } from "react";
 import { api } from "../api.js";
 import { JOB_TYPES, jobLabel } from "../model.js";
@@ -147,7 +148,7 @@ export default function Reports() {
                     <tr className="site-report-customer"><th scope="row">{c.name}</th><td className="num"><strong>{c.jobs}</strong></td><td className="num">{tons(c.tons)}</td></tr>
                     {(c.sites || []).map((x) => (
                       <tr key={`${x.siteId}|${x.poNumber}`} className="site-report-row">
-                        <td>{x.label || <span className="muted">(no site)</span>}{" "}{x.poNumber ? <span className="po-chip">PO {x.poNumber}</span> : <span className="muted">no PO</span>}</td>
+                        <td>{x.label || <span className="muted">(no site)</span>}{" "}{x.poNumber ? <span className="po-chip">{poText(x.poNumber)}</span> : <span className="muted">no PO</span>}</td>
                         <td className="num">{x.jobs}</td><td className="num">{tons(x.tons)}</td>
                       </tr>
                     ))}

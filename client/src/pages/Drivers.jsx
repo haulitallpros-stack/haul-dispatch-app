@@ -22,7 +22,7 @@ export default function Drivers() {
               {(pre?.trucks || []).map((t) => <div key={t.truckId} className={`chip ${t.status}`}>{t.truckName} · {pretripLabel(t.status)}</div>)}
               <div className="row-actions">
                 <button className="btn tiny" type="button" onClick={() => setEditing(driver)}>Edit</button>
-                <button className="btn tiny secondary" type="button" onClick={() => api(`/api/drivers/${driver.id}`, { method: "PATCH", body: { active: !driver.active } }).then(reload)}>{driver.active ? "Deactivate" : "Activate"}</button>
+                <button className="btn tiny secondary" type="button" onClick={() => api(`/api/drivers/${driver.id}`, { method: "PATCH", body: { active: !driver.active } }).then(reload).catch((e) => notify(e.message))}>{driver.active ? "Deactivate" : "Activate"}</button>
               </div>
             </article>
           );

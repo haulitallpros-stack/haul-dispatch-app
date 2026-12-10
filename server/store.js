@@ -214,6 +214,13 @@ function uniqueOr(err, message) {
   throw err;
 }
 
+// Weights are kept in lb columns; the yard reads and types them in tons (2,000 lb).
+export function lbToTons(lb) {
+  if (lb == null || lb === "") return null;
+  const n = Number(lb);
+  return Number.isFinite(n) ? Math.round((n / 2000) * 10000) / 10000 : null;
+}
+
 function optionalNumber(value, label) {
   if (value == null || value === "") return null;
   const n = Number(value);
@@ -426,6 +433,9 @@ function mapAttachment(r) {
     grossLb: r.gross_lb,
     tareLb: r.tare_lb,
     netLb: r.net_lb,
+    netTons: lbToTons(r.net_lb),
+    grossTons: lbToTons(r.gross_lb),
+    tareTons: lbToTons(r.tare_lb),
     ticketFee: r.ticket_fee,
     takenAt: r.taken_at || null,
     gpsLat: r.gps_lat,
@@ -533,7 +543,12 @@ function requireSize(id, { allowRetired = false } = {}) {
 
 function findDumpsterByNumber(number) {
   const raw = text(number, 40, { required: true, label: "Can number" }).replace(/^#/, "");
-  const rows = db.prepare("SELECT * FROM dumpsters WHERE lower(number) = lower(?)").all(raw);
+  // "21-07", "2107" and "21 07" are the same painted number.
+  let rows = db.prepare("SELECT * FROM dumpsters WHERE lower(number) = lower(?)").all(raw);
+  if (!rows.length) {
+    const key = raw.toLowerCase().replace(/[\s-]/g, "");
+    rows = db.prepare("SELECT * FROM dumpsters").all().filter((r) => r.number.toLowerCase().replace(/[\s-]/g, "") === key);
+  }
   if (!rows.length) throw httpError(400, `No dumpster numbered ${raw}.`);
   if (rows.length > 1) throw httpError(409, `More than one can is numbered ${raw}.`);
   if (rows[0].retired) throw httpError(400, `Can ${rows[0].number} is retired. Pick a can still in the fleet.`);
@@ -958,8 +973,8 @@ export async function createJob(input) {
     fields.scheduledDate, fields.notes, fields.driverId, fields.truckId, fields.dumpsterId, fields.facilityId,
     nextRouteOrder(fields.scheduledDate, fields.driverId), stamp, stamp,
   );
-  const warning = availabilityWarning(fields);
-  db.prepare("UPDATE jobs SET request_token = ?, customer_id = ?, site_id = ?, site_label = ?, po_number = ? WHERE id = ?").run(randomBytes(9).toString("hex"), fields.customerId, fields.siteId, fields.siteLabel, fields.poNumber, id);
+  const warning = [availabilityWarning(fields), canBookingWarning(id, fields)].filter(Boolean).join(" ") || null;
+  db.prepare("UPDATE jobs SET request_token = ?, customer_id = ?, site_id = ?, site_label = ?, po_number = ?, empty_dumpster_id = ? WHERE id = ?").run(randomBytes(9).toString("hex"), fields.customerId, fields.siteId, fields.siteLabel, fields.poNumber, fields.emptyDumpsterId || null, id);
   db.prepare("UPDATE jobs SET return_yard_id = ? WHERE id = ?").run(fields.returnYardId, id);
   changed();
   return { job: jobById(id), effect: null, warning };
@@ -1125,7 +1140,23 @@ export async function updateJob(id, input, user) {
     throw err;
   }
   changed();
-  return { job: jobById(id), effect };
+  const warning = nextStatus === "done" || nextStatus === "cancelled" ? null : canBookingWarning(id, fields);
+  return { job: jobById(id), effect, ...(warning ? { warning } : {}) };
+}
+
+// The same can on two open loads is almost always a typo. Say so (it does not block the save).
+function canBookingWarning(jobId, fields) {
+  const notes = [];
+  for (const canId of [fields.dumpsterId, fields.emptyDumpsterId]) {
+    if (!canId) continue;
+    const other = db.prepare(
+      `SELECT j.customer_name, j.job_type, j.scheduled_date, d.number FROM jobs j JOIN dumpsters d ON d.id = ?
+       WHERE j.id != ? AND j.status IN ('scheduled','en_route') AND (j.dumpster_id = ? OR j.empty_dumpster_id = ?)
+       ORDER BY j.scheduled_date LIMIT 1`,
+    ).get(canId, jobId, canId, canId);
+    if (other) notes.push(`Can ${other.number} is also on ${other.customer_name}'s ${other.job_type.replaceAll("_", " ")} (${other.scheduled_date}). Check the can numbers.`);
+  }
+  return notes.join(" ") || null;
 }
 
 function assertDriverMayMarkStop(driverId, truckId, date) {
@@ -2062,11 +2093,26 @@ export function createAttachment(input, user) {
     ticketNumber = text(input.ticketNumber, 40, { label: "Ticket number" });
     facilityId = input.facilityId || null;
     if (facilityId) requireFacility(facilityId, { allowInactive: true });
-    gross = optionalNumber(input.grossLb, "Gross weight");
-    tare = optionalNumber(input.tareLb, "Tare weight");
-    net = optionalNumber(input.netLb, "Net weight");
-    if (net == null && gross != null && tare != null) net = Math.round((gross - tare) * 100) / 100;
-    if (gross != null && tare != null && net != null && Math.abs(gross - tare - net) > 1) {
+    // The yard works in tons. Weights arrive as grossTons/tareTons/netTons and are kept in the
+    // existing lb columns (tons × 2000) so older tickets and reports read the same way.
+    // grossLb/tareLb/netLb are still accepted for stops queued offline by an older app.
+    const weight = (tonsKey, lbKey, label) => {
+      const tons = optionalNumber(input[tonsKey], `${label} (tons)`);
+      if (tons != null) {
+        if (tons < 0 || tons > 200) throw httpError(400, `${label} should be in tons, e.g. 3.45.`);
+        return Math.round(tons * 2000 * 10) / 10;
+      }
+      const lb = optionalNumber(input[lbKey], label);
+      if (lb != null && lb < 0) throw httpError(400, `${label} can't be negative.`);
+      return lb;
+    };
+    const inTons = ["grossTons", "tareTons", "netTons"].some((k) => input[k] !== undefined && input[k] !== null && input[k] !== "");
+    gross = weight("grossTons", "grossLb", "Gross weight");
+    tare = weight("tareTons", "tareLb", "Tare weight");
+    net = weight("netTons", "netLb", "Net weight");
+    if (net == null && gross != null && tare != null) net = Math.round((gross - tare) * 10) / 10;
+    // Tons are typed to 2 decimals, so allow 0.01 ton (20 lb) of rounding.
+    if (gross != null && tare != null && net != null && Math.abs(gross - tare - net) > (inTons ? 20.5 : 1)) {
       throw httpError(400, "Gross should equal tare plus net.");
     }
     ticketFee = optionalNumber(input.ticketFee, "Ticket fee");
@@ -2827,6 +2873,7 @@ function mapNotification(r, userId) {
     customerName: r.customer_name,
     ticketNumber: r.ticket_number,
     netLb: r.net_lb,
+    netTons: lbToTons(r.net_lb),
     tons: r.tons,
     read: !!r.read_at,
   };
@@ -2951,6 +2998,7 @@ export function searchTickets(q) {
     attachmentId: r.id,
     ticketNumber: r.ticket_number,
     netLb: r.net_lb,
+    netTons: lbToTons(r.net_lb),
     ticketFee: r.ticket_fee,
     jobId: r.job_id,
     dumpTripId: r.dump_trip_id,

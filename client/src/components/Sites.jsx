@@ -1,3 +1,4 @@
+import { poText } from "../po.js";
 import { useState } from "react";
 import { api } from "../api.js";
 import { sendOrQueue } from "../queue.js";
@@ -15,7 +16,7 @@ export function SiteTag({ job, site, po, className = "" }) {
   return (
     <span className={`site-tag ${className}`}>
       {label ? <span className="site-name">{label}</span> : null}
-      {number ? <span className="po-chip">PO {number}</span> : null}
+      {number ? <span className="po-chip">{poText(number)}</span> : null}
     </span>
   );
 }

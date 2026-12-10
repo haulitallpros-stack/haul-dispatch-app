@@ -449,7 +449,7 @@ export function customersCsv() {
       customer.mobile,
       customer.email,
       customer.billingAddress,
-      customer.sites.map((site) => `${site.label}: ${site.address}${site.poNumber ? ` (PO ${site.poNumber})` : ""}${site.status === "closed" ? " [closed]" : ""}`).join(" | "),
+      customer.sites.map((site) => `${site.label}: ${site.address}${site.poNumber ? ` (${/^p\.?\s*o\b|^po#/i.test(site.poNumber) ? site.poNumber : `PO ${site.poNumber}`})` : ""}${site.status === "closed" ? " [closed]" : ""}`).join(" | "),
       customer.notes,
     ]);
   }

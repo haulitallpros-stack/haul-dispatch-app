@@ -43,8 +43,20 @@ export function YardProvider({ children }) {
   const notify = (message) => {
     setToast(message);
     window.clearTimeout(notify.timer);
-    notify.timer = window.setTimeout(() => setToast(""), 4200);
+    notify.timer = window.setTimeout(() => setToast(""), String(message || "").length > 60 ? 8000 : 4200);
   };
+  // Safety net: an action that fails without its own error handling still shows its message on screen.
+  const notifyRef = useRef(notify);
+  notifyRef.current = notify;
+  useEffect(() => {
+    const onReject = (event) => {
+      const reason = event.reason;
+      if (!reason || reason.name === "AbortError" || !reason.message) return;
+      notifyRef.current(reason.offline ? "You're offline. Try again when you have signal." : reason.message);
+    };
+    window.addEventListener("unhandledrejection", onReject);
+    return () => window.removeEventListener("unhandledrejection", onReject);
+  }, []);
   return (
     <YardContext.Provider value={{ data, error, date: date || data?.date || "", setDate, reload: () => load(dateRef.current), live, notify }}>
       {children}

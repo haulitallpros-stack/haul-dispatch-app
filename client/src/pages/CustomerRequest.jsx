@@ -1,3 +1,4 @@
+import { poText } from "../po.js";
 import { useEffect, useState } from "react";
 import { api } from "../api.js";
 import { jobLabel } from "../model.js";
@@ -29,7 +30,7 @@ export default function CustomerRequest({ token }) {
       {error ? <p className="error">{error}</p> : null}
       {!job ? <p>Loading…</p> : (
         <>
-          <p>{job.customerName}<br />{job.address}<br />{jobLabel(job.jobType)}{job.dumpsterNumber ? ` · can ${job.dumpsterNumber}` : ""}{job.siteLabel ? <><br />Job site: {job.siteLabel}</> : null}{job.poNumber ? <><br />PO # {job.poNumber}</> : null}</p>
+          <p>{job.customerName}<br />{job.address}<br />{jobLabel(job.jobType)}{job.dumpsterNumber ? ` · can ${job.dumpsterNumber}` : ""}{job.siteLabel ? <><br />Job site: {job.siteLabel}</> : null}{job.poNumber ? <><br />{poText(job.poNumber)}</> : null}</p>
           {sent ? <p className="banner">Request sent. The office will follow up. Nothing is texted or emailed from here.</p> : (
             <form onSubmit={submit}>
               <div className="seg">

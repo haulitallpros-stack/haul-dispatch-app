@@ -1,3 +1,4 @@
+import { poText } from "../po.js";
 import { useEffect, useState } from "react";
 import { api } from "../api.js";
 import { sendOrQueue } from "../queue.js";
@@ -75,7 +76,7 @@ export default function JobDrawer({ job, defaultDate, onClose }) {
     setBusy(true);
     setError("");
     try {
-      const body = { ...form, customerId: form.customerId || null, siteId: form.siteId || null, poNumber: form.poNumber || "", sizeId: form.jobType === "junk" ? null : form.sizeId, dumpsterId: form.dumpsterId || null, facilityId: dumping ? form.facilityId || null : null, returnYardId: yardBound ? form.returnYardId || null : null, driverId: form.driverId || null, truckId: form.truckId || null };
+      const body = { ...form, customerId: form.customerId || null, siteId: form.siteId || null, poNumber: form.poNumber || "", sizeId: form.jobType === "junk" ? null : form.sizeId, dumpsterId: form.dumpsterId || null, emptyDumpsterId: form.jobType === "swap" ? form.emptyDumpsterId || null : null, facilityId: dumping ? form.facilityId || null : null, returnYardId: yardBound ? form.returnYardId || null : null, driverId: form.driverId || null, truckId: form.truckId || null };
       const result = job
         ? await sendOrQueue(`/api/jobs/${job.id}`, "PATCH", body)
         : await sendOrQueue("/api/jobs", "POST", body);
@@ -85,7 +86,9 @@ export default function JobDrawer({ job, defaultDate, onClose }) {
       await reload().catch(() => {});
       onClose();
     } catch (err) {
+      // Show it next to the Save button and as a toast, so it is seen even when the drawer is scrolled.
       setError(err.message);
+      notify(err.message);
     } finally {
       setBusy(false);
     }
@@ -109,7 +112,7 @@ export default function JobDrawer({ job, defaultDate, onClose }) {
                 <button type="button" key={site.id} className="site-opt" aria-pressed={form.siteId === site.id} onClick={() => applySite(site, customer)}>
                   <strong>{site.label || site.address}</strong>
                   <span>{site.address}</span>
-                  {site.poNumber ? <span className="po-chip">PO {site.poNumber}</span> : null}
+                  {site.poNumber ? <span className="po-chip">{poText(site.poNumber)}</span> : null}
                   {site.status === "closed" ? <span className="chip">Closed</span> : null}
                 </button>
               ))}
@@ -125,7 +128,7 @@ export default function JobDrawer({ job, defaultDate, onClose }) {
         {siteQuery ? (
           <div className="stack">
             {(data.customers || []).flatMap((c) => c.sites.map((s) => ({ ...s, customer: c }))).filter((s) => `${s.address} ${s.customer.name}`.toLowerCase().includes(siteQuery.toLowerCase())).slice(0, 6).map((s) => (
-              <button type="button" className="btn secondary" key={s.id} onClick={() => applySite(s, s.customer)}>{s.customer.name} · {s.label ? `${s.label} · ` : ""}{s.address}{s.poNumber ? ` · PO ${s.poNumber}` : ""}</button>
+              <button type="button" className="btn secondary" key={s.id} onClick={() => applySite(s, s.customer)}>{s.customer.name} · {s.label ? `${s.label} · ` : ""}{s.address}{s.poNumber ? ` · ${poText(s.poNumber)}` : ""}</button>
             ))}
             {data.dumpsters.filter((c) => c.status === "on_site" && `${c.number} ${c.address} ${c.customerName}`.toLowerCase().includes(siteQuery.toLowerCase())).slice(0, 6).map((c) => (
               <button type="button" className="btn secondary" key={c.id} onClick={() => {
@@ -147,10 +150,18 @@ export default function JobDrawer({ job, defaultDate, onClose }) {
           <Field label="Size"><div className="seg">{sizes.map((s) => <button type="button" key={s.id} aria-pressed={form.sizeId === s.id} onClick={() => setForm((f) => ({ ...f, sizeId: s.id }))}>{s.label}</button>)}</div></Field>
         ) : null}
         {form.jobType !== "junk" ? (
-          <Field label="Suggested can" hint="The driver still confirms the painted number before the stop can be finished.">
+          <Field label={form.jobType === "swap" ? "Full can on site (picking up)" : form.jobType === "dropoff" ? "Can to drop" : "Can on site"} hint="The driver still confirms the painted number before the stop can be finished.">
             <select value={form.dumpsterId || ""} onChange={set("dumpsterId")}>
               <option value="">None yet</option>
-              {cans.map((c) => <option key={c.id} value={c.id}>{c.number} · {c.sizeLabel} · {c.status.replaceAll("_", " ")}</option>)}
+              {cans.map((c) => <option key={c.id} value={c.id}>{c.number} · {c.sizeLabel} · {c.status.replaceAll("_", " ")}{c.customerName ? ` · ${c.customerName}` : ""}</option>)}
+            </select>
+          </Field>
+        ) : null}
+        {form.jobType === "swap" ? (
+          <Field label="Empty can to leave" hint="Optional now. The driver confirms it when finishing the swap.">
+            <select value={form.emptyDumpsterId || ""} onChange={set("emptyDumpsterId")}>
+              <option value="">Driver picks</option>
+              {cans.filter((c) => c.id !== form.dumpsterId).map((c) => <option key={c.id} value={c.id}>{c.number} · {c.sizeLabel} · {c.status.replaceAll("_", " ")}</option>)}
             </select>
           </Field>
         ) : null}
@@ -170,6 +181,7 @@ export default function JobDrawer({ job, defaultDate, onClose }) {
         <Field label="Truck"><select value={form.truckId || ""} onChange={set("truckId")}><option value="">No truck</option>{data.trucks.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}</select></Field>
         {job ? <Field label="Status"><select value={form.status} onChange={set("status")}><option value="scheduled">Scheduled</option><option value="en_route">En route</option><option value="done">Done</option><option value="cancelled">Cancelled</option></select></Field> : null}
         <Field label="Notes"><textarea value={form.notes || ""} onChange={set("notes")} /></Field>
+        {error ? <p className="error" role="alert">{error}</p> : null}
         <button className="btn" disabled={busy} type="submit">{busy ? "Saving…" : "Save job"}</button>
         {job ? (
           <div className="drawer-load-actions">

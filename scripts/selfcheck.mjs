@@ -368,6 +368,66 @@ try {
     },
   });
   assert(ticket.attachment.netLb === 12000 && ticket.attachment.ticketFee === 88, "ticket math");
+  assert(ticket.attachment.netTons === 6 && ticket.attachment.grossTons === 10, "tickets read back in tons");
+
+  // ---- weights by the ton: entry in tons, stored as lb, old lb tickets still read right ----
+  {
+    const tonTicket = await maria("/api/attachments", { method: "POST", body: { kind: "weight_ticket", jobId: "job-capitol", file: tinyPng, ticketNumber: "T-TONS", grossTons: "15.78", tareTons: "12.33" } });
+    assert(tonTicket.attachment.netTons === 3.45 && tonTicket.attachment.netLb === 6900, "tons entry: net = gross - tare, kept as 6900 lb: " + JSON.stringify(tonTicket.attachment));
+    const rounded = await maria("/api/attachments", { method: "POST", body: { kind: "weight_ticket", jobId: "job-capitol", file: tinyPng, ticketNumber: "T-ROUND", grossTons: "14.20", tareTons: "5.10", netTons: "9.11" } });
+    assert(rounded.attachment.netTons === 9.11, "a 0.01 ton rounding difference is accepted");
+    await rejects(maria("/api/attachments", { method: "POST", body: { kind: "weight_ticket", jobId: "job-capitol", file: tinyPng, grossTons: "14.20", tareTons: "5.10", netTons: "7" } }), /Gross should equal tare plus net/, "tons that don't add up");
+    await rejects(maria("/api/attachments", { method: "POST", body: { kind: "weight_ticket", jobId: "job-capitol", file: tinyPng, netTons: "6900" } }), /in tons/, "pounds typed into a tons box");
+    const { parseTicketText } = await import("../shared/ticketParse.js");
+    const lbOnly = parseTicketText("TICKET 1001\nGROSS 28,400 LB\nTARE 10200  NET 18200\nFEE 96.00");
+    assert(lbOnly.grossTons === 14.2 && lbOnly.tareTons === 5.1 && lbOnly.netTons === 9.1 && lbOnly.weightSource === "lb", "OCR: pounds-only ticket converts ÷ 2000");
+    const both = parseTicketText("Ticket # 55821\nGross Wt: 31,560 lb   15.79 TN\nTare Wt: 24,660 lb   12.33 TN\nNet Wt:   6,900 lb    3.46 TN");
+    assert(both.netTons === 3.46 && both.grossTons === 15.79 && both.weightSource === "tons", "OCR: an explicit tons value wins over pounds");
+    const tonsOnly = parseTicketText("TICKET 9981\nGROSS TONS 15.78\nTARE TONS 12.33\nNET TONS: 3.45\nAMOUNT $ 210.45");
+    assert(tonsOnly.netTons === 3.45 && tonsOnly.netLb === 6900 && tonsOnly.ticketFee === 210.45, "OCR: tons-only ticket");
+    const noUnit = parseTicketText("Ticket: A-77\nGross 31560\nTare 24660");
+    assert(noUnit.netTons === 3.45, "OCR: unlabelled big numbers are pounds, net computed");
+    assert(parseTicketText("Network status ok\nNet 6,900#").netTons === 3.45, "OCR: '#' means pounds and 'Network' is not a net weight");
+  }
+
+  // ---- drop off / swap / hourly completion from the driver's phone (the "won't complete" bug) ----
+  {
+    const st0 = await admin("/api/state");
+    const size0 = st0.sizes.find((s) => s.active && s.yards === 20);
+    const yard = st0.dumpsters.filter((d) => d.status === "in_yard" && !d.retired && d.sizeYards === 20);
+    const mkJob = async (body) => (await admin("/api/jobs", { method: "POST", body: { customerName: "Complete Test Co", address: "9 Finish Ln, Puyallup, WA", sizeId: size0.id, scheduledDate: st0.today, driverId: "driver-maria", truckId: "truck-1", ...body } }));
+    const proof5 = { file: "data:image/jpeg;base64," + Buffer.alloc(5_000_000, 7).toString("base64"), takenAt: new Date().toISOString(), lat: 47.19, lng: -122.29 };
+    // drop off: can typed without the dash, a ~5 MB phone photo
+    const [c1, c2, c3] = yard;
+    const drop = (await mkJob({ jobType: "dropoff", dumpsterId: c1.id })).job;
+    const dropDone = await maria(`/api/jobs/${drop.id}`, { method: "PATCH", body: { status: "done", dumpsterNumber: c1.number.replace(/-/g, ""), proof: proof5 } });
+    assert(dropDone.job.status === "done" && dropDone.effect.includes(c1.number), "drop off completes with a 5 MB photo and the can typed without a dash: " + dropDone.effect);
+    // swap: the full can goes back to the yard, the empty can is left on site
+    const swapCreated = await mkJob({ jobType: "swap", dumpsterId: c1.id, emptyDumpsterId: c2.id, facilityId: st0.facilities.find((f) => f.active !== false)?.id });
+    assert(swapCreated.job.emptyDumpsterId === c2.id, "the office's empty can is saved on a new swap");
+    const swap = swapCreated.job;
+    await rejects(maria(`/api/jobs/${swap.id}`, { method: "PATCH", body: { status: "done", dumpsterNumber: c1.number, proof: { ...proof5, file: tinyPng } } }), /empty can/i, "swap without the empty can");
+    const swapDone = await maria(`/api/jobs/${swap.id}`, { method: "PATCH", body: { status: "done", dumpsterNumber: c1.number, emptyDumpsterNumber: c2.number, proof: { ...proof5, file: tinyPng } } });
+    assert(swapDone.job.status === "done", "driver swap completes once both cans are confirmed");
+    const st1 = await admin("/api/state");
+    const byId = Object.fromEntries(st1.dumpsters.map((d) => [d.id, d]));
+    assert(byId[c2.id].status === "on_site" && byId[c1.id].status !== "on_site", "swap leaves the empty can on site and brings the full one back");
+    // hourly trucking: no can and no photo needed
+    const hourly = (await mkJob({ jobType: "hourly" })).job;
+    const hourlyDone = await maria(`/api/jobs/${hourly.id}`, { method: "PATCH", body: { status: "done" } });
+    assert(hourlyDone.job.status === "done", "hourly job finishes without a can or photo");
+    // a can already booked on another open load warns the office
+    const b1 = (await mkJob({ jobType: "dropoff", dumpsterId: c3.id })).job;
+    const b2 = await mkJob({ jobType: "dropoff", dumpsterId: c3.id });
+    assert(/also on Complete Test Co/.test(b2.warning || ""), "double-booked can warns: " + b2.warning);
+    await admin(`/api/jobs/${b1.id}`, { method: "DELETE", body: {} });
+    await admin(`/api/jobs/${b2.job.id}`, { method: "DELETE", body: {} });
+    // HEIC gets a clear message; a body over the limit gets a JSON 413, not an HTML page
+    await rejects(maria("/api/attachments", { method: "POST", body: { kind: "photo", jobId: "job-capitol", file: "data:image/heic;base64,AAAA" } }), /HEIC/, "HEIC upload");
+    const huge = await fetch(base + "/api/attachments", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind: "photo", file: "x".repeat(27_000_000) }) });
+    const hugeBody = await huge.json();
+    assert(huge.status === 413 && /too big/i.test(hugeBody.error), "oversized upload answers 413 with a readable message: " + huge.status + " " + JSON.stringify(hugeBody));
+  }
   const trip = await admin("/api/dump-trips", {
     method: "POST",
     body: { facilityId: "fac-north", dumpsterId: "dump-21-07", tonnage: 1.2, placeCan: true, notes: "Check" },

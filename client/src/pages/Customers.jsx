@@ -1,3 +1,4 @@
+import { poText } from "../po.js";
 import { useEffect, useState } from "react";
 import CustomerHistory from "../components/CustomerHistory.jsx";
 import { api, fileToDataUrl } from "../api.js";
@@ -192,7 +193,7 @@ function SiteList({ customer, cans, onEdit }) {
           <button className="btn tiny secondary" type="button" onClick={() => onEdit(site)} aria-label={`Edit site ${site.label || site.address}`}>Edit</button>
         </div>
         <div className="site-card-chips">
-          {site.poNumber ? <span className="po-chip">PO {site.poNumber}</span> : <span className="muted">No PO</span>}
+          {site.poNumber ? <span className="po-chip">{poText(site.poNumber)}</span> : <span className="muted">No PO</span>}
           {site.status === "closed" ? <span className="chip">Closed</span> : null}
         </div>
         <div className="muted">{site.address}</div>

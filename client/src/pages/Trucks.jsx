@@ -30,7 +30,7 @@ export default function Trucks() {
               ))}
               <div className="row-actions">
                 <button className="btn tiny" type="button" onClick={() => setEditing(truck)}>Edit</button>
-                <button className="btn tiny secondary" type="button" onClick={() => api(`/api/trucks/${truck.id}`, { method: "PATCH", body: { status: truck.status === "available" ? "out_of_service" : "available" } }).then(reload)}>{truck.status === "available" ? "Mark out of service" : "Mark available"}</button>
+                <button className="btn tiny secondary" type="button" onClick={() => api(`/api/trucks/${truck.id}`, { method: "PATCH", body: { status: truck.status === "available" ? "out_of_service" : "available" } }).then(reload).catch((e) => notify(e.message))}>{truck.status === "available" ? "Mark out of service" : "Mark available"}</button>
               </div>
             </article>
           );

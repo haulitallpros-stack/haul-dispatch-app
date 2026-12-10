@@ -716,3 +716,13 @@ th { font-weight: 600; color: var(--muted); font-size: 14px; }
 .stop-site .po-chip { font-size: 14px; }
 .report-table.site-report { min-width: 0; width: 100%; }
 .site-report td:first-child { overflow-wrap: anywhere; }
+
+/* Driver: finishing a stop */
+.job-error { margin-top: 10px; padding: 10px 12px; border-radius: 10px; background: var(--red-bg); font-weight: 600; }
+.hint-done { margin: -2px 0 0; font-size: 14px; }
+.proof-ok { border-color: var(--green-ink); color: var(--green-ink); }
+.confirm-can .can-field { margin-bottom: 4px; }
+.confirm-can .row-actions { margin: -6px 0 10px; }
+.driver-note { position: fixed; left: 10px; right: 10px; bottom: calc(12px + env(safe-area-inset-bottom)); z-index: 80; display: flex; align-items: center; gap: 10px; padding: 12px 14px; border-radius: 14px; background: var(--charcoal); color: #fff; box-shadow: 0 10px 30px rgba(0,0,0,.3); font-weight: 600; }
+.driver-note span { flex: 1; }
+.driver-note .btn { flex: none; }

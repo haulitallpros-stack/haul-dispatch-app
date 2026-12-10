@@ -1,3 +1,5 @@
+import { tonsText } from "../tons.js";
+import { poText } from "../po.js";
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api.js";
 import { jobLabel } from "../model.js";
@@ -38,10 +40,10 @@ export default function TicketSearch({ onPick }) {
             <button key={r.attachmentId} type="button" className="ticket-result" onClick={() => { setOpen(false); setQ(""); onPick(r); }}>
               <img src={r.url} alt="" />
               <span>
-                <strong>Ticket #{r.ticketNumber || "—"}{r.poNumber ? ` · PO ${r.poNumber}` : ""}</strong>
+                <strong>Ticket #{r.ticketNumber || "—"}{r.poNumber ? ` · ${poText(r.poNumber)}` : ""}</strong>
                 {r.siteLabel ? <span>{r.siteLabel}</span> : null}
                 <span>{r.customerName || "No customer"}{r.scheduledDate ? ` · ${r.scheduledDate}` : ""}{r.jobType ? ` · ${jobLabel(r.jobType)}` : ""}</span>
-                <span className="muted">{r.netLb != null ? `${(r.netLb / 2000).toFixed(2)} tons net` : ""}{r.jobId ? "" : " · not linked to a job"}</span>
+                <span className="muted">{r.netLb != null || r.netTons != null ? `${tonsText(r.netTons, r.netLb)} net` : ""}{r.jobId ? "" : " · not linked to a job"}</span>
               </span>
             </button>
           ))}

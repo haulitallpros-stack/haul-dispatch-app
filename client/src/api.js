@@ -12,7 +12,18 @@ export async function api(path, { method = "GET", body } = {}) {
     throw err;
   }
   const text = await res.text();
-  const data = text ? JSON.parse(text) : null;
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    // Not JSON: usually the host's own error page while the server restarts after a deploy.
+    data = { error: res.status === 413 ? "That upload is too big. Take the photo again." : res.status >= 500 || res.status === 404 ? "The server is restarting or busy. Wait a minute and try again." : `Unexpected reply from the server (${res.status}).` };
+    if (res.ok) {
+      const err = new Error(data.error);
+      err.status = res.status;
+      throw err;
+    }
+  }
   if (res.status === 401 && !path.startsWith("/api/auth/login")) {
     window.dispatchEvent(new Event("haul:unauthorized"));
   }

@@ -32,7 +32,7 @@ const app = express();
 app.disable("x-powered-by");
 // A signed DVIR can carry a signature, a review signature and several defect photos.
 app.use("/api/inspections", express.json({ limit: "30mb" }));
-app.use(express.json({ limit: "8mb" }));
+app.use(express.json({ limit: "25mb" }));
 app.use("/api", (_req, res, next) => {
   res.setHeader("Cache-Control", "no-store");
   next();
@@ -513,6 +513,10 @@ if (process.env.NODE_ENV === "production") {
 }
 
 app.use((err, _req, res, _next) => {
+  if (err.type === "entity.too.large") {
+    return res.status(413).json({ error: "That upload is too big for the server. Take the photo again (the app shrinks new photos) or use a smaller one." });
+  }
+  if (err.type === "entity.parse.failed") return res.status(400).json({ error: "The app sent a garbled request. Refresh and try again." });
   const status = err.status || 500;
   if (status >= 500) console.error(err);
   res.status(status).json({ error: status >= 500 ? "Something went wrong on the server." : err.message, ...(err.extra || {}) });

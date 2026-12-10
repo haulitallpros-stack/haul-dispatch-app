@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { api, fileToDataUrl } from "../api.js";
+import { api } from "../api.js";
+import { shrinkPhoto, stampText } from "../image.js";
 import { cacheRoute, flushQueue, pendingCount, readRoute, enqueue, listQueue } from "../offline.js";
 import { formatLong, formatStamp, jobLabel, mapsUrl, pretripLabel } from "../model.js";
 import { Gallery, Uploader } from "../components/Gallery.jsx";
@@ -23,6 +24,8 @@ export default function DriverDay({ user, onLogout }) {
   const [queuedOos, setQueuedOos] = useState([]);
   const [showPretrip, setShowPretrip] = useState(false);
   const [canceling, setCanceling] = useState(null);
+  const [jobErrors, setJobErrors] = useState({});
+  const jobError = (id, msg) => setJobErrors((cur) => ({ ...cur, [id]: msg }));
 
   async function refresh() {
     let body0 = null;
@@ -57,6 +60,17 @@ export default function DriverDay({ user, onLogout }) {
     if (conflicts.length) setSyncNote(conflicts.map((c) => c.error).join(" "));
     await refresh();
   }
+
+  useEffect(() => {
+    // Safety net: nothing on the driver's phone fails silently.
+    const onReject = (event) => {
+      const reason = event.reason;
+      if (!reason || reason.name === "AbortError" || !reason.message) return;
+      setSyncNote(reason.offline ? "You're offline. It will work again when the signal comes back." : reason.message);
+    };
+    window.addEventListener("unhandledrejection", onReject);
+    return () => window.removeEventListener("unhandledrejection", onReject);
+  }, []);
 
   useEffect(() => {
     refresh();
@@ -131,7 +145,12 @@ export default function DriverDay({ user, onLogout }) {
           <span>{offline ? "Offline" : "Online"}{pending ? ` · ${pending} pending sync` : ""}</span>
           {pending && !offline ? <button className="btn tiny" type="button" onClick={sync}>Sync now</button> : null}
         </div>
-        {syncNote ? <p className="error">{syncNote}</p> : null}
+        {syncNote ? (
+          <div className="driver-note" role="status" aria-live="polite">
+            <span>{syncNote}</span>
+            <button type="button" className="btn tiny secondary" onClick={() => setSyncNote("")} aria-label="Dismiss">OK</button>
+          </div>
+        ) : null}
         <h1 style={{ fontFamily: "var(--display)", fontSize: 42, margin: "8px 0" }}>{formatLong(data.date, tz)}</h1>
         <p className="muted">Install this page to your home screen. Stops, the checklist, photos, and tickets queue on the phone and sync when the signal comes back.</p>
         {locked ? <LockedLoads count={data.lockedJobs || 0} lock={data.pretripLock} needsPretrip={needsPretrip} queuedOos={queuedOos} onStart={() => { setShowPretrip(true); document.getElementById("pretrip-area")?.scrollIntoView({ behavior: "smooth" }); }} /> : null}
@@ -165,9 +184,17 @@ export default function DriverDay({ user, onLogout }) {
               {job.jobType === "hourly" ? <HourlyTimer job={job} cleared={cleared} write={write} /> : null}
               {!cleared ? <p className="error">Pre-trip status for {job.truckName || "this truck"}: {pretripLabel(data.pretrip?.trucks?.find((t) => t.truckId === job.truckId)?.status || "missing")}. You can't start or mark this stop yet.</p> : (
                 <div className="stack">
-                  {job.status === "scheduled" ? <button className="btn blue" type="button" onClick={() => write(`/api/jobs/${job.id}`, "PATCH", { status: "en_route" }, (cur) => ({ ...cur, jobs: cur.jobs.map((j) => j.id === job.id ? { ...j, status: "en_route" } : j) })).catch((e) => setError(e.message))}>En route</button> : null}
-                  {job.status !== "done" && job.jobType !== "junk" ? <ProofPhoto onProof={(proof) => setProofs((p) => ({ ...p, [job.id]: proof }))} /> : null}
-                  {job.status !== "done" ? <button className="btn green" type="button" disabled={job.jobType !== "junk" && !proofs[job.id]} onClick={() => job.jobType === "junk" ? write(`/api/jobs/${job.id}`, "PATCH", { status: "done" }).catch((e) => setError(e.message)) : setConfirm(job)}>Mark done</button> : null}
+                  {job.status === "scheduled" ? <button className="btn blue" type="button" onClick={() => write(`/api/jobs/${job.id}`, "PATCH", { status: "en_route" }, (cur) => ({ ...cur, jobs: cur.jobs.map((j) => j.id === job.id ? { ...j, status: "en_route" } : j) })).then(() => jobError(job.id, "")).catch((e) => jobError(job.id, e.message))}>En route</button> : null}
+                  {job.status !== "done" && job.jobType !== "hourly" ? <ProofPhoto tz={tz} onProof={(proof) => { setProofs((p) => ({ ...p, [job.id]: proof })); jobError(job.id, ""); }} onError={(msg) => jobError(job.id, msg)} /> : null}
+                  {job.status !== "done" ? <button className="btn green" type="button" disabled={job.jobType !== "hourly" && !proofs[job.id]} onClick={() => {
+                    jobError(job.id, "");
+                    if (job.jobType === "hourly") {
+                      write(`/api/jobs/${job.id}`, "PATCH", { status: "done" }, (cur) => ({ ...cur, jobs: cur.jobs.map((j) => j.id === job.id ? { ...j, status: "done", timerStatus: "stopped" } : j) }))
+                        .then((r) => { if (r?.queued) setSyncNote("Saved on this phone. It will sync when the signal comes back."); })
+                        .catch((e) => jobError(job.id, e.message));
+                    } else setConfirm(job);
+                  }}>Mark done</button> : null}
+                  {job.status !== "done" && job.jobType !== "hourly" && !proofs[job.id] ? <p className="muted hint-done">Take the proof photo first, then Mark done.</p> : null}
                 </div>
               )}
               {cleared && job.status !== "done" ? (
@@ -176,7 +203,7 @@ export default function DriverDay({ user, onLogout }) {
               <Notes job={job} onSave={(driverNotes) => write(`/api/jobs/${job.id}`, "PATCH", { driverNotes })} />
               <Uploader camera kind="photo" jobId={job.id} dumpsterId={job.dumpsterId} facilities={data.facilities} onDone={refresh} />
               {job.jobType !== "dropoff" ? <Uploader camera kind="weight_ticket" jobId={job.id} facilities={data.facilities} onDone={refresh} /> : null}
-              {error ? <p className="error">{error}</p> : null}
+              {jobErrors[job.id] ? <p className="error job-error" role="alert">{jobErrors[job.id]}</p> : null}
             </article>
           );
         })}
@@ -221,14 +248,16 @@ export default function DriverDay({ user, onLogout }) {
           }}
         />
       ) : null}
-      {confirm ? <ConfirmCan job={confirm} cans={data.dumpsters || []} onClose={() => setConfirm(null)} onConfirm={async (number) => {
-        try {
-          const result = await write(`/api/jobs/${confirm.id}`, "PATCH", { status: "done", dumpsterNumber: number, proof: proofs[confirm.id] });
-          if (result?.effect) setSyncNote(result.effect);
-          setConfirm(null);
-        } catch (err) {
-          setError(err.message);
-        }
+      {confirm ? <ConfirmCan job={confirm} cans={data.dumpsters || []} onClose={() => setConfirm(null)} onConfirm={async ({ number, emptyNumber }) => {
+        // Errors are thrown back to the dialog so they show right where the driver tapped (never hidden behind it).
+        const body = { status: "done", dumpsterNumber: number, proof: proofs[confirm.id] };
+        if (confirm.jobType === "swap") body.emptyDumpsterNumber = emptyNumber;
+        const result = await write(`/api/jobs/${confirm.id}`, "PATCH", body, (cur) => ({ ...cur, jobs: cur.jobs.map((j) => j.id === confirm.id ? { ...j, status: "done", pendingDone: true } : j) }));
+        if (result?.queued) setSyncNote("Marked done on this phone. It will sync when the signal comes back.");
+        else if (result?.effect) setSyncNote(result.effect);
+        setProofs((p) => { const next = { ...p }; delete next[confirm.id]; return next; });
+        jobError(confirm.id, "");
+        setConfirm(null);
       }} /> : null}
     </div>
   );
@@ -295,64 +324,96 @@ function Pretrip({ truck, checklist, review, defects = [], driverName, date, tz,
   return <DvirForm truck={truck} checklist={checklist} review={review} driverName={driverName} date={date} tz={tz} onSubmit={onSubmit} />;
 }
 
-function ProofPhoto({ onProof }) {
+function ProofPhoto({ onProof, onError, tz }) {
   const [label, setLabel] = useState("");
+  const [busy, setBusy] = useState(false);
   async function onFile(event) {
-    const file = event.target.files?.[0];
+    const input = event.target;
+    const file = input.files?.[0];
     if (!file) return;
-    const raw = await fileToDataUrl(file);
-    const coords = await new Promise((resolve) => {
-      if (!navigator.geolocation) return resolve(null);
-      navigator.geolocation.getCurrentPosition((pos) => resolve({ lat: pos.coords.latitude, lng: pos.coords.longitude }), () => resolve(null), { timeout: 8000 });
-    });
-    const takenAt = new Date().toISOString();
-    const stamped = await stampImage(raw, takenAt, coords);
-    setLabel(coords ? `${formatStamp(takenAt)} · ${coords.lat.toFixed(5)}, ${coords.lng.toFixed(5)}` : `${formatStamp(takenAt)} · GPS off`);
-    onProof({ file: stamped, takenAt, lat: coords?.lat ?? null, lng: coords?.lng ?? null });
+    setBusy(true);
+    setLabel("");
+    try {
+      const coords = await new Promise((resolve) => {
+        if (!navigator.geolocation) return resolve(null);
+        navigator.geolocation.getCurrentPosition((pos) => resolve({ lat: pos.coords.latitude, lng: pos.coords.longitude }), () => resolve(null), { timeout: 8000, maximumAge: 60000 });
+      });
+      const takenAt = new Date().toISOString();
+      const stamped = await shrinkPhoto(file, { max: 2000, quality: 0.8, stamp: stampText(takenAt, coords, tz) });
+      setLabel(coords ? `${formatStamp(takenAt, tz)} · ${coords.lat.toFixed(5)}, ${coords.lng.toFixed(5)}` : `${formatStamp(takenAt, tz)} · GPS off`);
+      onProof({ file: stamped, takenAt, lat: coords?.lat ?? null, lng: coords?.lng ?? null });
+    } catch (err) {
+      onError?.(err.message || "Couldn't use that photo. Try again.");
+    } finally {
+      setBusy(false);
+      input.value = ""; // lets the driver pick the same photo again
+    }
   }
   return (
-    <label className="btn secondary">Proof photo
-      <input type="file" accept="image/*" capture="environment" hidden onChange={onFile} />
+    <label className={`btn secondary ${label ? "proof-ok" : ""}`}>{busy ? "Preparing photo…" : label ? "Proof photo ✓ (retake)" : "Proof photo"}
+      <input type="file" accept="image/*" capture="environment" hidden onChange={onFile} disabled={busy} />
       {label ? <span className="muted"> {label}</span> : null}
     </label>
   );
 }
 
-function stampImage(dataUrl, takenAt, coords) {
-  return new Promise((resolve) => {
-    const img = new Image();
-    img.onload = () => {
-      const canvas = document.createElement("canvas");
-      canvas.width = img.width;
-      canvas.height = img.height;
-      const ctx = canvas.getContext("2d");
-      ctx.drawImage(img, 0, 0);
-      const line = `${formatStamp(takenAt)}  ${coords ? `${coords.lat.toFixed(5)}, ${coords.lng.toFixed(5)}` : "GPS off"}`;
-      ctx.fillStyle = "rgba(0,0,0,0.7)";
-      ctx.fillRect(0, canvas.height - 42, canvas.width, 42);
-      ctx.fillStyle = "#fff";
-      ctx.font = "20px sans-serif";
-      ctx.fillText(line, 10, canvas.height - 14);
-      resolve(canvas.toDataURL("image/jpeg", 0.85));
-    };
-    img.src = dataUrl;
-  });
+const norm = (v) => String(v || "").toLowerCase().replace(/^#/, "").replace(/[\s-]/g, "");
+
+function CanField({ label, value, onChange, cans, autoFocus }) {
+  const q = norm(value);
+  const matches = q ? cans.filter((c) => norm(c.number).includes(q)).slice(0, 6) : [];
+  const exact = cans.find((c) => norm(c.number) === q);
+  return (
+    <div className="can-field">
+      <label className="field"><span>{label}</span>
+        <input className="search" autoFocus={autoFocus} value={value} onChange={(e) => onChange(e.target.value)} placeholder="21-07" autoCapitalize="characters" autoComplete="off" />
+      </label>
+      {!exact && matches.length ? (
+        <div className="row-actions">{matches.map((c) => <button key={c.id} className="btn secondary tiny" type="button" onClick={() => onChange(c.number)}>{c.number} · {c.sizeLabel}</button>)}</div>
+      ) : null}
+      {q && !exact && !matches.length ? <p className="error">No can numbered {value}.</p> : null}
+    </div>
+  );
 }
 
+// Asks for the painted can number(s) and finishes the stop. A swap needs both cans: the full one going to the
+// dump and the empty one left on site. Any error shows inside this dialog.
 function ConfirmCan({ job, cans, onClose, onConfirm }) {
-  const [q, setQ] = useState(job.dumpsterNumber || "");
-  const matches = cans.filter((c) => c.number.toLowerCase().includes(q.trim().toLowerCase())).slice(0, 8);
-  const exact = cans.find((c) => c.number.toLowerCase() === q.trim().toLowerCase());
+  const live = cans.filter((c) => !c.retired);
+  const suggested = live.find((c) => c.id === job.dumpsterId);
+  const swap = job.jobType === "swap";
+  // On a swap the office sometimes picks the empty can it is sending (still in the yard) as the suggested can.
+  const suggestedIsEmpty = swap && suggested && suggested.status === "in_yard" && !job.emptyDumpsterNumber;
+  const [full, setFull] = useState(suggestedIsEmpty ? "" : job.dumpsterNumber || "");
+  const [empty, setEmpty] = useState(job.emptyDumpsterNumber || (suggestedIsEmpty ? suggested.number : ""));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const fullCan = live.find((c) => norm(c.number) === norm(full));
+  const emptyCan = live.find((c) => norm(c.number) === norm(empty));
+  const ready = fullCan && (!swap || (emptyCan && emptyCan.id !== fullCan.id));
+  async function go() {
+    setBusy(true);
+    setError("");
+    try {
+      await onConfirm({ number: fullCan.number, emptyNumber: emptyCan?.number });
+    } catch (err) {
+      setError(err.message || "Couldn't finish this stop. Try again.");
+      setBusy(false);
+    }
+  }
   return (
-    <div className="drawer-back" onMouseDown={onClose}>
-      <div className="drawer" role="dialog" aria-label="Confirm can number" onMouseDown={(e) => e.stopPropagation()}>
-        <h2>Which can?</h2>
-        <p>Type the painted number on the can. That number is what updates inventory for this {job.jobType}.</p>
-        <input className="search" autoFocus value={q} onChange={(e) => setQ(e.target.value)} placeholder="15-00" />
-        <div className="stack" style={{ marginTop: 8 }}>
-          {matches.map((c) => <button key={c.id} className="btn secondary" type="button" onClick={() => setQ(c.number)}>{c.number} · {c.sizeLabel}</button>)}
-        </div>
-        <button className="btn block" style={{ marginTop: 12 }} type="button" disabled={!exact} onClick={() => onConfirm(exact.number)}>Confirm can {exact ? exact.number : ""}</button>
+    <div className="drawer-back" onMouseDown={busy ? undefined : onClose}>
+      <div className="drawer confirm-can" role="dialog" aria-label="Confirm can number" onMouseDown={(e) => e.stopPropagation()}>
+        <h2>{swap ? "Which cans?" : "Which can?"}</h2>
+        <p>Type the painted number{swap ? "s" : ""}. {swap ? "The full can goes to the dump; the empty one stays on site." : `That number is what updates inventory for this ${job.jobType.replaceAll("_", " ")}.`}</p>
+        <CanField label={swap ? "Full can you're picking up" : "Can number"} value={full} onChange={setFull} cans={live} autoFocus />
+        {swap ? <CanField label="Empty can you're leaving" value={empty} onChange={setEmpty} cans={live} /> : null}
+        {swap && fullCan && emptyCan && fullCan.id === emptyCan.id ? <p className="error">The empty can has to be a different number than the full one.</p> : null}
+        {error ? <p className="error" role="alert">{error}</p> : null}
+        <button className="btn block green" style={{ marginTop: 12 }} type="button" disabled={!ready || busy} onClick={go}>
+          {busy ? "Finishing…" : swap ? `Confirm ${fullCan ? fullCan.number : "full"} out, ${emptyCan ? emptyCan.number : "empty"} in` : `Confirm can ${fullCan ? fullCan.number : ""}`}
+        </button>
+        <button className="btn block secondary" style={{ marginTop: 8 }} type="button" disabled={busy} onClick={onClose}>Back</button>
       </div>
     </div>
   );

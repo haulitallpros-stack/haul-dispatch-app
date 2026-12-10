@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import SignaturePad from "./SignaturePad.jsx";
+import { shrinkPhoto } from "../image.js";
 import { certificationLabel, formatFullStamp, formatStamp } from "../model.js";
 
 export const CERT_TEXT = "I have inspected this vehicle and the above is accurate";
@@ -7,24 +8,7 @@ export const ESIGN_TEXT = "I agree to sign this report electronically, and my dr
 
 // Shrinks a camera photo so a whole report with photos still syncs on a weak signal.
 export function downscalePhoto(file, max = 1280, quality = 0.72) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error("Could not read that photo."));
-    reader.onload = () => {
-      const img = new Image();
-      img.onerror = () => resolve(reader.result);
-      img.onload = () => {
-        const scale = Math.min(1, max / Math.max(img.width, img.height));
-        const c = document.createElement("canvas");
-        c.width = Math.round(img.width * scale);
-        c.height = Math.round(img.height * scale);
-        c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
-        resolve(c.toDataURL("image/jpeg", quality));
-      };
-      img.src = reader.result;
-    };
-    reader.readAsDataURL(file);
-  });
+  return shrinkPhoto(file, { max, quality });
 }
 
 function draftKey(truckId, date) {
