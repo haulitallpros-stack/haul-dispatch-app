@@ -1,0 +1,2836 @@
+import { randomBytes, randomUUID } from "node:crypto";
+import { db } from "./db.js";
+import { geocode, reverseGeocode } from "./geocode.js";
+import { removeUpload, saveDataUrl } from "./files.js";
+import { listCustomers } from "./customers.js";
+import {
+  COMPANY,
+  DUMPSTER_STATUSES,
+  JOB_STATUSES,
+  JOB_TYPES,
+  TRUCK_STATUSES,
+  addDays,
+  assertDate,
+  assertEnum,
+  assertPin,
+  companyDate,
+  companyPublic,
+  companyToday,
+  daysBetween,
+  hashSecret,
+  httpError,
+  nowIso,
+  text,
+} from "./util.js";
+
+let notify = () => {};
+export function onChange(fn) {
+  notify = fn;
+}
+function changed() {
+  notify();
+}
+
+// ---------- Yards ----------
+function mapYard(r) {
+  return {
+    id: r.id,
+    name: r.name,
+    address: r.address,
+    lat: r.lat,
+    lng: r.lng,
+    notes: r.notes,
+    active: !!r.active,
+    isDefault: !!r.is_default,
+    sortOrder: r.sort_order,
+    cansHere: r.cans_here ?? 0,
+    trucksHome: r.trucks_home ?? 0,
+    updatedAt: r.updated_at,
+  };
+}
+
+const YARD_SELECT = `
+SELECT y.*,
+  (SELECT COUNT(*) FROM dumpsters d WHERE d.yard_id = y.id AND d.retired = 0 AND d.status IN ('in_yard','needs_repair')) AS cans_here,
+  (SELECT COUNT(*) FROM trucks t WHERE t.yard_id = y.id) AS trucks_home
+FROM yards y
+`;
+
+export function listYards() {
+  return db.prepare(`${YARD_SELECT} ORDER BY y.active DESC, y.sort_order, y.name`).all().map(mapYard);
+}
+
+export function defaultYard() {
+  const row = db.prepare(`${YARD_SELECT} WHERE y.is_default = 1 AND y.active = 1 LIMIT 1`).get()
+    || db.prepare(`${YARD_SELECT} WHERE y.active = 1 ORDER BY y.sort_order, y.created_at LIMIT 1`).get();
+  return row ? mapYard(row) : null;
+}
+
+function requireYard(id, { allowInactive = false } = {}) {
+  const row = db.prepare("SELECT * FROM yards WHERE id = ?").get(id);
+  if (!row) throw httpError(400, "That yard is not on the list.");
+  if (!row.active && !allowInactive) throw httpError(400, `${row.name} is inactive. Pick an active yard.`);
+  return row;
+}
+
+// Which yard a can goes to: the job's chosen yard, else the truck's home yard, else the company default.
+function resolveReturnYard(jobYardId, truckId) {
+  if (jobYardId) {
+    const y = db.prepare("SELECT * FROM yards WHERE id = ?").get(jobYardId);
+    if (y?.active) return y;
+  }
+  if (truckId) {
+    const t = db.prepare("SELECT yard_id FROM trucks WHERE id = ?").get(truckId);
+    const y = t?.yard_id ? db.prepare("SELECT * FROM yards WHERE id = ?").get(t.yard_id) : null;
+    if (y?.active) return y;
+  }
+  const d = defaultYard();
+  if (!d) throw httpError(400, "Add a yard first.");
+  return db.prepare("SELECT * FROM yards WHERE id = ?").get(d.id);
+}
+
+function driverYard(y) {
+  return { id: y.id, name: y.name, address: y.address, lat: y.lat, lng: y.lng, isDefault: y.isDefault };
+}
+
+function companyInfo() {
+  const base = companyPublic();
+  const d = defaultYard();
+  return d ? { ...base, yardName: d.name, yardAddress: d.address, yardLat: d.lat, yardLng: d.lng } : base;
+}
+
+export async function createYard(input) {
+  const name = text(input.name, 80, { required: true, label: "Yard name" });
+  const address = text(input.address, 240, { required: true, label: "Address" });
+  const notes = text(input.notes, 2000, { label: "Notes" });
+  const pin = await geocode(address).catch(() => null);
+  const id = randomUUID();
+  const stamp = nowIso();
+  const order = db.prepare("SELECT COALESCE(MAX(sort_order), -1) + 1 AS n FROM yards").get().n;
+  const first = !db.prepare("SELECT id FROM yards WHERE active = 1").get();
+  db.prepare(
+    `INSERT INTO yards (id, name, address, lat, lng, notes, active, is_default, sort_order, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`,
+  ).run(id, name, address, pin?.lat ?? null, pin?.lng ?? null, notes, first ? 1 : 0, order, stamp, stamp);
+  if (input.isDefault && !first) setDefaultYard(id, { quiet: true });
+  changed();
+  return listYards().find((y) => y.id === id);
+}
+
+export function setDefaultYard(id, { quiet = false } = {}) {
+  const yard = requireYard(id);
+  db.exec("BEGIN");
+  try {
+    db.prepare("UPDATE yards SET is_default = 0, updated_at = ? WHERE is_default = 1 AND id != ?").run(nowIso(), yard.id);
+    db.prepare("UPDATE yards SET is_default = 1, updated_at = ? WHERE id = ?").run(nowIso(), yard.id);
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+  if (!quiet) changed();
+  return listYards().find((y) => y.id === id);
+}
+
+export async function updateYard(id, input) {
+  const existing = db.prepare("SELECT * FROM yards WHERE id = ?").get(id);
+  if (!existing) throw httpError(404, "Yard not found.");
+  const name = input.name !== undefined ? text(input.name, 80, { required: true, label: "Yard name" }) : existing.name;
+  const address = input.address !== undefined ? text(input.address, 240, { required: true, label: "Address" }) : existing.address;
+  const notes = input.notes !== undefined ? text(input.notes, 2000, { label: "Notes" }) : existing.notes;
+  let lat = existing.lat;
+  let lng = existing.lng;
+  if (address !== existing.address) {
+    const pin = await geocode(address).catch(() => null);
+    lat = pin?.lat ?? null;
+    lng = pin?.lng ?? null;
+  }
+  const wantsInactive = input.active !== undefined && !input.active && existing.active;
+  if (wantsInactive) {
+    if (existing.is_default && !(input.isDefault === false)) {
+      throw httpError(409, `${existing.name} is the default yard. Make another yard the default first.`);
+    }
+    const others = db.prepare("SELECT id FROM yards WHERE active = 1 AND id != ?").all(id);
+    if (!others.length) throw httpError(409, "At least one yard has to stay active.");
+    const cans = db.prepare("SELECT COUNT(*) AS n FROM dumpsters WHERE yard_id = ? AND retired = 0 AND status IN ('in_yard','needs_repair')").get(id).n;
+    const trucks = db.prepare("SELECT COUNT(*) AS n FROM trucks WHERE yard_id = ?").get(id).n;
+    if (cans || trucks) {
+      if (!input.moveToYardId) {
+        const parts = [];
+        if (cans) parts.push(`${cans} can${cans === 1 ? "" : "s"}`);
+        if (trucks) parts.push(`${trucks} truck${trucks === 1 ? "" : "s"} based here`);
+        throw httpError(409, `${existing.name} still has ${parts.join(" and ")}. Pick a yard to move them to before deactivating.`);
+      }
+      if (input.moveToYardId === id) throw httpError(400, "Pick a different yard to move them to.");
+      requireYard(input.moveToYardId);
+    }
+  }
+  if (input.active !== undefined && input.active && !existing.active) {
+    // reactivating is always allowed
+  }
+  db.exec("BEGIN");
+  try {
+    db.prepare("UPDATE yards SET name=?, address=?, lat=?, lng=?, notes=?, updated_at=? WHERE id=?").run(name, address, lat, lng, notes, nowIso(), id);
+    if (input.active !== undefined) db.prepare("UPDATE yards SET active=? WHERE id=?").run(input.active ? 1 : 0, id);
+    if (wantsInactive && input.moveToYardId) {
+      const target = db.prepare("SELECT * FROM yards WHERE id = ?").get(input.moveToYardId);
+      db.prepare(
+        `UPDATE dumpsters SET yard_id=?, address=?, lat=?, lng=?, updated_at=? WHERE yard_id=? AND status IN ('in_yard','needs_repair')`,
+      ).run(target.id, target.address, target.lat, target.lng, nowIso(), id);
+      db.prepare("UPDATE trucks SET yard_id=?, updated_at=? WHERE yard_id=?").run(target.id, nowIso(), id);
+      db.prepare("UPDATE jobs SET return_yard_id=? WHERE return_yard_id=? AND status IN ('scheduled','en_route')").run(target.id, id);
+    } else if (address !== existing.address || lat !== existing.lat || lng !== existing.lng) {
+      db.prepare(
+        `UPDATE dumpsters SET address=?, lat=?, lng=? WHERE yard_id=? AND status IN ('in_yard','needs_repair')`,
+      ).run(address, lat, lng, id);
+    }
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+  if (input.isDefault && (input.active === undefined || input.active)) setDefaultYard(id, { quiet: true });
+  changed();
+  return listYards().find((y) => y.id === id);
+}
+
+export function yardStock() {
+  const sizes = listSizes().filter((size) => size.active);
+  const yards = listYards().filter((y) => y.active);
+  const rows = db.prepare(
+    "SELECT size_id, yard_id, COUNT(*) AS n FROM dumpsters WHERE retired = 0 AND status = 'in_yard' GROUP BY size_id, yard_id",
+  ).all();
+  return sizes.map((size) => ({
+    sizeId: size.id,
+    label: size.label,
+    total: rows.filter((r) => r.size_id === size.id).reduce((sum, r) => sum + r.n, 0),
+    yards: yards.map((y) => ({ yardId: y.id, name: y.name, count: rows.find((r) => r.size_id === size.id && r.yard_id === y.id)?.n || 0 })),
+  }));
+}
+
+function uniqueOr(err, message) {
+  if (String(err.message).includes("UNIQUE")) throw httpError(409, message);
+  throw err;
+}
+
+function optionalNumber(value, label) {
+  if (value == null || value === "") return null;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) throw httpError(400, `${label} must be zero or more.`);
+  return Math.round(n * 100) / 100;
+}
+
+const PHOTO_LABELS = new Set(["", "before", "after", "contents", "damage", "other"]);
+
+const JOB_SELECT = `
+SELECT
+  j.id, j.customer_name, j.customer_phone, j.address, j.lat, j.lng, j.job_type, j.size_id,
+  j.scheduled_date, j.notes, j.driver_notes, j.driver_id, j.truck_id, j.dumpster_id, j.facility_id,
+  j.status, j.route_order, j.effect_applied, j.completed_at, j.request_token,
+  j.hourly_rate, j.timer_status, j.empty_dumpster_id, j.customer_id, j.return_yard_id,
+  ry.name AS return_yard_name, t.yard_id AS truck_yard_id, ty.name AS truck_yard_name,
+  j.sample, j.created_at, j.updated_at,
+  s.yards AS size_yards, s.label AS size_label,
+  d.name AS driver_name,
+  t.name AS truck_name, t.type AS truck_type, t.status AS truck_status,
+  du.number AS dumpster_number, du.status AS dumpster_status,
+  ed.number AS empty_dumpster_number,
+  f.name AS facility_name, f.address AS facility_address, f.phone AS facility_phone, f.hours AS facility_hours
+FROM jobs j
+LEFT JOIN sizes s ON s.id = j.size_id
+LEFT JOIN drivers d ON d.id = j.driver_id
+LEFT JOIN trucks t ON t.id = j.truck_id
+LEFT JOIN dumpsters du ON du.id = j.dumpster_id
+LEFT JOIN dumpsters ed ON ed.id = j.empty_dumpster_id
+LEFT JOIN facilities f ON f.id = j.facility_id
+LEFT JOIN yards ry ON ry.id = j.return_yard_id
+LEFT JOIN yards ty ON ty.id = t.yard_id
+`;
+
+function mapTruck(r) {
+  return {
+    id: r.id,
+    name: r.name,
+    type: r.type,
+    status: r.status,
+    notes: r.notes,
+    yardId: r.yard_id || null,
+    yardName: r.yard_name || null,
+    registrationExpires: r.registration_expires || null,
+    insuranceExpires: r.insurance_expires || null,
+    inspectionExpires: r.inspection_expires || null,
+    oilIntervalMiles: r.oil_interval_miles,
+    serviceIntervalMiles: r.service_interval_miles,
+    lastOilOdometer: r.last_oil_odometer,
+    lastOilAt: r.last_oil_at || null,
+    lastServiceOdometer: r.last_service_odometer,
+    lastServiceAt: r.last_service_at || null,
+    sample: !!r.sample,
+    updatedAt: r.updated_at,
+  };
+}
+
+function mapDriver(r) {
+  return {
+    id: r.id,
+    name: r.name,
+    phone: r.phone,
+    truckId: r.truck_id,
+    truckName: r.truck_name || null,
+    truckType: r.truck_type || null,
+    truckStatus: r.truck_status || null,
+    active: !!r.active,
+    sample: !!r.sample,
+    updatedAt: r.updated_at,
+  };
+}
+
+function mapSize(r) {
+  return {
+    id: r.id,
+    yards: r.yards,
+    label: r.label,
+    active: !!r.active,
+    sortOrder: r.sort_order,
+  };
+}
+
+function mapFacility(r) {
+  return {
+    id: r.id,
+    name: r.name,
+    address: r.address,
+    phone: r.phone,
+    hours: r.hours,
+    materials: r.materials,
+    notes: r.notes,
+    lat: r.lat,
+    lng: r.lng,
+    active: !!r.active,
+    sample: !!r.sample,
+    updatedAt: r.updated_at,
+  };
+}
+
+function mapDumpster(r) {
+  const today = companyToday();
+  return {
+    id: r.id,
+    number: r.number,
+    sizeId: r.size_id,
+    sizeYards: r.size_yards,
+    sizeLabel: r.size_label,
+    status: r.status,
+    customerName: r.customer_name,
+    address: r.address,
+    lat: r.lat,
+    lng: r.lng,
+    facilityId: r.facility_id,
+    facilityName: r.facility_name || null,
+    customerId: r.customer_id || null,
+    yardId: r.yard_id || null,
+    yardName: r.yard_name || null,
+    locationSince: r.location_since,
+    droppedAt: r.dropped_at || null,
+    rentalStartedAt: r.rental_started_at || null,
+    daysOnSite: Math.max(0, daysBetween(r.dropped_at ? companyDate(r.dropped_at) : r.location_since, today)),
+    notes: r.notes,
+    retired: !!r.retired,
+    sample: !!r.sample,
+    updatedAt: r.updated_at,
+  };
+}
+
+function mapJob(r) {
+  const job = {
+    id: r.id,
+    customerName: r.customer_name,
+    customerPhone: r.customer_phone,
+    address: r.address,
+    lat: r.lat,
+    lng: r.lng,
+    jobType: r.job_type,
+    sizeId: r.size_id,
+    sizeYards: r.size_yards,
+    sizeLabel: r.size_label,
+    scheduledDate: r.scheduled_date,
+    notes: r.notes,
+    driverNotes: r.driver_notes,
+    driverId: r.driver_id,
+    driverName: r.driver_name || null,
+    truckId: r.truck_id,
+    truckName: r.truck_name || null,
+    truckType: r.truck_type || null,
+    truckStatus: r.truck_status || null,
+    dumpsterId: r.dumpster_id,
+    dumpsterNumber: r.dumpster_number || null,
+    dumpsterStatus: r.dumpster_status || null,
+    emptyDumpsterId: r.empty_dumpster_id || null,
+    emptyDumpsterNumber: r.empty_dumpster_number || null,
+    customerId: r.customer_id || null,
+    returnYardId: r.return_yard_id || null,
+    returnYardName: r.return_yard_name || null,
+    effectiveReturnYardName: ["swap", "straight_pickup"].includes(r.job_type)
+      ? (r.return_yard_name || r.truck_yard_name || defaultYard()?.name || null)
+      : null,
+    hourlyRate: r.hourly_rate,
+    timerStatus: r.timer_status || "idle",
+    facilityId: r.facility_id,
+    facilityName: r.facility_name || null,
+    facilityAddress: r.facility_address || null,
+    facilityPhone: r.facility_phone || null,
+    facilityHours: r.facility_hours || null,
+    status: r.status,
+    routeOrder: r.route_order,
+    effectApplied: !!r.effect_applied,
+    completedAt: r.completed_at,
+    requestToken: r.request_token || null,
+    sample: !!r.sample,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+  if (r.job_type === "hourly") Object.assign(job, timerSummary(r.id));
+  return job;
+}
+
+function mapAttachment(r) {
+  return {
+    id: r.id,
+    kind: r.kind,
+    jobId: r.job_id,
+    dumpsterId: r.dumpster_id,
+    dumpsterNumber: r.dumpster_number || null,
+    inspectionId: r.inspection_id,
+    resultItemId: r.result_item_id || null,
+    dumpTripId: r.dump_trip_id,
+    caption: r.caption,
+    photoLabel: r.photo_label,
+    ticketNumber: r.ticket_number,
+    facilityId: r.facility_id,
+    facilityName: r.facility_name || null,
+    grossLb: r.gross_lb,
+    tareLb: r.tare_lb,
+    netLb: r.net_lb,
+    ticketFee: r.ticket_fee,
+    takenAt: r.taken_at || null,
+    gpsLat: r.gps_lat,
+    gpsLng: r.gps_lng,
+    mime: r.mime,
+    byteSize: r.byte_size,
+    sample: !!r.sample,
+    createdAt: r.created_at,
+    url: `/api/files/${r.id}`,
+  };
+}
+
+const DUMPSTER_SELECT = `
+SELECT du.*, s.yards AS size_yards, s.label AS size_label, f.name AS facility_name, y.name AS yard_name
+FROM dumpsters du
+JOIN sizes s ON s.id = du.size_id
+LEFT JOIN facilities f ON f.id = du.facility_id
+LEFT JOIN yards y ON y.id = du.yard_id
+`;
+
+const ATTACHMENT_SELECT = `
+SELECT a.*, f.name AS facility_name, du.number AS dumpster_number
+FROM attachments a
+LEFT JOIN facilities f ON f.id = a.facility_id
+LEFT JOIN dumpsters du ON du.id = a.dumpster_id
+`;
+
+export function listTrucks() {
+  return db.prepare("SELECT t.*, y.name AS yard_name FROM trucks t LEFT JOIN yards y ON y.id = t.yard_id ORDER BY t.name").all().map(mapTruck);
+}
+
+export function listDrivers() {
+  return db
+    .prepare(
+      `SELECT d.*, t.name AS truck_name, t.type AS truck_type, t.status AS truck_status
+       FROM drivers d LEFT JOIN trucks t ON t.id = d.truck_id
+       ORDER BY d.active DESC, d.name`,
+    )
+    .all()
+    .map(mapDriver);
+}
+
+export function listSizes() {
+  return db.prepare("SELECT * FROM sizes ORDER BY sort_order, yards").all().map(mapSize);
+}
+
+export function listFacilities() {
+  return db.prepare("SELECT * FROM facilities ORDER BY active DESC, name").all().map(mapFacility);
+}
+
+export function listDumpsters() {
+  return db.prepare(`${DUMPSTER_SELECT} ORDER BY du.number`).all().map(mapDumpster);
+}
+
+export function listJobs(date) {
+  return db.prepare(`${JOB_SELECT} WHERE j.scheduled_date = ? ORDER BY j.route_order, j.created_at`).all(date).map(mapJob);
+}
+
+export function getJob(id) {
+  const job = jobById(id);
+  if (!job) throw httpError(404, "Job not found.");
+  return job;
+}
+
+function jobById(id) {
+  const row = db.prepare(`${JOB_SELECT} WHERE j.id = ?`).get(id);
+  return row ? mapJob(row) : null;
+}
+
+function dumpsterById(id) {
+  const row = db.prepare(`${DUMPSTER_SELECT} WHERE du.id = ?`).get(id);
+  return row ? mapDumpster(row) : null;
+}
+
+function requireTruck(id) {
+  const row = db.prepare("SELECT * FROM trucks WHERE id = ?").get(id);
+  if (!row) throw httpError(400, "That truck is not in the fleet.");
+  return row;
+}
+
+function requireDriver(id) {
+  const row = db.prepare("SELECT * FROM drivers WHERE id = ?").get(id);
+  if (!row) throw httpError(400, "That driver is not on the list.");
+  return row;
+}
+
+function requireSize(id, { allowRetired = false } = {}) {
+  const row = db.prepare("SELECT * FROM sizes WHERE id = ?").get(id);
+  if (!row) throw httpError(400, "Pick a dumpster size.");
+  if (!row.active && !allowRetired) throw httpError(400, `${row.label} is retired. Pick an active size or bring it back.`);
+  return row;
+}
+
+function findDumpsterByNumber(number) {
+  const raw = text(number, 40, { required: true, label: "Can number" }).replace(/^#/, "");
+  const rows = db.prepare("SELECT * FROM dumpsters WHERE lower(number) = lower(?)").all(raw);
+  if (!rows.length) throw httpError(400, `No dumpster numbered ${raw}.`);
+  if (rows.length > 1) throw httpError(409, `More than one can is numbered ${raw}.`);
+  if (rows[0].retired) throw httpError(400, `Can ${rows[0].number} is retired. Pick a can still in the fleet.`);
+  return rows[0];
+}
+
+function requireFacility(id, { allowInactive = false } = {}) {
+  if (!id) return null;
+  const row = db.prepare("SELECT * FROM facilities WHERE id = ?").get(id);
+  if (!row) throw httpError(400, "That disposal facility is not on the list.");
+  if (!row.active && !allowInactive) throw httpError(400, `${row.name} is retired. Pick an active facility.`);
+  return row;
+}
+
+export function createTruck(input) {
+  const name = text(input.name, 40, { required: true, label: "Truck name" });
+  const type = text(input.type, 40, { required: true, label: "Type" });
+  const status = assertEnum(input.status || "available", TRUCK_STATUSES, "Status");
+  const notes = text(input.notes, 2000, { label: "Notes" });
+  const yardId = input.yardId ? requireYard(input.yardId).id : null;
+  const id = randomUUID();
+  try {
+    db.prepare(
+      "INSERT INTO trucks (id, name, type, status, notes, yard_id, sample, updated_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?)",
+    ).run(id, name, type, status, notes, yardId, nowIso());
+  } catch (err) {
+    uniqueOr(err, `A truck named ${name} already exists.`);
+  }
+  changed();
+  return listTrucks().find((t) => t.id === id);
+}
+
+export function updateTruck(id, input) {
+  const existing = db.prepare("SELECT * FROM trucks WHERE id = ?").get(id);
+  if (!existing) throw httpError(404, "Truck not found.");
+  const name = input.name !== undefined ? text(input.name, 40, { required: true, label: "Truck name" }) : existing.name;
+  const type = input.type !== undefined ? text(input.type, 40, { required: true, label: "Type" }) : existing.type;
+  const status = input.status !== undefined ? assertEnum(input.status, TRUCK_STATUSES, "Status") : existing.status;
+  const notes = input.notes !== undefined ? text(input.notes, 2000, { label: "Notes" }) : existing.notes;
+  try {
+    const yardId = input.yardId !== undefined
+      ? (input.yardId ? requireYard(input.yardId, { allowInactive: input.yardId === existing.yard_id }).id : null)
+      : existing.yard_id || null;
+    db.prepare("UPDATE trucks SET name=?, type=?, status=?, notes=?, yard_id=?, updated_at=? WHERE id=?").run(name, type, status, notes, yardId, nowIso(), id);
+    const dateField = (key, column) => {
+      if (input[key] === undefined) return;
+      const value = input[key] ? assertDate(input[key], key) : null;
+      db.prepare(`UPDATE trucks SET ${column} = ? WHERE id = ?`).run(value, id);
+    };
+    dateField("registrationExpires", "registration_expires");
+    dateField("insuranceExpires", "insurance_expires");
+    dateField("inspectionExpires", "inspection_expires");
+    const mileField = (key, column) => {
+      if (input[key] === undefined || input[key] === "") return;
+      const n = Number(input[key]);
+      if (!Number.isInteger(n) || n < 0) throw httpError(400, `${key} must be whole miles.`);
+      db.prepare(`UPDATE trucks SET ${column} = ? WHERE id = ?`).run(n, id);
+    };
+    mileField("oilIntervalMiles", "oil_interval_miles");
+    mileField("serviceIntervalMiles", "service_interval_miles");
+    mileField("lastOilOdometer", "last_oil_odometer");
+    mileField("lastServiceOdometer", "last_service_odometer");
+  } catch (err) {
+    uniqueOr(err, `A truck named ${name} already exists.`);
+  }
+  changed();
+  return listTrucks().find((t) => t.id === id);
+}
+
+export function createDriver(input) {
+  const name = text(input.name, 80, { required: true, label: "Name" });
+  const phone = text(input.phone, 40, { label: "Phone" });
+  const pin = assertPin(input.pin);
+  const active = input.active === false ? 0 : 1;
+  let truckId = null;
+  if (input.truckId) {
+    requireTruck(input.truckId);
+    truckId = input.truckId;
+  }
+  const id = randomUUID();
+  const pinHash = hashSecret(pin);
+  const stamp = nowIso();
+  db.exec("BEGIN");
+  try {
+    db.prepare(
+      "INSERT INTO drivers (id, name, phone, truck_id, active, pin_hash, sample, updated_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?)",
+    ).run(id, name, phone, truckId, active, pinHash, stamp);
+    db.prepare(
+      "INSERT INTO users (id, role, username, name, password_hash, driver_id, created_at) VALUES (?, 'driver', NULL, ?, ?, ?, ?)",
+    ).run(`user-${id}`, name, pinHash, id, stamp);
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+  changed();
+  return listDrivers().find((d) => d.id === id);
+}
+
+export function updateDriver(id, input) {
+  const existing = db.prepare("SELECT * FROM drivers WHERE id = ?").get(id);
+  if (!existing) throw httpError(404, "Driver not found.");
+  const name = input.name !== undefined ? text(input.name, 80, { required: true, label: "Name" }) : existing.name;
+  const phone = input.phone !== undefined ? text(input.phone, 40, { label: "Phone" }) : existing.phone;
+  const active = input.active !== undefined ? (input.active ? 1 : 0) : existing.active;
+  let truckId = existing.truck_id;
+  if (input.truckId !== undefined) {
+    truckId = input.truckId || null;
+    if (truckId) requireTruck(truckId);
+  }
+  let pinHash = existing.pin_hash;
+  if (input.pin) pinHash = hashSecret(assertPin(input.pin));
+  const stamp = nowIso();
+  db.exec("BEGIN");
+  try {
+    db.prepare("UPDATE drivers SET name=?, phone=?, truck_id=?, active=?, pin_hash=?, updated_at=? WHERE id=?").run(
+      name, phone, truckId, active, pinHash, stamp, id,
+    );
+    db.prepare("UPDATE users SET name=?, password_hash=? WHERE driver_id=?").run(name, pinHash, id);
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+  changed();
+  return listDrivers().find((d) => d.id === id);
+}
+
+export function createSize(input) {
+  const yards = Number(input.yards);
+  if (!Number.isInteger(yards) || yards < 1 || yards > 200) throw httpError(400, "Yards must be a whole number from 1 to 200.");
+  const label = text(input.label || `${yards} yard`, 40, { required: true, label: "Label" });
+  const id = randomUUID();
+  try {
+    db.prepare("INSERT INTO sizes (id, yards, label, active, sort_order, updated_at) VALUES (?, ?, ?, 1, ?, ?)").run(
+      id, yards, label, yards, nowIso(),
+    );
+  } catch (err) {
+    uniqueOr(err, `A ${yards} yard size already exists.`);
+  }
+  changed();
+  return listSizes().find((s) => s.id === id);
+}
+
+export function updateSize(id, input) {
+  const existing = db.prepare("SELECT * FROM sizes WHERE id = ?").get(id);
+  if (!existing) throw httpError(404, "Size not found.");
+  const label = input.label !== undefined ? text(input.label, 40, { required: true, label: "Label" }) : existing.label;
+  const active = input.active !== undefined ? (input.active ? 1 : 0) : existing.active;
+  let yards = existing.yards;
+  if (input.yards !== undefined) {
+    yards = Number(input.yards);
+    if (!Number.isInteger(yards) || yards < 1 || yards > 200) throw httpError(400, "Yards must be a whole number from 1 to 200.");
+    const used = db.prepare("SELECT COUNT(*) AS n FROM dumpsters WHERE size_id=?").get(id).n;
+    if (used && yards !== existing.yards) throw httpError(400, "Cans already use this size, so the yardage stays put. Edit the label, or add a new size.");
+  }
+  try {
+    db.prepare("UPDATE sizes SET yards=?, label=?, active=?, sort_order=?, updated_at=? WHERE id=?").run(
+      yards, label, active, yards, nowIso(), id,
+    );
+  } catch (err) {
+    uniqueOr(err, `A ${yards} yard size already exists.`);
+  }
+  changed();
+  return listSizes().find((s) => s.id === id);
+}
+
+async function placeFromFacility(facilityId) {
+  const facility = requireFacility(facilityId, { allowInactive: true });
+  return {
+    facilityId: facility.id,
+    address: facility.address,
+    lat: facility.lat,
+    lng: facility.lng,
+    customerName: "",
+  };
+}
+
+export async function createFacility(input) {
+  const name = text(input.name, 80, { required: true, label: "Name" });
+  const address = text(input.address, 240, { required: true, label: "Address" });
+  const phone = text(input.phone, 40, { label: "Phone" });
+  const hours = text(input.hours, 200, { label: "Hours" });
+  const materials = text(input.materials, 500, { label: "Materials" });
+  const notes = text(input.notes, 2000, { label: "Notes" });
+  const pin = await geocode(address);
+  const id = randomUUID();
+  db.prepare(
+    `INSERT INTO facilities (id, name, address, phone, hours, materials, notes, lat, lng, active, sample, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?)`,
+  ).run(id, name, address, phone, hours, materials, notes, pin?.lat ?? null, pin?.lng ?? null, nowIso());
+  changed();
+  return listFacilities().find((f) => f.id === id);
+}
+
+export async function updateFacility(id, input) {
+  const existing = db.prepare("SELECT * FROM facilities WHERE id = ?").get(id);
+  if (!existing) throw httpError(404, "Facility not found.");
+  const name = input.name !== undefined ? text(input.name, 80, { required: true, label: "Name" }) : existing.name;
+  const address = input.address !== undefined ? text(input.address, 240, { required: true, label: "Address" }) : existing.address;
+  const phone = input.phone !== undefined ? text(input.phone, 40, { label: "Phone" }) : existing.phone;
+  const hours = input.hours !== undefined ? text(input.hours, 200, { label: "Hours" }) : existing.hours;
+  const materials = input.materials !== undefined ? text(input.materials, 500, { label: "Materials" }) : existing.materials;
+  const notes = input.notes !== undefined ? text(input.notes, 2000, { label: "Notes" }) : existing.notes;
+  const active = input.active !== undefined ? (input.active ? 1 : 0) : existing.active;
+  let lat = existing.lat;
+  let lng = existing.lng;
+  if (address !== existing.address) {
+    const pin = await geocode(address);
+    lat = pin?.lat ?? null;
+    lng = pin?.lng ?? null;
+  }
+  db.prepare(
+    `UPDATE facilities SET name=?, address=?, phone=?, hours=?, materials=?, notes=?, lat=?, lng=?, active=?, updated_at=? WHERE id=?`,
+  ).run(name, address, phone, hours, materials, notes, lat, lng, active, nowIso(), id);
+  changed();
+  return listFacilities().find((f) => f.id === id);
+}
+
+export async function createDumpster(input) {
+  const number = text(input.number, 20, { required: true, label: "Number" }).replace(/^#/, "");
+  const size = requireSize(input.sizeId);
+  const status = assertEnum(input.status || "in_yard", DUMPSTER_STATUSES, "Status");
+  const saved = await dumpsterLocation(status, input, null);
+  const id = randomUUID();
+  try {
+    db.prepare(
+      `INSERT INTO dumpsters (
+        id, number, size_id, status, customer_name, address, lat, lng, facility_id, location_since, notes, yard_id, sample, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+    ).run(
+      id, number, size.id, status, saved.customerName, saved.address, saved.lat, saved.lng,
+      saved.facilityId, saved.locationSince, saved.notes, saved.yardId, nowIso(),
+    );
+  } catch (err) {
+    uniqueOr(err, `Dumpster ${number} is already in the fleet.`);
+  }
+  changed();
+  return dumpsterById(id);
+}
+
+export async function updateDumpster(id, input) {
+  const existing = db.prepare("SELECT * FROM dumpsters WHERE id = ?").get(id);
+  if (!existing) throw httpError(404, "Dumpster not found.");
+  const number = input.number !== undefined ? text(input.number, 20, { required: true, label: "Number" }).replace(/^#/, "") : existing.number;
+  let sizeId = existing.size_id;
+  if (input.sizeId !== undefined) sizeId = requireSize(input.sizeId, { allowRetired: input.sizeId === existing.size_id }).id;
+  const status = input.status !== undefined ? assertEnum(input.status, DUMPSTER_STATUSES, "Status") : existing.status;
+  const saved = await dumpsterLocation(status, { ...existingToInput(existing), ...input }, existing);
+  try {
+    db.prepare(
+      `UPDATE dumpsters SET number=?, size_id=?, status=?, customer_name=?, address=?, lat=?, lng=?, facility_id=?, location_since=?, notes=?, yard_id=?, updated_at=? WHERE id=?`,
+    ).run(
+      number, sizeId, status, saved.customerName, saved.address, saved.lat, saved.lng,
+      saved.facilityId, saved.locationSince, saved.notes, saved.yardId, nowIso(), id,
+    );
+    if (input.droppedAt !== undefined) {
+      let droppedAt = null;
+      if (input.droppedAt) {
+        const parsed = new Date(input.droppedAt);
+        if (Number.isNaN(parsed.getTime())) throw httpError(400, "Drop time isn't a real date.");
+        droppedAt = parsed.toISOString();
+      }
+      const since = droppedAt ? companyDate(droppedAt) : saved.locationSince;
+      const started = input.rentalStartedAt ? new Date(input.rentalStartedAt).toISOString() : existing.rental_started_at;
+      db.prepare("UPDATE dumpsters SET dropped_at=?, rental_started_at=?, location_since=? WHERE id=?").run(droppedAt, started, since, id);
+    }
+  } catch (err) {
+    uniqueOr(err, `Dumpster ${number} is already in the fleet.`);
+  }
+  changed();
+  return dumpsterById(id);
+}
+
+export function setDumpsterRetired(id, retired) {
+  const existing = db.prepare("SELECT id FROM dumpsters WHERE id = ?").get(id);
+  if (!existing) throw httpError(404, "Dumpster not found.");
+  db.prepare("UPDATE dumpsters SET retired = ?, updated_at = ? WHERE id = ?").run(retired ? 1 : 0, nowIso(), id);
+  changed();
+  return dumpsterById(id);
+}
+
+export function deleteDumpster(id) {
+  const existing = db.prepare("SELECT id, number FROM dumpsters WHERE id = ?").get(id);
+  if (!existing) throw httpError(404, "Dumpster not found.");
+  const stamp = nowIso();
+  db.exec("BEGIN");
+  try {
+    db.prepare("UPDATE jobs SET dumpster_id = NULL, updated_at = ? WHERE dumpster_id = ?").run(stamp, id);
+    db.prepare("UPDATE dump_trips SET dumpster_id = NULL WHERE dumpster_id = ?").run(id);
+    db.prepare("UPDATE attachments SET dumpster_id = NULL WHERE dumpster_id = ?").run(id);
+    db.prepare("DELETE FROM dumpsters WHERE id = ?").run(id);
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+  changed();
+  return { ok: true, number: existing.number };
+}
+
+export function renameDumpsters(changes) {
+  if (!Array.isArray(changes) || !changes.length) throw httpError(400, "Nothing to rename.");
+  const all = db.prepare("SELECT id, number FROM dumpsters").all();
+  const next = new Map(all.map((row) => [row.id, row.number]));
+  for (const change of changes) {
+    if (!next.has(change.id)) throw httpError(400, "One of those cans is not in the fleet.");
+    next.set(change.id, text(change.number, 40, { required: true, label: "Can number" }).replace(/^#/, ""));
+  }
+  const values = [...next.values()].map((number) => number.toLowerCase());
+  const duplicate = values.find((number, index) => values.indexOf(number) !== index);
+  if (duplicate) throw httpError(409, `Number ${duplicate} would be used more than once.`);
+  const stamp = nowIso();
+  db.exec("BEGIN");
+  try {
+    for (const id of next.keys()) {
+      db.prepare("UPDATE dumpsters SET number = ?, updated_at = ? WHERE id = ?").run(`~${id}`, stamp, id);
+    }
+    for (const [id, number] of next) {
+      db.prepare("UPDATE dumpsters SET number = ?, updated_at = ? WHERE id = ?").run(number, stamp, id);
+    }
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    if (String(err.message).includes("UNIQUE")) throw httpError(409, "Those can numbers collide.");
+    throw err;
+  }
+  changed();
+  return listDumpsters();
+}
+
+function existingToInput(existing) {
+  return {
+    customerName: existing.customer_name,
+    address: existing.address,
+    facilityId: existing.facility_id,
+    locationSince: existing.location_since,
+    notes: existing.notes,
+    lat: existing.lat,
+    lng: existing.lng,
+    yardId: existing.yard_id || null,
+  };
+}
+
+async function dumpsterLocation(status, input, existing) {
+  const notes = input.notes !== undefined ? text(input.notes, 2000, { label: "Notes" }) : existing?.notes || "";
+  let customerName = input.customerName !== undefined ? text(input.customerName, 120, { label: "Customer" }) : existing?.customer_name || "";
+  let address = input.address !== undefined ? text(input.address, 240, { label: "Address" }) : existing?.address || "";
+  let facilityId = input.facilityId !== undefined ? input.facilityId || null : existing?.facility_id || null;
+  let lat = input.lat !== undefined ? input.lat : existing?.lat ?? null;
+  let lng = input.lng !== undefined ? input.lng : existing?.lng ?? null;
+  let yardId = null;
+  if (status === "in_yard" || status === "needs_repair") {
+    facilityId = null;
+    customerName = "";
+    const wanted = input.yardId || null;
+    const yard = wanted
+      ? requireYard(wanted, { allowInactive: wanted === existing?.yard_id })
+      : requireYard(defaultYard()?.id || "");
+    yardId = yard.id;
+    address = yard.address;
+    lat = yard.lat;
+    lng = yard.lng;
+  }
+  if (status === "at_dump") {
+    if (!facilityId) throw httpError(400, "Pick the disposal facility this can is at.");
+    const placed = await placeFromFacility(facilityId);
+    facilityId = placed.facilityId;
+    address = placed.address;
+    lat = placed.lat;
+    lng = placed.lng;
+    customerName = "";
+  }
+  if (status === "on_site") {
+    facilityId = null;
+    if (!customerName) throw httpError(400, "Who has this dumpster? Add the customer name.");
+    if (!address) throw httpError(400, "An address is required when a can is on site.");
+  }
+  const moved = !existing
+    || existing.status !== status
+    || existing.address !== address
+    || (existing.yard_id || null) !== yardId
+    || (existing.facility_id || null) !== facilityId;
+  let locationSince = existing?.location_since || companyToday();
+  if (input.locationSince) locationSince = assertDate(input.locationSince, "On site since");
+  else if (moved) locationSince = companyToday();
+  if ((status === "on_site" || (status !== "in_yard" && status !== "needs_repair" && status !== "at_dump")) && address && address !== existing?.address) {
+    const pin = await geocode(address);
+    if (pin) {
+      lat = pin.lat;
+      lng = pin.lng;
+    }
+  }
+  if (status === "on_site" && address !== existing?.address) {
+    const pin = await geocode(address);
+    if (pin) {
+      lat = pin.lat;
+      lng = pin.lng;
+    }
+  }
+  return { customerName, address, lat, lng, facilityId, locationSince, notes, yardId };
+}
+
+function nextRouteOrder(date, driverId) {
+  const row = db.prepare(
+    "SELECT COALESCE(MAX(route_order), -1) AS m FROM jobs WHERE scheduled_date = ? AND ifnull(driver_id, '') = ?",
+  ).get(date, driverId || "");
+  return row.m + 1;
+}
+
+export async function createJob(input) {
+  const fields = await jobFields(input, null);
+  const id = randomUUID();
+  const stamp = nowIso();
+  db.prepare(
+    `INSERT INTO jobs (
+      id, customer_name, customer_phone, address, lat, lng, job_type, size_id, scheduled_date, notes, driver_notes,
+      driver_id, truck_id, dumpster_id, facility_id, status, route_order, effect_applied, completed_at, sample, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, 'scheduled', ?, 0, NULL, 0, ?, ?)`,
+  ).run(
+    id, fields.customerName, fields.customerPhone, fields.address, fields.lat, fields.lng, fields.jobType, fields.sizeId,
+    fields.scheduledDate, fields.notes, fields.driverId, fields.truckId, fields.dumpsterId, fields.facilityId,
+    nextRouteOrder(fields.scheduledDate, fields.driverId), stamp, stamp,
+  );
+  const warning = availabilityWarning(fields);
+  db.prepare("UPDATE jobs SET request_token = ?, customer_id = ? WHERE id = ?").run(randomBytes(9).toString("hex"), fields.customerId, id);
+  db.prepare("UPDATE jobs SET return_yard_id = ? WHERE id = ?").run(fields.returnYardId, id);
+  changed();
+  return { job: jobById(id), effect: null, warning };
+}
+
+export async function updateJob(id, input, user) {
+  const existing = db.prepare("SELECT * FROM jobs WHERE id = ?").get(id);
+  if (!existing) throw httpError(404, "Job not found.");
+  if (user.role === "driver") {
+    if (existing.driver_id !== user.driverId) throw httpError(403, "That stop is on someone else's route.");
+    const allowed = new Set(["status", "driverNotes", "facilityId", "dumpsterNumber", "emptyDumpsterNumber", "proof"]);
+    for (const key of Object.keys(input)) {
+      if (!allowed.has(key)) throw httpError(403, "Drivers can update the stop status, notes, cans, dump facility, and proof photo.");
+    }
+    if (input.status && !["scheduled", "en_route", "done"].includes(input.status)) {
+      throw httpError(400, "Drivers can mark a stop scheduled, en route, or done.");
+    }
+  }
+  const merged = {
+    customerName: input.customerName !== undefined ? input.customerName : existing.customer_name,
+    customerPhone: input.customerPhone !== undefined ? input.customerPhone : existing.customer_phone,
+    address: input.address !== undefined ? input.address : existing.address,
+    jobType: input.jobType !== undefined ? input.jobType : existing.job_type,
+    sizeId: input.sizeId !== undefined ? input.sizeId : existing.size_id,
+    scheduledDate: input.scheduledDate !== undefined ? input.scheduledDate : existing.scheduled_date,
+    notes: input.notes !== undefined ? input.notes : existing.notes,
+    driverNotes: input.driverNotes !== undefined ? input.driverNotes : existing.driver_notes,
+    driverId: input.driverId !== undefined ? input.driverId || null : existing.driver_id,
+    truckId: input.truckId !== undefined ? input.truckId || null : existing.truck_id,
+    dumpsterId: input.dumpsterId !== undefined ? input.dumpsterId || null : existing.dumpster_id,
+    emptyDumpsterId: input.emptyDumpsterId !== undefined ? input.emptyDumpsterId || null : existing.empty_dumpster_id,
+    facilityId: input.facilityId !== undefined ? input.facilityId || null : existing.facility_id,
+    hourlyRate: input.hourlyRate !== undefined ? input.hourlyRate : existing.hourly_rate,
+    customerId: input.customerId !== undefined ? input.customerId || null : existing.customer_id,
+    returnYardId: input.returnYardId !== undefined ? input.returnYardId || null : existing.return_yard_id,
+    status: input.status !== undefined ? input.status : existing.status,
+  };
+  if (user.role === "driver") {
+    merged.customerName = existing.customer_name;
+    merged.customerPhone = existing.customer_phone;
+    merged.address = existing.address;
+    merged.jobType = existing.job_type;
+    merged.sizeId = existing.size_id;
+    merged.scheduledDate = existing.scheduled_date;
+    merged.notes = existing.notes;
+    merged.driverId = existing.driver_id;
+    merged.truckId = existing.truck_id;
+    merged.dumpsterId = existing.dumpster_id;
+    merged.emptyDumpsterId = existing.empty_dumpster_id;
+  }
+  if (input.dumpsterNumber) {
+    const can = findDumpsterByNumber(input.dumpsterNumber);
+    if (merged.jobType !== "swap" && merged.sizeId && can.size_id !== merged.sizeId) {
+      const size = db.prepare("SELECT label FROM sizes WHERE id = ?").get(can.size_id);
+      throw httpError(400, `Can ${can.number} is a ${size?.label || "different size"}. This stop needs a different can.`);
+    }
+    merged.dumpsterId = can.id;
+  }
+  if (input.emptyDumpsterNumber) {
+    const empty = findDumpsterByNumber(input.emptyDumpsterNumber);
+    if (merged.sizeId && empty.size_id !== merged.sizeId) {
+      throw httpError(400, `Empty can ${empty.number} is not the size this swap is leaving.`);
+    }
+    if (empty.id === merged.dumpsterId) throw httpError(400, "The empty can has to be a different number than the full one.");
+    merged.emptyDumpsterId = empty.id;
+  }
+  if (input.driverId !== undefined && input.truckId === undefined && user.role === "admin") {
+    merged.truckId = merged.driverId
+      ? db.prepare("SELECT truck_id FROM drivers WHERE id = ?").get(merged.driverId)?.truck_id || null
+      : null;
+  }
+  const fields = await jobFields(merged, existing);
+  const nextStatus = assertEnum(merged.status, JOB_STATUSES, "Status");
+  if (user.role === "driver") {
+    assertDriverPretripUnlocked(user, existing.truck_id || fields.truckId);
+  }
+  if (user.role === "driver" && (nextStatus === "en_route" || nextStatus === "done") && nextStatus !== existing.status) {
+    assertDriverMayMarkStop(user.driverId, fields.truckId, fields.scheduledDate);
+  }
+  let effectApplied = existing.effect_applied ? 1 : 0;
+  let completedAt = existing.completed_at;
+  let effect = null;
+  const becomingDone = nextStatus === "done" && !effectApplied;
+  if (becomingDone && user.role === "driver" && merged.jobType !== "hourly" && !input.dumpsterNumber) {
+    throw httpError(400, "Confirm the can number before marking this stop done.");
+  }
+  if (becomingDone && user.role === "driver" && merged.jobType === "swap" && !input.emptyDumpsterNumber) {
+    throw httpError(400, "Confirm the empty can number you are leaving.");
+  }
+  if (input.proof) saveProof(id, input.proof, user);
+  if (becomingDone && user.role === "driver" && merged.jobType !== "hourly") {
+    const photos = db.prepare("SELECT COUNT(*) AS n FROM attachments WHERE job_id = ? AND kind = 'photo'").get(id).n;
+    if (!photos) throw httpError(400, "Take a proof photo before completing this stop.");
+  }
+  if (becomingDone && merged.jobType === "hourly") closeOpenSegment(id, nowIso());
+  if (becomingDone) {
+    effect = planEffect(fields);
+    effectApplied = 1;
+    completedAt = nowIso();
+  } else if (nextStatus !== "done") {
+    effectApplied = 0;
+    completedAt = null;
+  }
+  const driverChanged = (existing.driver_id || null) !== fields.driverId;
+  const routeOrder = driverChanged ? nextRouteOrder(fields.scheduledDate, fields.driverId) : existing.route_order;
+  db.exec("BEGIN");
+  try {
+    db.prepare(
+      `UPDATE jobs SET
+        customer_name=?, customer_phone=?, address=?, lat=?, lng=?, job_type=?, size_id=?, scheduled_date=?,
+        notes=?, driver_notes=?, driver_id=?, truck_id=?, dumpster_id=?, empty_dumpster_id=?, facility_id=?,
+        hourly_rate=?, customer_id=?, return_yard_id=?, status=?, route_order=?, effect_applied=?, completed_at=?, updated_at=?
+      WHERE id=?`,
+    ).run(
+      fields.customerName, fields.customerPhone, fields.address, fields.lat, fields.lng, fields.jobType, fields.sizeId,
+      fields.scheduledDate, fields.notes, fields.driverNotes, fields.driverId, fields.truckId, fields.dumpsterId,
+      fields.emptyDumpsterId, fields.facilityId, fields.hourlyRate, fields.customerId, fields.returnYardId, nextStatus, routeOrder, effectApplied, completedAt, nowIso(), id,
+    );
+    if (becomingDone && fields.jobType !== "hourly") {
+      recordDaysOnSite(id, fields, completedAt);
+      applyEffect(fields);
+    }
+    if (nextStatus !== "done" && existing.status === "done") db.prepare("UPDATE jobs SET pickup_days_on_site = NULL WHERE id = ?").run(id);
+    if (becomingDone && user.role === "driver" && DUMP_JOB_TYPES.has(fields.jobType)) {
+      recordDumpNotification({
+        jobId: id,
+        dumpsterId: fields.dumpsterId,
+        facilityId: fields.facilityId,
+        driverId: fields.driverId || user.driverId || null,
+      });
+    }
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+  changed();
+  return { job: jobById(id), effect };
+}
+
+function assertDriverMayMarkStop(driverId, truckId, date) {
+  if (!truckId) {
+    throw httpError(400, "Pre-trip missing: this stop has no truck. Assign the truck you are driving, then complete that truck's pre-trip.");
+  }
+  const truck = requireTruck(truckId);
+  const state = inspectionStatus(driverId, truckId, date);
+  if (state.status === "missing") {
+    throw httpError(400, `Pre-trip missing for ${truck.name}. Complete it before you start or mark stops on that truck.`);
+  }
+  if (state.status === "failed") {
+    throw httpError(400, `${truck.name} has an out-of-service defect (${state.failedLabels.join(", ")}). It must be certified repaired before you start or mark stops.`);
+  }
+}
+
+function failedLabels(inspectionId) {
+  return db.prepare(
+    `SELECT COALESCE(r.item_label, c.label) AS label FROM inspection_results r
+     JOIN checklist_items c ON c.id = r.item_id
+     WHERE r.inspection_id = ? AND r.result = 'fail'
+     ORDER BY c.sort_order, c.label`,
+  ).all(inspectionId).map((r) => r.label);
+}
+
+async function jobFields(input, existing) {
+  const customerName = text(input.customerName, 120, { required: true, label: "Customer" });
+  const customerPhone = text(input.customerPhone, 40, { label: "Phone" });
+  const address = text(input.address, 240, { required: true, label: "Address" });
+  const jobType = assertEnum(input.jobType, JOB_TYPES, "Job type");
+  const scheduledDate = assertDate(input.scheduledDate, "Scheduled date");
+  const notes = text(input.notes, 2000, { label: "Notes" });
+  const driverNotes = text(input.driverNotes, 2000, { label: "Driver notes" });
+  let sizeId = input.sizeId || null;
+  if (jobType === "hourly") sizeId = null;
+  else if (!sizeId) throw httpError(400, "Pick a dumpster size.");
+  else requireSize(sizeId, { allowRetired: existing?.size_id === sizeId });
+  let driverId = input.driverId || null;
+  let truckId = input.truckId || null;
+  if (driverId) requireDriver(driverId);
+  if (truckId) requireTruck(truckId);
+  let dumpsterId = jobType === "hourly" ? null : input.dumpsterId || null;
+  let emptyDumpsterId = jobType === "swap" ? input.emptyDumpsterId || null : null;
+  for (const canId of [dumpsterId, emptyDumpsterId]) {
+    if (!canId) continue;
+    const can = db.prepare("SELECT * FROM dumpsters WHERE id = ?").get(canId);
+    if (!can) throw httpError(400, "That dumpster is not in the fleet.");
+    if (can.retired && existing?.dumpster_id !== can.id && existing?.empty_dumpster_id !== can.id) {
+      throw httpError(400, `Can ${can.number} is retired.`);
+    }
+  }
+  if (emptyDumpsterId && dumpsterId && emptyDumpsterId === dumpsterId) {
+    throw httpError(400, "The empty can has to be a different number than the full one.");
+  }
+  let facilityId = input.facilityId || null;
+  if (jobType === "dropoff") facilityId = null;
+  let customerId = input.customerId || null;
+  if (customerId && !db.prepare("SELECT id FROM customers WHERE id = ?").get(customerId)) {
+    throw httpError(400, "That customer is not on the list.");
+  }
+  let returnYardId = ["swap", "straight_pickup"].includes(jobType) ? input.returnYardId || null : null;
+  if (returnYardId) returnYardId = requireYard(returnYardId, { allowInactive: existing?.return_yard_id === returnYardId }).id;
+  let hourlyRate = null;
+  if (jobType === "hourly" && input.hourlyRate != null && input.hourlyRate !== "") {
+    hourlyRate = optionalNumber(input.hourlyRate, "Hourly rate");
+  }
+  if (facilityId) requireFacility(facilityId, { allowInactive: existing?.facility_id === facilityId });
+  let lat = existing?.lat ?? null;
+  let lng = existing?.lng ?? null;
+  if (!existing || existing.address !== address) {
+    const pin = await geocode(address);
+    lat = pin?.lat ?? null;
+    lng = pin?.lng ?? null;
+  }
+  return {
+    customerName, customerPhone, address, lat, lng, jobType, sizeId, scheduledDate, notes, driverNotes,
+    driverId, truckId, dumpsterId, emptyDumpsterId, facilityId, hourlyRate,
+    customerId: input.customerId || null,
+    returnYardId,
+  };
+}
+
+const DUMPS = new Set(["swap", "pickup_return", "straight_pickup"]);
+
+function planEffect(fields) {
+  if (fields.jobType === "hourly") return "Hourly stop closed. No can to move.";
+  if (!fields.dumpsterId) throw httpError(400, "Assign a dumpster before completing this stop.");
+  const can = db.prepare("SELECT number FROM dumpsters WHERE id = ?").get(fields.dumpsterId);
+  if (!can) throw httpError(400, "That dumpster is no longer in the fleet.");
+  if (DUMPS.has(fields.jobType) && !fields.facilityId) throw httpError(400, "Pick the disposal facility before completing this stop.");
+  if (fields.jobType === "swap" && !fields.emptyDumpsterId) throw httpError(400, "Choose the empty can this swap leaves behind.");
+  if (fields.jobType === "dropoff") return `Can ${can.number} is now on site at ${fields.address}.`;
+  const yardLabel = () => {
+    const y = resolveReturnYard(fields.returnYardId, fields.truckId);
+    return listYards().filter((item) => item.active).length > 1 ? y.name : "the yard";
+  };
+  if (fields.jobType === "straight_pickup") return `Can ${can.number} was dumped and is back in ${yardLabel()}.`;
+  if (fields.jobType === "pickup_return") return `Can ${can.number} was dumped and returned. Days on site start over. The original drop time stays.`;
+  const empty = db.prepare("SELECT number FROM dumpsters WHERE id = ?").get(fields.emptyDumpsterId);
+  return `Can ${can.number} is back in ${yardLabel()}. Empty can ${empty.number} is on site.`;
+}
+
+function placeOnSite(canId, fields, stamp, today, keepStart) {
+  const existing = db.prepare("SELECT rental_started_at, dropped_at FROM dumpsters WHERE id = ?").get(canId);
+  const started = keepStart ? (existing?.rental_started_at || existing?.dropped_at || stamp) : stamp;
+  db.prepare(
+    `UPDATE dumpsters SET status='on_site', yard_id=NULL, customer_name=?, address=?, lat=?, lng=?, facility_id=NULL,
+      location_since=?, dropped_at=?, rental_started_at=?, updated_at=? WHERE id=?`,
+  ).run(fields.customerName, fields.address, fields.lat, fields.lng, today, stamp, started, stamp, canId);
+}
+
+function returnToYard(canId, stamp, today, yard) {
+  db.prepare(
+    `UPDATE dumpsters SET status='in_yard', yard_id=?, customer_name='', address=?, lat=?, lng=?, facility_id=NULL,
+      location_since=?, dropped_at=NULL, rental_started_at=NULL, updated_at=? WHERE id=?`,
+  ).run(yard.id, yard.address, yard.lat, yard.lng, today, stamp, canId);
+}
+
+// The pickup clears the can's drop date, so keep how long it sat on site on the job itself (for the monthly report).
+function recordDaysOnSite(jobId, fields, completedAt) {
+  if (!["swap", "pickup_return", "straight_pickup"].includes(fields.jobType) || !fields.dumpsterId) return;
+  const can = db.prepare("SELECT rental_started_at, dropped_at FROM dumpsters WHERE id = ?").get(fields.dumpsterId);
+  const start = can?.rental_started_at || can?.dropped_at;
+  if (!start) return;
+  const days = Math.max(0, daysBetween(companyDate(start), companyDate(completedAt)));
+  db.prepare("UPDATE jobs SET pickup_days_on_site = ? WHERE id = ?").run(days, jobId);
+}
+
+function applyEffect(fields) {
+  const today = companyToday();
+  const stamp = nowIso();
+  if (fields.jobType === "dropoff") {
+    placeOnSite(fields.dumpsterId, fields, stamp, today, false);
+    return;
+  }
+  if (fields.jobType === "pickup_return") {
+    placeOnSite(fields.dumpsterId, fields, stamp, today, true);
+    return;
+  }
+  if (fields.jobType === "straight_pickup") {
+    returnToYard(fields.dumpsterId, stamp, today, resolveReturnYard(fields.returnYardId, fields.truckId));
+    return;
+  }
+  if (fields.jobType === "swap") {
+    returnToYard(fields.dumpsterId, stamp, today, resolveReturnYard(fields.returnYardId, fields.truckId));
+    placeOnSite(fields.emptyDumpsterId, fields, stamp, today, false);
+  }
+}
+
+function saveProof(jobId, proof, user) {
+  if (!proof?.file) throw httpError(400, "The proof photo was empty.");
+  const saved = saveDataUrl(proof.file, "proof");
+  const takenAt = proof.takenAt && !Number.isNaN(Date.parse(proof.takenAt)) ? new Date(proof.takenAt).toISOString() : nowIso();
+  const lat = proof.lat == null || proof.lat === "" ? null : Number(proof.lat);
+  const lng = proof.lng == null || proof.lng === "" ? null : Number(proof.lng);
+  db.prepare(
+    `INSERT INTO attachments (
+      id, kind, job_id, dumpster_id, inspection_id, dump_trip_id, caption, photo_label,
+      ticket_number, facility_id, gross_lb, tare_lb, net_lb, ticket_fee, filename, mime, byte_size,
+      created_by, sample, created_at, taken_at, gps_lat, gps_lng
+    ) VALUES (?, 'photo', ?, NULL, NULL, NULL, ?, 'after', '', NULL, NULL, NULL, NULL, NULL, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+  ).run(
+    randomUUID(), jobId, "Proof photo", saved.filename, saved.mime, saved.byteSize, user.id, nowIso(),
+    takenAt, Number.isFinite(lat) ? lat : null, Number.isFinite(lng) ? lng : null,
+  );
+}
+
+export function reorderJobs(date, columns) {
+  assertDate(date, "Date");
+  if (!Array.isArray(columns)) throw httpError(400, "Columns are required.");
+  const all = db.prepare("SELECT id, truck_id, driver_id FROM jobs WHERE scheduled_date = ?").all(date);
+  const byId = new Map(all.map((j) => [j.id, j]));
+  const seen = new Set();
+  db.exec("BEGIN");
+  try {
+    for (const column of columns) {
+      const driverId = column.driverId || null;
+      if (driverId) requireDriver(driverId);
+      const ids = column.jobIds || [];
+      ids.forEach((jobId, index) => {
+        const job = byId.get(jobId);
+        if (!job) throw httpError(400, "A job on the board is not on this date.");
+        if (seen.has(jobId)) throw httpError(400, "A job was listed twice.");
+        seen.add(jobId);
+        let truckId = job.truck_id;
+        if ((job.driver_id || null) !== driverId) {
+          truckId = driverId ? db.prepare("SELECT truck_id FROM drivers WHERE id = ?").get(driverId)?.truck_id || null : null;
+        }
+        db.prepare("UPDATE jobs SET driver_id=?, truck_id=?, route_order=?, updated_at=? WHERE id=?").run(
+          driverId, truckId, index, nowIso(), jobId,
+        );
+      });
+    }
+    if (seen.size !== all.length) throw httpError(400, "Refresh the board and try that move again.");
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+  changed();
+  return { ok: true };
+}
+
+export function createDumpTrip(input, user) {
+  const tripDate = assertDate(input.tripDate || companyToday(), "Trip date");
+  const facility = requireFacility(input.facilityId);
+  let dumpsterId = input.dumpsterId || null;
+  let jobId = input.jobId || null;
+  if (dumpsterId && !db.prepare("SELECT id FROM dumpsters WHERE id = ?").get(dumpsterId)) {
+    throw httpError(400, "That dumpster is not in the fleet.");
+  }
+  if (jobId) {
+    const job = db.prepare("SELECT * FROM jobs WHERE id = ?").get(jobId);
+    if (!job) throw httpError(400, "That job was not found.");
+    if (user.role === "driver" && job.driver_id !== user.driverId) throw httpError(403, "That stop is on someone else's route.");
+  }
+  const tonnage = optionalNumber(input.tonnage, "Tonnage");
+  const notes = text(input.notes, 2000, { label: "Notes" });
+  const placeCan = input.placeCan !== false && !!dumpsterId;
+  const id = randomUUID();
+  db.exec("BEGIN");
+  try {
+    db.prepare(
+      `INSERT INTO dump_trips (id, trip_date, facility_id, dumpster_id, job_id, tonnage, notes, created_by, sample, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+    ).run(id, tripDate, facility.id, dumpsterId, jobId, tonnage, notes, user.id, nowIso());
+    if (placeCan) {
+      db.prepare(
+        `UPDATE dumpsters SET status='at_dump', yard_id=NULL, customer_name='', address=?, lat=?, lng=?, facility_id=?, location_since=?, updated_at=? WHERE id=?`,
+      ).run(facility.address, facility.lat, facility.lng, facility.id, tripDate, nowIso(), dumpsterId);
+    }
+    if (user.role === "driver") {
+      recordDumpNotification({ jobId, dumpTripId: id, dumpsterId, facilityId: facility.id, driverId: user.driverId, tons: tonnage });
+    }
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+  changed();
+  return dumpTripById(id);
+}
+
+function mapTrip(r) {
+  return {
+    id: r.id,
+    tripDate: r.trip_date,
+    facilityId: r.facility_id,
+    facilityName: r.facility_name,
+    facilityAddress: r.facility_address,
+    dumpsterId: r.dumpster_id,
+    dumpsterNumber: r.dumpster_number || null,
+    jobId: r.job_id,
+    customerName: r.customer_name || null,
+    tonnage: r.tonnage,
+    notes: r.notes,
+    sample: !!r.sample,
+    createdAt: r.created_at,
+  };
+}
+
+const TRIP_SELECT = `
+SELECT t.*, f.name AS facility_name, f.address AS facility_address,
+  du.number AS dumpster_number, j.customer_name
+FROM dump_trips t
+JOIN facilities f ON f.id = t.facility_id
+LEFT JOIN dumpsters du ON du.id = t.dumpster_id
+LEFT JOIN jobs j ON j.id = t.job_id
+`;
+
+export function listDumpTrips() {
+  return db.prepare(`${TRIP_SELECT} ORDER BY t.trip_date DESC, t.created_at DESC LIMIT 100`).all().map(mapTrip);
+}
+
+function dumpTripById(id) {
+  const row = db.prepare(`${TRIP_SELECT} WHERE t.id = ?`).get(id);
+  if (!row) return null;
+  return { ...mapTrip(row), attachments: listAttachments({ dumpTripId: id }) };
+}
+
+export function getDumpTrip(id) {
+  const trip = dumpTripById(id);
+  if (!trip) throw httpError(404, "Dump trip not found.");
+  return trip;
+}
+
+// ---------- DVIR checklist (sections + items) ----------
+const CHECKLIST_SELECT = `
+SELECT i.*, s.name AS section_name, s.sort_order AS section_order, s.active AS section_active
+FROM checklist_items i LEFT JOIN checklist_sections s ON s.id = i.section_id
+`;
+const CHECKLIST_ORDER = "ORDER BY COALESCE(s.sort_order, 9999), i.sort_order, i.label";
+
+function mapChecklistItem(r) {
+  return {
+    id: r.id,
+    label: r.label,
+    details: r.details,
+    sortOrder: r.sort_order,
+    active: !!r.active && r.section_active !== 0,
+    itemActive: !!r.active,
+    sectionId: r.section_id || null,
+    sectionName: r.section_name || "Other items",
+    unsafeIfFailed: !!r.unsafe_if_failed,
+    regRef: r.reg_ref || "",
+  };
+}
+
+export function listChecklist() {
+  return db.prepare(`${CHECKLIST_SELECT} ${CHECKLIST_ORDER}`).all().map(mapChecklistItem);
+}
+
+export function listChecklistSections() {
+  return db.prepare("SELECT * FROM checklist_sections ORDER BY sort_order, name").all().map((r) => ({
+    id: r.id,
+    name: r.name,
+    sortOrder: r.sort_order,
+    active: !!r.active,
+  }));
+}
+
+function requireSection(id) {
+  const row = db.prepare("SELECT * FROM checklist_sections WHERE id = ?").get(id);
+  if (!row) throw httpError(400, "That checklist section does not exist.");
+  return row;
+}
+
+export function createChecklistSection(input) {
+  const name = text(input.name, 80, { required: true, label: "Section name" });
+  const max = db.prepare("SELECT COALESCE(MAX(sort_order), 0) AS m FROM checklist_sections WHERE id != 'sec-other'").get().m;
+  const id = randomUUID();
+  db.prepare("INSERT INTO checklist_sections (id, name, sort_order, active, updated_at) VALUES (?, ?, ?, 1, ?)").run(id, name, max + 10, nowIso());
+  changed();
+  return listChecklistSections().find((s) => s.id === id);
+}
+
+export function updateChecklistSection(id, input) {
+  const existing = requireSection(id);
+  const name = input.name !== undefined ? text(input.name, 80, { required: true, label: "Section name" }) : existing.name;
+  const active = input.active !== undefined ? (input.active ? 1 : 0) : existing.active;
+  db.prepare("UPDATE checklist_sections SET name=?, active=?, updated_at=? WHERE id=?").run(name, active, nowIso(), id);
+  changed();
+  return listChecklistSections().find((s) => s.id === id);
+}
+
+export function reorderChecklistSections(ids) {
+  if (!Array.isArray(ids)) throw httpError(400, "Send the section order.");
+  db.exec("BEGIN");
+  try {
+    ids.forEach((id, index) => {
+      db.prepare("UPDATE checklist_sections SET sort_order=?, updated_at=? WHERE id=?").run((index + 1) * 10, nowIso(), id);
+    });
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+  changed();
+  return listChecklistSections();
+}
+
+export function createChecklistItem(input) {
+  const label = text(input.label, 120, { required: true, label: "Item" });
+  const details = text(input.details, 300, { label: "Details" });
+  const sectionId = input.sectionId ? requireSection(input.sectionId).id : (db.prepare("SELECT id FROM checklist_sections ORDER BY sort_order LIMIT 1").get()?.id || null);
+  const max = db.prepare("SELECT COALESCE(MAX(sort_order), 0) AS m FROM checklist_items").get().m;
+  const id = randomUUID();
+  db.prepare(
+    "INSERT INTO checklist_items (id, label, details, sort_order, active, updated_at, section_id, unsafe_if_failed, reg_ref) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)",
+  ).run(id, label, details, max + 10, nowIso(), sectionId, input.unsafeIfFailed ? 1 : 0, text(input.regRef, 60, { label: "Reference" }));
+  changed();
+  return listChecklist().find((item) => item.id === id);
+}
+
+export function updateChecklistItem(id, input) {
+  const existing = db.prepare("SELECT * FROM checklist_items WHERE id = ?").get(id);
+  if (!existing) throw httpError(404, "Checklist item not found.");
+  const label = input.label !== undefined ? text(input.label, 120, { required: true, label: "Item" }) : existing.label;
+  const details = input.details !== undefined ? text(input.details, 300, { label: "Details" }) : existing.details;
+  const active = input.active !== undefined ? (input.active ? 1 : 0) : existing.active;
+  const sortOrder = input.sortOrder !== undefined ? Number(input.sortOrder) : existing.sort_order;
+  const sectionId = input.sectionId !== undefined ? requireSection(input.sectionId).id : existing.section_id;
+  const unsafe = input.unsafeIfFailed !== undefined ? (input.unsafeIfFailed ? 1 : 0) : existing.unsafe_if_failed;
+  const regRef = input.regRef !== undefined ? text(input.regRef, 60, { label: "Reference" }) : existing.reg_ref;
+  db.prepare("UPDATE checklist_items SET label=?, details=?, active=?, sort_order=?, section_id=?, unsafe_if_failed=?, reg_ref=?, updated_at=? WHERE id=?").run(
+    label, details, active, sortOrder, sectionId, unsafe, regRef, nowIso(), id,
+  );
+  changed();
+  return listChecklist().find((item) => item.id === id);
+}
+
+export function reorderChecklist(ids) {
+  if (!Array.isArray(ids)) throw httpError(400, "Send the checklist order.");
+  db.exec("BEGIN");
+  try {
+    ids.forEach((id, index) => {
+      db.prepare("UPDATE checklist_items SET sort_order=?, updated_at=? WHERE id=?").run((index + 1) * 10, nowIso(), id);
+    });
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+  changed();
+  return listChecklist();
+}
+
+function activeChecklist() {
+  return listChecklist().filter((item) => item.active);
+}
+
+// ---------- DVIR: defects, review of the last report, lock ----------
+function mapDefect(row) {
+  return {
+    id: row.id,
+    truckId: row.truck_id,
+    truckName: row.truck_name,
+    itemId: row.item_id || null,
+    itemLabel: row.item_label,
+    status: row.status,
+    outOfService: !!row.out_of_service,
+    notes: row.notes,
+    openedAt: row.opened_at,
+    inspectionId: row.inspection_id || null,
+    reportDate: row.report_date || null,
+    reportDriver: row.report_driver || null,
+    certification: row.status === "repaired" ? (row.certification || "repaired") : null,
+    certName: row.cert_name || null,
+    certRole: row.cert_role || null,
+    certSignatureUrl: row.cert_signature_file ? `/api/defects/${row.id}/signature` : null,
+    repairedAt: row.repaired_at,
+    repairNotes: row.repair_notes,
+  };
+}
+
+const DEFECT_SELECT = `
+SELECT d.*, t.name AS truck_name, i.inspection_date AS report_date, dr.name AS report_driver
+FROM defects d
+JOIN trucks t ON t.id = d.truck_id
+LEFT JOIN inspections i ON i.id = d.inspection_id
+LEFT JOIN drivers dr ON dr.id = i.driver_id
+`;
+
+export function listDefects(status) {
+  const rows = db.prepare(`${DEFECT_SELECT} ${status ? "WHERE d.status = ?" : ""} ORDER BY d.opened_at DESC`).all(...(status ? [status] : []));
+  return rows.map(mapDefect);
+}
+
+export function openDefects(truckId) {
+  const rows = db.prepare(`${DEFECT_SELECT} WHERE d.status = 'open' ${truckId ? "AND d.truck_id = ?" : ""} ORDER BY d.opened_at DESC`).all(...(truckId ? [truckId] : []));
+  return rows.map(mapDefect);
+}
+
+function openUnsafeDefects(truckId) {
+  return openDefects(truckId).filter((defect) => defect.outOfService);
+}
+
+export function defectSignaturePath(id) {
+  return db.prepare("SELECT cert_signature_file FROM defects WHERE id = ?").get(id)?.cert_signature_file || null;
+}
+
+// 396.13(b)/(c): the next driver reviews the last report's defects and the repair certification, and signs.
+// Pending = still-open defects, plus defects certified since a driver last reviewed them.
+export function reviewPending(truckId) {
+  const rows = db.prepare(
+    `${DEFECT_SELECT}
+     WHERE d.truck_id = ? AND (
+       d.status = 'open'
+       OR NOT EXISTS (
+         SELECT 1 FROM dvir_review_defects rd JOIN dvir_reviews r ON r.id = rd.review_id
+         WHERE rd.defect_id = d.id AND r.reviewed_at >= COALESCE(d.repaired_at, '')
+       )
+     )
+     ORDER BY d.opened_at`,
+  ).all(truckId);
+  return rows.map(mapDefect);
+}
+
+function dvirReviewByTruck(truckIds) {
+  const out = {};
+  for (const id of new Set(truckIds)) out[id] = reviewPending(id);
+  return out;
+}
+
+function isoValid(value) {
+  const t = Date.parse(value);
+  return Number.isNaN(t) ? null : new Date(t).toISOString();
+}
+
+export async function submitInspection(input, user) {
+  if (user.role !== "driver") throw httpError(403, "The driver behind the wheel submits the pre-trip.");
+  const truck = requireTruck(input.truckId);
+  const driver = db.prepare("SELECT * FROM drivers WHERE id = ?").get(user.driverId);
+  if (!driver) throw httpError(403, "Sign in as a driver to submit the inspection.");
+  const clientId = input.clientId ? String(input.clientId).slice(0, 80) : null;
+  if (clientId) {
+    const dup = db.prepare("SELECT id FROM inspections WHERE client_id = ?").get(clientId);
+    if (dup) return getInspection(dup.id); // same report arriving twice (a retried sync)
+  }
+  // A report that was filled in offline and synced later cannot know what changed in between,
+  // so it is accepted without the acknowledgement check. The out-of-service lock does not depend on it.
+  const lenient = input.submittedOffline === true || (Date.parse(input.performedAt) && Date.now() - Date.parse(input.performedAt) > 120000);
+  const items = activeChecklist();
+  if (!items.length) throw httpError(400, "The office has not published a checklist yet.");
+  const results = Array.isArray(input.results) ? input.results : [];
+  const byItem = new Map(results.map((row) => [row?.itemId, row]));
+  const unanswered = items.find((item) => !["pass", "fail"].includes(byItem.get(item.id)?.result));
+  if (unanswered) throw httpError(400, `Mark Pass or Fail for every item. Still open: ${unanswered.label}.`);
+  const normalized = items.map((item) => {
+    const row = byItem.get(item.id);
+    const note = text(row.note, 500, { label: "Note" });
+    if (row.result === "fail" && !note) throw httpError(400, `Describe the defect for the failed item: ${item.label}.`);
+    const photos = row.result === "fail" && Array.isArray(row.photos) ? row.photos.filter(Boolean).slice(0, 4) : [];
+    return {
+      item,
+      result: row.result,
+      note,
+      oos: row.result === "fail" && (item.unsafeIfFailed || row.outOfService === true),
+      photos,
+    };
+  });
+  const odometer = Number(input.odometer);
+  if (input.odometer === "" || input.odometer == null || !Number.isInteger(odometer) || odometer < 0 || odometer > 9999999) {
+    throw httpError(400, "Enter the odometer in whole miles.");
+  }
+  if (input.confirmed !== true) throw httpError(400, "Check the box to certify the inspection before submitting.");
+  if (!input.signatureImage) throw httpError(400, "Sign with your finger in the signature box.");
+
+  const pending = reviewPending(truck.id);
+  const seen = new Set((Array.isArray(input.reviewedDefectIds) ? input.reviewedDefectIds : []).map(String));
+  if (!lenient) {
+    const missing = pending.filter((d) => !seen.has(d.id));
+    if (missing.length) throw httpError(400, `Review the last report's defects first: ${missing.map((d) => d.itemLabel).join(", ")}.`);
+  }
+  const toAck = pending.filter((d) => seen.has(d.id));
+  if (toAck.length && (!input.reviewSignatureImage || input.reviewConfirmed !== true)) {
+    throw httpError(400, "Sign to acknowledge you reviewed the last report and its repair certification.");
+  }
+
+  const stamp = nowIso();
+  let performedAt = isoValid(input.performedAt);
+  const now = Date.now();
+  if (!performedAt || Date.parse(performedAt) > now + 10 * 60000 || Date.parse(performedAt) < now - 48 * 3600000) performedAt = stamp;
+  const date = companyDate(performedAt);
+  const existing = db.prepare("SELECT id FROM inspections WHERE driver_id = ? AND truck_id = ? AND inspection_date = ?").get(driver.id, truck.id, date);
+  if (existing) throw httpError(409, `You already submitted a DVIR for ${truck.name} on ${date}. Reports are not edited after they are signed.`);
+  const lat = Number(input.gps?.lat);
+  const lng = Number(input.gps?.lng);
+  const hasGps = Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180;
+  const accuracy = Number(input.gps?.accuracy);
+
+  const saved = [];
+  const keep = (file) => { saved.push(file.filename); return file; };
+  const id = randomUUID();
+  db.exec("BEGIN");
+  try {
+    const signature = keep(saveDataUrl(input.signatureImage, "sign"));
+    const failures = normalized.filter((row) => row.result === "fail");
+    db.prepare(
+      `INSERT INTO inspections (
+        id, truck_id, driver_id, inspection_date, odometer, notes, signature_name, signature_file, created_at, updated_at,
+        dvir_version, performed_at, gps_lat, gps_lng, gps_accuracy, outcome, esign_consent_at, client_id, defects_ack
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      id, truck.id, driver.id, date, odometer, text(input.notes, 2000, { label: "Notes" }), driver.name, signature.filename, stamp, stamp,
+      performedAt, hasGps ? lat : null, hasGps ? lng : null, Number.isFinite(accuracy) ? accuracy : null,
+      failures.length ? "defects_found" : "no_defects", stamp, clientId, toAck.length ? 1 : 0,
+    );
+    const insertResult = db.prepare(
+      `INSERT INTO inspection_results (id, inspection_id, item_id, result, note, item_label, section_name, out_of_service, defect_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const insertPhoto = db.prepare(
+      `INSERT INTO attachments (
+        id, kind, job_id, dumpster_id, inspection_id, dump_trip_id, caption, photo_label,
+        ticket_number, facility_id, gross_lb, tare_lb, net_lb, ticket_fee, filename, mime, byte_size,
+        created_by, sample, created_at, result_item_id
+      ) VALUES (?, 'photo', NULL, NULL, ?, NULL, ?, 'other', '', NULL, NULL, NULL, NULL, NULL, ?, ?, ?, ?, 0, ?, ?)`,
+    );
+    for (const row of normalized) {
+      let defectId = null;
+      if (row.result === "fail") {
+        const open = db.prepare("SELECT * FROM defects WHERE truck_id = ? AND status = 'open' AND (item_id = ? OR item_label = ?)").get(truck.id, row.item.id, row.item.label);
+        if (open) {
+          defectId = open.id;
+          if (row.oos && !open.out_of_service) db.prepare("UPDATE defects SET out_of_service = 1 WHERE id = ?").run(open.id);
+        } else {
+          defectId = randomUUID();
+          db.prepare(
+            `INSERT INTO defects (id, truck_id, inspection_id, item_label, status, notes, opened_by, opened_at, repair_notes, out_of_service, item_id)
+             VALUES (?, ?, ?, ?, 'open', ?, ?, ?, '', ?, ?)`,
+          ).run(defectId, truck.id, id, row.item.label, row.note, user.id, stamp, row.oos ? 1 : 0, row.item.id);
+        }
+        for (const photo of row.photos) {
+          const file = keep(saveDataUrl(photo, "inspect"));
+          insertPhoto.run(randomUUID(), id, `${row.item.label}: defect photo`, file.filename, file.mime, file.byteSize, user.id, stamp, row.item.id);
+        }
+      }
+      insertResult.run(randomUUID(), id, row.item.id, row.result, row.note, row.item.label, row.item.sectionName, row.oos ? 1 : 0, defectId);
+    }
+    if (toAck.length) {
+      const reviewSig = keep(saveDataUrl(input.reviewSignatureImage, "review"));
+      const reviewId = randomUUID();
+      db.prepare(
+        "INSERT INTO dvir_reviews (id, inspection_id, driver_id, truck_id, signature_name, signature_file, reviewed_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      ).run(reviewId, id, driver.id, truck.id, driver.name, reviewSig.filename, stamp);
+      for (const defect of toAck) {
+        db.prepare("INSERT INTO dvir_review_defects (review_id, defect_id, defect_state) VALUES (?, ?, ?)").run(
+          reviewId, defect.id, defect.status === "open" ? "open" : (defect.certification || "repaired"),
+        );
+      }
+    }
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    for (const file of saved) removeUpload(file);
+    throw err;
+  }
+  changed();
+  return getInspection(id);
+}
+
+export function repairDefect(id, input, user) {
+  const row = db.prepare("SELECT * FROM defects WHERE id = ?").get(id);
+  if (!row) throw httpError(404, "Defect not found.");
+  if (row.status !== "open") throw httpError(409, "That defect is already certified.");
+  const certification = assertEnum(input.certification || "repaired", ["repaired", "not_needed"], "Certification");
+  const notes = text(input.notes, 2000, { label: "Notes" });
+  if (certification === "not_needed" && !notes) throw httpError(400, "Say why the repair is not needed to operate the truck safely.");
+  const certName = text(input.signerName || user.name, 80, { required: true, label: "Your name" });
+  const certRole = assertEnum(input.signerRole || "office", ["mechanic", "office"], "Role");
+  if (!input.signatureImage) throw httpError(400, "Sign in the signature box to certify.");
+  const file = saveDataUrl(input.signatureImage, "repairsign");
+  let photo = row.photo_file;
+  try {
+    if (input.photo) photo = saveDataUrl(input.photo, "repair").filename;
+    db.prepare(
+      `UPDATE defects SET status = 'repaired', certification = ?, cert_name = ?, cert_role = ?, cert_signature_file = ?,
+        repaired_by = ?, repaired_at = ?, repair_notes = ?, photo_file = ? WHERE id = ?`,
+    ).run(certification, certName, certRole, file.filename, user.id, nowIso(), notes, photo, id);
+  } catch (err) {
+    removeUpload(file.filename);
+    throw err;
+  }
+  changed();
+  return listDefects().find((defect) => defect.id === id);
+}
+
+// ---------- DVIR records ----------
+export function listInspections({ truckId, driverId, date, from, to } = {}) {
+  const clauses = [];
+  const params = [];
+  if (truckId) { clauses.push("i.truck_id = ?"); params.push(truckId); }
+  if (driverId) { clauses.push("i.driver_id = ?"); params.push(driverId); }
+  if (date) { clauses.push("i.inspection_date = ?"); params.push(assertDate(date, "Date")); }
+  if (from) { clauses.push("i.inspection_date >= ?"); params.push(assertDate(from, "From date")); }
+  if (to) { clauses.push("i.inspection_date <= ?"); params.push(assertDate(to, "To date")); }
+  const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+  const rows = db.prepare(
+    `SELECT i.*, t.name AS truck_name, d.name AS driver_name
+     FROM inspections i
+     JOIN trucks t ON t.id = i.truck_id
+     JOIN drivers d ON d.id = i.driver_id
+     ${where}
+     ORDER BY i.inspection_date DESC, COALESCE(i.performed_at, i.created_at) DESC, t.name, d.name`,
+  ).all(...params);
+  return rows.map((row) => summarizeInspection(row));
+}
+
+function summarizeInspection(row) {
+  const failed = failedLabels(row.id);
+  const defects = db.prepare(
+    `SELECT d.id, d.status, d.out_of_service FROM inspection_results r JOIN defects d ON d.id = r.defect_id WHERE r.inspection_id = ?`,
+  ).all(row.id);
+  return {
+    id: row.id,
+    version: row.dvir_version || 0,
+    truckId: row.truck_id,
+    truckName: row.truck_name,
+    driverId: row.driver_id,
+    driverName: row.driver_name,
+    inspectionDate: row.inspection_date,
+    performedAt: row.performed_at || row.created_at,
+    odometer: row.odometer,
+    notes: row.notes,
+    signatureName: row.signature_name,
+    signatureUrl: row.signature_file ? `/api/inspections/${row.id}/signature` : null,
+    gps: row.gps_lat != null && row.gps_lng != null ? { lat: row.gps_lat, lng: row.gps_lng, accuracy: row.gps_accuracy } : null,
+    outcome: row.outcome || (failed.length ? "defects_found" : "no_defects"),
+    status: failed.length ? "failed" : "done",
+    failedLabels: failed,
+    outOfService: db.prepare("SELECT COUNT(*) AS n FROM inspection_results WHERE inspection_id = ? AND out_of_service = 1").get(row.id).n > 0,
+    defectCount: failed.length,
+    defectsOpen: defects.filter((d) => d.status === "open").length,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function getInspection(id) {
+  const row = db.prepare(
+    `SELECT i.*, t.name AS truck_name, d.name AS driver_name
+     FROM inspections i
+     JOIN trucks t ON t.id = i.truck_id
+     JOIN drivers d ON d.id = i.driver_id
+     WHERE i.id = ?`,
+  ).get(id);
+  if (!row) throw httpError(404, "Inspection not found.");
+  const attachments = listAttachments({ inspectionId: id });
+  const results = db.prepare(
+    `SELECT r.result, r.note, r.item_label, r.section_name, r.out_of_service, r.defect_id,
+            c.id AS item_id, c.label AS live_label, c.details, c.sort_order, c.reg_ref,
+            s.name AS live_section, COALESCE(s.sort_order, 9999) AS section_order
+     FROM inspection_results r
+     JOIN checklist_items c ON c.id = r.item_id
+     LEFT JOIN checklist_sections s ON s.id = c.section_id
+     WHERE r.inspection_id = ?
+     ORDER BY COALESCE(s.sort_order, 9999), c.sort_order, c.label`,
+  ).all(id).map((r) => ({
+    itemId: r.item_id,
+    label: r.item_label || r.live_label,
+    section: r.section_name || r.live_section || "Other items",
+    details: r.details,
+    regRef: r.reg_ref || "",
+    result: r.result,
+    note: r.note,
+    outOfService: !!r.out_of_service,
+    defectId: r.defect_id || null,
+    photos: attachments.filter((a) => a.resultItemId === r.item_id),
+  }));
+  const defectIds = [...new Set(results.map((r) => r.defectId).filter(Boolean))];
+  const defects = defectIds.map((defectId) => mapDefect(db.prepare(`${DEFECT_SELECT} WHERE d.id = ?`).get(defectId)));
+  const reviewRow = db.prepare("SELECT * FROM dvir_reviews WHERE inspection_id = ?").get(id);
+  let review = null;
+  if (reviewRow) {
+    const reviewed = db.prepare(
+      `SELECT rd.defect_state, d.id FROM dvir_review_defects rd JOIN defects d ON d.id = rd.defect_id WHERE rd.review_id = ?`,
+    ).all(reviewRow.id).map((r) => ({ ...mapDefect(db.prepare(`${DEFECT_SELECT} WHERE d.id = ?`).get(r.id)), stateWhenReviewed: r.defect_state }));
+    review = {
+      reviewedAt: reviewRow.reviewed_at,
+      signatureName: reviewRow.signature_name,
+      signatureUrl: reviewRow.signature_file ? `/api/inspections/${id}/review-signature` : null,
+      defects: reviewed,
+    };
+  }
+  return {
+    ...summarizeInspection(row),
+    esignConsentAt: row.esign_consent_at || null,
+    results,
+    defects,
+    review,
+    attachments: attachments.filter((a) => !a.resultItemId),
+  };
+}
+
+export function reviewSignaturePath(id) {
+  return db.prepare("SELECT signature_file FROM dvir_reviews WHERE inspection_id = ?").get(id)?.signature_file || null;
+}
+
+export function signaturePath(id) {
+  const row = db.prepare("SELECT signature_file FROM inspections WHERE id = ?").get(id);
+  return row?.signature_file || null;
+}
+
+// One truck, one driver, one day. "failed" = loads blocked by an open out-of-service defect on the truck.
+function inspectionStatus(driverId, truckId, date) {
+  const row = db.prepare(
+    "SELECT id, odometer FROM inspections WHERE driver_id = ? AND truck_id = ? AND inspection_date = ?",
+  ).get(driverId, truckId, date);
+  const open = openDefects(truckId);
+  const blocking = open.filter((defect) => defect.outOfService).map((defect) => defect.itemLabel);
+  const minor = open.filter((defect) => !defect.outOfService).map((defect) => defect.itemLabel);
+  if (!row) return { status: "missing", failedLabels: blocking, defectLabels: minor, inspectionId: null, odometer: null };
+  return {
+    status: blocking.length ? "failed" : "done",
+    failedLabels: blocking,
+    defectLabels: minor,
+    inspectionId: row.id,
+    odometer: row.odometer,
+  };
+}
+
+export function pretripBoard(date) {
+  const day = date || pretripToday();
+  const trucks = listTrucks();
+  const drivers = listDrivers();
+  const jobs = listJobs(day).filter((job) => job.status !== "cancelled");
+  const inspections = db.prepare("SELECT driver_id, truck_id FROM inspections WHERE inspection_date = ?").all(day);
+
+  const driverRows = drivers
+    .filter((driver) => driver.active || jobs.some((job) => job.driverId === driver.id))
+    .map((driver) => {
+      const truckIds = new Set();
+      if (driver.truckId) truckIds.add(driver.truckId);
+      for (const job of jobs) {
+        if (job.driverId === driver.id && job.truckId) truckIds.add(job.truckId);
+      }
+      const untruckedStops = jobs.filter((job) => job.driverId === driver.id && !job.truckId).length;
+      return {
+        driverId: driver.id,
+        driverName: driver.name,
+        trucks: [...truckIds].map((truckId) => {
+          const truck = trucks.find((item) => item.id === truckId);
+          return {
+            truckId,
+            truckName: truck?.name || "Truck",
+            ...inspectionStatus(driver.id, truckId, day),
+          };
+        }),
+        untruckedStops,
+      };
+    });
+
+  const truckRows = trucks.map((truck) => {
+    const involved = new Set();
+    for (const driver of drivers) {
+      if (driver.truckId === truck.id) involved.add(driver.id);
+      if (jobs.some((job) => job.driverId === driver.id && job.truckId === truck.id)) involved.add(driver.id);
+    }
+    for (const inspection of inspections) {
+      if (inspection.truck_id === truck.id) involved.add(inspection.driver_id);
+    }
+    const entries = [...involved].map((driverId) => {
+      const driver = drivers.find((item) => item.id === driverId);
+      return {
+        driverId,
+        driverName: driver?.name || "Driver",
+        ...inspectionStatus(driverId, truck.id, day),
+      };
+    });
+    let rollup = "missing";
+    if (entries.some((entry) => entry.status === "failed")) rollup = "failed";
+    else if (entries.length && entries.every((entry) => entry.status === "done")) rollup = "done";
+    return {
+      truckId: truck.id,
+      truckName: truck.name,
+      truckType: truck.type,
+      truckStatus: truck.status,
+      rollup,
+      drivers: entries,
+    };
+  });
+
+  return { date: day, trucks: truckRows, drivers: driverRows };
+}
+
+export function listAttachments(filter = {}) {
+  const clauses = [];
+  const params = [];
+  if (filter.jobId) {
+    clauses.push("a.job_id = ?");
+    params.push(filter.jobId);
+  }
+  if (filter.dumpsterId) {
+    clauses.push("a.dumpster_id = ?");
+    params.push(filter.dumpsterId);
+  }
+  if (filter.inspectionId) {
+    clauses.push("a.inspection_id = ?");
+    params.push(filter.inspectionId);
+  }
+  if (filter.dumpTripId) {
+    clauses.push("a.dump_trip_id = ?");
+    params.push(filter.dumpTripId);
+  }
+  const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+  return db.prepare(`${ATTACHMENT_SELECT} ${where} ORDER BY a.created_at`).all(...params).map(mapAttachment);
+}
+
+export function attachmentFile(id) {
+  const row = db.prepare("SELECT * FROM attachments WHERE id = ?").get(id);
+  if (!row) return null;
+  return row;
+}
+
+export function createAttachment(input, user) {
+  const kind = input.kind === "weight_ticket" ? "weight_ticket" : "photo";
+  const jobId = input.jobId || null;
+  const dumpsterId = input.dumpsterId || null;
+  const inspectionId = input.inspectionId || null;
+  const dumpTripId = input.dumpTripId || null;
+  if (kind === "photo" && !jobId && !dumpsterId && !inspectionId) {
+    throw httpError(400, "Attach the photo to a job, dumpster, or inspection.");
+  }
+  if (kind === "weight_ticket" && !jobId && !dumpTripId) {
+    throw httpError(400, "Attach the scale ticket to a job or a dump trip.");
+  }
+  if (user.role === "driver") authorizeDriverAttachment(user, { jobId, inspectionId, dumpTripId });
+  if (user.role === "driver" && jobId) {
+    const job = db.prepare("SELECT truck_id FROM jobs WHERE id = ?").get(jobId);
+    assertDriverPretripUnlocked(user, job?.truck_id);
+  }
+  if (jobId && !db.prepare("SELECT id FROM jobs WHERE id = ?").get(jobId)) throw httpError(400, "Job not found.");
+  if (dumpsterId && !db.prepare("SELECT id FROM dumpsters WHERE id = ?").get(dumpsterId)) throw httpError(400, "Dumpster not found.");
+  if (inspectionId && !db.prepare("SELECT id FROM inspections WHERE id = ?").get(inspectionId)) throw httpError(400, "Inspection not found.");
+  if (dumpTripId && !db.prepare("SELECT id FROM dump_trips WHERE id = ?").get(dumpTripId)) throw httpError(400, "Dump trip not found.");
+  const saved = saveDataUrl(input.file, kind === "weight_ticket" ? "ticket" : "photo");
+  const caption = text(input.caption, 240, { label: "Caption" });
+  let photoLabel = text(input.photoLabel || "", 20, { label: "Label" });
+  if (!PHOTO_LABELS.has(photoLabel)) photoLabel = "";
+  let ticketNumber = "";
+  let facilityId = null;
+  let gross = null;
+  let tare = null;
+  let net = null;
+  let ticketFee = null;
+  if (kind === "weight_ticket") {
+    ticketNumber = text(input.ticketNumber, 40, { label: "Ticket number" });
+    facilityId = input.facilityId || null;
+    if (facilityId) requireFacility(facilityId, { allowInactive: true });
+    gross = optionalNumber(input.grossLb, "Gross weight");
+    tare = optionalNumber(input.tareLb, "Tare weight");
+    net = optionalNumber(input.netLb, "Net weight");
+    if (net == null && gross != null && tare != null) net = Math.round((gross - tare) * 100) / 100;
+    if (gross != null && tare != null && net != null && Math.abs(gross - tare - net) > 1) {
+      throw httpError(400, "Gross should equal tare plus net.");
+    }
+    ticketFee = optionalNumber(input.ticketFee, "Ticket fee");
+  }
+  const id = randomUUID();
+  db.prepare(
+    `INSERT INTO attachments (
+      id, kind, job_id, dumpster_id, inspection_id, dump_trip_id, caption, photo_label,
+      ticket_number, facility_id, gross_lb, tare_lb, net_lb, ticket_fee, filename, mime, byte_size,
+      created_by, sample, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+  ).run(
+    id, kind, jobId, dumpsterId, inspectionId, dumpTripId, caption, photoLabel,
+    ticketNumber, facilityId, gross, tare, net, ticketFee, saved.filename, saved.mime, saved.byteSize,
+    user.id, nowIso(),
+  );
+  changed();
+  return listAttachments({ jobId, dumpsterId, inspectionId, dumpTripId }).find((item) => item.id === id);
+}
+
+function authorizeDriverAttachment(user, { jobId, inspectionId, dumpTripId }) {
+  if (jobId) {
+    const job = db.prepare("SELECT driver_id FROM jobs WHERE id = ?").get(jobId);
+    if (!job || job.driver_id !== user.driverId) throw httpError(403, "You can attach files to your own stops.");
+  }
+  if (inspectionId) {
+    const inspection = db.prepare("SELECT driver_id FROM inspections WHERE id = ?").get(inspectionId);
+    if (!inspection || inspection.driver_id !== user.driverId) throw httpError(403, "You can attach photos to your own inspection.");
+  }
+  if (dumpTripId) {
+    const trip = db.prepare(
+      `SELECT j.driver_id FROM dump_trips t LEFT JOIN jobs j ON j.id = t.job_id WHERE t.id = ?`,
+    ).get(dumpTripId);
+    if (trip?.driver_id && trip.driver_id !== user.driverId) throw httpError(403, "That dump trip is on someone else's route.");
+  }
+}
+
+export function deleteAttachment(id, user) {
+  const row = db.prepare("SELECT * FROM attachments WHERE id = ?").get(id);
+  if (!row) throw httpError(404, "File not found.");
+  if (user.role !== "admin" && row.created_by !== user.id) throw httpError(403, "You can remove files you added.");
+  db.prepare("DELETE FROM attachments WHERE id = ?").run(id);
+  removeUpload(row.filename);
+  changed();
+  return { ok: true };
+}
+
+export function state(date) {
+  const today = companyToday();
+  const day = date ? assertDate(date, "Date") : today;
+  const jobs = listJobs(day);
+  const upcomingUnassigned = db.prepare(
+    `${JOB_SELECT} WHERE j.driver_id IS NULL AND j.status IN ('scheduled','en_route') AND j.scheduled_date >= ? AND j.scheduled_date != ?
+     ORDER BY j.scheduled_date, j.route_order LIMIT 15`,
+  ).all(today, day).map(mapJob);
+  return {
+    today,
+    date: day,
+    company: companyInfo(),
+    yards: listYards(),
+    yardStock: yardStock(),
+    trucks: listTrucks(),
+    drivers: listDrivers(),
+    sizes: listSizes(),
+    facilities: listFacilities(),
+    dumpsters: listDumpsters(),
+    jobs,
+    upcomingUnassigned,
+    checklist: listChecklist(),
+    checklistSections: listChecklistSections(),
+    pretrip: pretripBoard(day),
+    dumpTrips: listDumpTrips(),
+    availability: lookAhead(today, 14),
+    reminders: maintenanceReminders(),
+    requests: listRequests("pending"),
+    defects: listDefects("open"),
+    customers: listCustomers(),
+  };
+}
+
+export function driverRoute(driverId, date) {
+  const today = companyToday();
+  const day = date ? assertDate(date, "Date") : today;
+  const driver = listDrivers().find((item) => item.id === driverId);
+  if (!driver) throw httpError(404, "Driver not found.");
+  const jobs = db.prepare(
+    `${JOB_SELECT} WHERE j.driver_id = ? AND j.scheduled_date = ? ORDER BY j.route_order, j.created_at`,
+  ).all(driverId, day).map(mapJob);
+  const pretrip = pretripBoard(day).drivers.find((item) => item.driverId === driverId) || {
+    driverId,
+    driverName: driver.name,
+    trucks: [],
+    untruckedStops: 0,
+  };
+  const jobIds = jobs.map((job) => job.id);
+  const attachments = jobIds.length
+    ? db.prepare(`${ATTACHMENT_SELECT} WHERE a.job_id IN (${jobIds.map(() => "?").join(",")}) ORDER BY a.created_at`).all(...jobIds).map(mapAttachment)
+    : [];
+  const lock = driverPretripLock(driverId);
+  if (lock.locked) {
+    // Locked: the driver only learns how many stops are waiting, nothing about them.
+    return {
+      today,
+      date: day,
+      company: companyInfo(),
+      yards: listYards().filter((y) => y.active).map(driverYard),
+      driver,
+      jobs: [],
+      lockedJobs: jobs.filter((job) => job.status !== "cancelled").length,
+      pretripLock: lock,
+      attachments: [],
+      pretrip,
+      checklist: activeChecklist(),
+      dvirReview: dvirReviewByTruck(pretrip.trucks.map((t) => t.truckId)),
+      dumpsters: listDumpsters().filter((can) => !can.retired).map((can) => ({
+        id: can.id,
+        number: can.number,
+        sizeId: can.sizeId,
+        sizeYards: can.sizeYards,
+        sizeLabel: can.sizeLabel,
+        status: can.status,
+        customerName: can.customerName,
+        address: can.address,
+        yardId: can.yardId,
+        yardName: can.yardName,
+      })),
+      facilities: listFacilities().filter((facility) => facility.active).map((facility) => ({
+        id: facility.id,
+        name: facility.name,
+        address: facility.address,
+        lat: facility.lat,
+        lng: facility.lng,
+      })),
+      customers: listCustomers().map((customer) => ({
+        id: customer.id,
+        name: customer.name,
+        company: customer.company,
+        sites: customer.sites.map((site) => ({ id: site.id, label: site.label, address: site.address })),
+      })),
+      canMark: {},
+      openDefects: listDefects("open").filter((defect) => pretrip.trucks.some((truck) => truck.truckId === defect.truckId)),
+    };
+  }
+  return {
+    today,
+    date: day,
+    company: companyInfo(),
+    yards: listYards().filter((y) => y.active).map(driverYard),
+    driver,
+    jobs,
+    lockedJobs: 0,
+    pretripLock: lock,
+    attachments,
+    pretrip,
+    checklist: activeChecklist(),
+    dvirReview: dvirReviewByTruck(pretrip.trucks.map((t) => t.truckId)),
+    dumpsters: listDumpsters().filter((can) => !can.retired).map((can) => ({
+      id: can.id,
+      number: can.number,
+      sizeId: can.sizeId,
+      sizeYards: can.sizeYards,
+      sizeLabel: can.sizeLabel,
+      status: can.status,
+      customerName: can.customerName,
+      customerId: can.customerId,
+      address: can.address,
+      lat: can.lat,
+      lng: can.lng,
+      yardId: can.yardId,
+      yardName: can.yardName,
+      facilityId: can.facilityId,
+      facilityName: can.facilityName,
+      locationSince: can.locationSince,
+      droppedAt: can.droppedAt,
+      rentalStartedAt: can.rentalStartedAt,
+      daysOnSite: can.daysOnSite,
+    })),
+    facilities: listFacilities().filter((facility) => facility.active).map((facility) => ({
+      id: facility.id,
+      name: facility.name,
+      address: facility.address,
+      lat: facility.lat,
+      lng: facility.lng,
+    })),
+    customers: listCustomers().map((customer) => ({
+      id: customer.id,
+      name: customer.name,
+      company: customer.company,
+      sites: customer.sites.map((site) => ({ id: site.id, label: site.label, address: site.address })),
+    })),
+    canMark: Object.fromEntries(pretrip.trucks.map((truck) => [truck.truckId, truck.status === "done"])),
+    openDefects: listDefects("open").filter((defect) => pretrip.trucks.some((truck) => truck.truckId === defect.truckId)),
+  };
+}
+
+export function publicDrivers() {
+  return db.prepare(
+    `SELECT d.id, d.name, t.name AS truck_name
+     FROM drivers d LEFT JOIN trucks t ON t.id = d.truck_id
+     WHERE d.active = 1 ORDER BY d.name`,
+  ).all().map((r) => ({ id: r.id, name: r.name, truckName: r.truck_name || null }));
+}
+
+export function findUserByUsername(username) {
+  return db.prepare("SELECT * FROM users WHERE username = ?").get(username);
+}
+
+export function findDriverUser(driverId) {
+  return db.prepare(
+    `SELECT u.*, d.active AS driver_active FROM users u JOIN drivers d ON d.id = u.driver_id WHERE u.driver_id = ?`,
+  ).get(driverId);
+}
+
+export function touch() {
+  changed();
+}
+
+export function userById(id) {
+  return db.prepare("SELECT id, role, name, username, driver_id FROM users WHERE id = ?").get(id);
+}
+
+function timerSummary(jobId) {
+  const segments = db.prepare("SELECT * FROM time_segments WHERE job_id = ? ORDER BY started_at").all(jobId);
+  let closedMs = 0;
+  let openStartedAt = null;
+  for (const segment of segments) {
+    if (!segment.ended_at) openStartedAt = segment.started_at;
+    else closedMs += Math.max(0, Date.parse(segment.ended_at) - Date.parse(segment.started_at));
+  }
+  const minutes = Math.round((closedMs + (openStartedAt ? Math.max(0, Date.now() - Date.parse(openStartedAt)) : 0)) / 60000);
+  const hours = Math.floor(minutes / 60);
+  const mins = minutes % 60;
+  return {
+    segments: segments.map((segment) => ({ id: segment.id, startedAt: segment.started_at, endedAt: segment.ended_at })),
+    closedMs,
+    openStartedAt,
+    billableLabel: `${hours}h ${mins}m`,
+    billableHours: Math.round((minutes / 60) * 100) / 100,
+  };
+}
+
+function closeOpenSegment(jobId, when) {
+  const open = db.prepare("SELECT id, started_at FROM time_segments WHERE job_id = ? AND ended_at IS NULL").get(jobId);
+  if (!open) return;
+  const end = Date.parse(when) >= Date.parse(open.started_at) ? when : open.started_at;
+  db.prepare("UPDATE time_segments SET ended_at = ? WHERE id = ?").run(end, open.id);
+  db.prepare("UPDATE jobs SET timer_status = 'stopped' WHERE id = ?").run(jobId);
+}
+
+export function timerAction(jobId, input, user) {
+  const job = db.prepare("SELECT * FROM jobs WHERE id = ?").get(jobId);
+  if (!job || job.job_type !== "hourly") throw httpError(400, "That stop is not hourly trucking.");
+  if (user.role === "driver") {
+    if (job.driver_id !== user.driverId) throw httpError(403, "That stop is on someone else's route.");
+    assertDriverPretripUnlocked(user, job.truck_id);
+    assertDriverMayMarkStop(user.driverId, job.truck_id, job.scheduled_date);
+  }
+  const when = input.at && !Number.isNaN(Date.parse(input.at)) ? new Date(input.at).toISOString() : nowIso();
+  const open = db.prepare("SELECT * FROM time_segments WHERE job_id = ? AND ended_at IS NULL").get(jobId);
+  const action = input.action;
+  if (action === "start" || action === "resume") {
+    if (open) throw httpError(400, "The timer is already running.");
+    if (action === "resume" && job.timer_status !== "paused") throw httpError(400, "Resume is only for a paused timer.");
+    db.prepare("INSERT INTO time_segments (id, job_id, started_at, ended_at) VALUES (?, ?, ?, NULL)").run(randomUUID(), jobId, when);
+    db.prepare("UPDATE jobs SET timer_status = 'running', updated_at = ? WHERE id = ?").run(nowIso(), jobId);
+  } else if (action === "pause" || action === "stop") {
+    if (!open && action === "pause") throw httpError(400, "The timer is not running.");
+    if (open) {
+      if (Date.parse(when) < Date.parse(open.started_at)) throw httpError(400, "That time is before the timer started.");
+      db.prepare("UPDATE time_segments SET ended_at = ? WHERE id = ?").run(when, open.id);
+    }
+    db.prepare("UPDATE jobs SET timer_status = ?, updated_at = ? WHERE id = ?").run(action === "pause" ? "paused" : "stopped", nowIso(), jobId);
+  } else {
+    throw httpError(400, "Use start, pause, resume, or stop.");
+  }
+  changed();
+  return jobById(jobId);
+}
+
+export function replaceTimeSegments(jobId, segments) {
+  const job = db.prepare("SELECT id, job_type FROM jobs WHERE id = ?").get(jobId);
+  if (!job || job.job_type !== "hourly") throw httpError(400, "That stop is not hourly trucking.");
+  if (!Array.isArray(segments)) throw httpError(400, "Send the time segments.");
+  db.exec("BEGIN");
+  try {
+    db.prepare("DELETE FROM time_segments WHERE job_id = ?").run(jobId);
+    let open = false;
+    for (const segment of segments) {
+      const start = new Date(segment.startedAt);
+      if (Number.isNaN(start.getTime())) throw httpError(400, "Start time is not valid.");
+      let end = null;
+      if (segment.endedAt) {
+        const parsed = new Date(segment.endedAt);
+        if (Number.isNaN(parsed.getTime()) || parsed < start) throw httpError(400, "End time has to be after the start.");
+        end = parsed.toISOString();
+      } else open = true;
+      db.prepare("INSERT INTO time_segments (id, job_id, started_at, ended_at) VALUES (?, ?, ?, ?)").run(randomUUID(), jobId, start.toISOString(), end);
+    }
+    db.prepare("UPDATE jobs SET timer_status = ? WHERE id = ?").run(open ? "running" : segments.length ? "stopped" : "idle", jobId);
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+  changed();
+  return jobById(jobId);
+}
+
+export function hoursCsv() {
+  const jobs = db.prepare(`${JOB_SELECT} WHERE j.job_type = 'hourly' ORDER BY j.scheduled_date, j.customer_name`).all().map(mapJob);
+  const lines = [["Customer", "Date", "Address", "Billable", "Hours", "Rate note", "Timer"]];
+  for (const job of jobs) {
+    lines.push([job.customerName, job.scheduledDate, job.address, job.billableLabel || "", String(job.billableHours ?? ""), job.hourlyRate != null ? `${job.hourlyRate} per hour, not a bill` : "", job.timerStatus || ""]);
+  }
+  return lines.map((line) => line.map((value) => `"${String(value ?? "").replaceAll('"', '""')}"`).join(",")).join("\n");
+}
+
+function lookAhead(start, days = 14) {
+  const sizes = listSizes().filter((size) => size.active);
+  const running = {};
+  for (const size of sizes) {
+    running[size.id] = db.prepare(
+      "SELECT COUNT(*) AS n FROM dumpsters WHERE size_id = ? AND retired = 0 AND status = 'in_yard'",
+    ).get(size.id).n;
+  }
+  const jobs = db.prepare(
+    `SELECT job_type, size_id, scheduled_date FROM jobs
+     WHERE scheduled_date >= ? AND scheduled_date < ? AND status NOT IN ('cancelled', 'done') AND size_id IS NOT NULL`,
+  ).all(start, addDays(start, days));
+  const rows = [];
+  for (let i = 0; i < days; i += 1) {
+    const date = addDays(start, i);
+    for (const job of jobs.filter((item) => item.scheduled_date === date && running[item.size_id] != null)) {
+      if (job.job_type === "dropoff") running[job.size_id] -= 1;
+      else if (job.job_type === "pickup") running[job.size_id] += 1;
+    }
+    rows.push({
+      date,
+      sizes: sizes.map((size) => ({ sizeId: size.id, label: size.label, yards: size.yards, free: running[size.id] })),
+    });
+  }
+  return rows;
+}
+
+function availabilityWarning(fields) {
+  if (fields.jobType !== "dropoff" || !fields.sizeId || !fields.scheduledDate) return null;
+  const day = lookAhead(companyToday(), 14).find((row) => row.date === fields.scheduledDate);
+  const size = day?.sizes.find((item) => item.sizeId === fields.sizeId);
+  if (!size || size.free >= 0) return null;
+  return `On ${fields.scheduledDate} the schedule is already ${Math.abs(size.free)} ${size.label} short. This drop is still saved.`;
+}
+
+function maintenanceReminders() {
+  const today = companyToday();
+  const reminders = [];
+  for (const truck of listTrucks()) {
+    const latest = db.prepare(
+      "SELECT odometer FROM inspections WHERE truck_id = ? AND odometer IS NOT NULL ORDER BY inspection_date DESC LIMIT 1",
+    ).get(truck.id);
+    const miles = latest?.odometer ?? null;
+    for (const [key, label] of [["registrationExpires", "Registration"], ["insuranceExpires", "Insurance"], ["inspectionExpires", "Annual inspection"]]) {
+      const due = truck[key];
+      if (!due) continue;
+      const delta = daysBetween(today, due);
+      if (delta < 0) reminders.push({ truckId: truck.id, truckName: truck.name, level: "overdue", text: `${truck.name} ${label.toLowerCase()} expired ${Math.abs(delta)} days ago.` });
+      else if (delta <= 30) reminders.push({ truckId: truck.id, truckName: truck.name, level: "soon", text: `${truck.name} ${label.toLowerCase()} expires in ${delta} days.` });
+    }
+    if (miles != null && truck.oilIntervalMiles && truck.lastOilOdometer != null) {
+      const since = miles - truck.lastOilOdometer;
+      if (since >= truck.oilIntervalMiles) reminders.push({ truckId: truck.id, truckName: truck.name, level: "overdue", text: `${truck.name} oil change is ${since - truck.oilIntervalMiles} miles past the ${truck.oilIntervalMiles}-mile interval.` });
+    }
+    if (miles != null && truck.serviceIntervalMiles && truck.lastServiceOdometer != null) {
+      const since = miles - truck.lastServiceOdometer;
+      if (since >= truck.serviceIntervalMiles) reminders.push({ truckId: truck.id, truckName: truck.name, level: "overdue", text: `${truck.name} service is ${since - truck.serviceIntervalMiles} miles past interval.` });
+    }
+  }
+  return reminders;
+}
+
+export function listRequests(status) {
+  const rows = db.prepare(
+    `SELECT r.*, j.customer_name, j.address, j.job_type, j.request_token, du.number AS dumpster_number
+     FROM job_requests r JOIN jobs j ON j.id = r.job_id
+     LEFT JOIN dumpsters du ON du.id = j.dumpster_id
+     ${status ? "WHERE r.status = ?" : ""} ORDER BY r.created_at DESC`,
+  ).all(...(status ? [status] : []));
+  return rows.map((row) => ({
+    id: row.id,
+    jobId: row.job_id,
+    customerName: row.customer_name,
+    address: row.address,
+    jobType: row.job_type,
+    dumpsterNumber: row.dumpster_number || null,
+    kind: row.kind,
+    extraDays: row.extra_days,
+    note: row.note,
+    status: row.status,
+    createdAt: row.created_at,
+  }));
+}
+
+export function publicJob(token) {
+  const row = db.prepare(`${JOB_SELECT} WHERE j.request_token = ?`).get(token);
+  if (!row) return null;
+  const job = mapJob(row);
+  return {
+    customerName: job.customerName,
+    address: job.address,
+    jobType: job.jobType,
+    dumpsterNumber: job.dumpsterNumber,
+    scheduledDate: job.scheduledDate,
+    status: job.status,
+  };
+}
+
+export function createCustomerRequest(token, input) {
+  const job = db.prepare("SELECT id FROM jobs WHERE request_token = ?").get(token);
+  if (!job) throw httpError(404, "That link is not active.");
+  const kind = assertEnum(input.kind, ["early_pickup", "extra_days", "swap"], "Request");
+  let extra = null;
+  if (kind === "extra_days") {
+    extra = Number(input.extraDays);
+    if (!Number.isInteger(extra) || extra < 1 || extra > 120) throw httpError(400, "Say how many extra days you need.");
+  }
+  const id = randomUUID();
+  db.prepare(
+    `INSERT INTO job_requests (id, job_id, kind, extra_days, note, status, created_at)
+     VALUES (?, ?, ?, ?, ?, 'pending', ?)`,
+  ).run(id, job.id, kind, extra, text(input.note, 500, { label: "Note" }), nowIso());
+  changed();
+  return { id, status: "pending" };
+}
+
+export async function resolveRequest(id, decision, user) {
+  const request = db.prepare("SELECT * FROM job_requests WHERE id = ?").get(id);
+  if (!request || request.status !== "pending") throw httpError(400, "That request is not waiting.");
+  const job = jobById(request.job_id);
+  if (!job) throw httpError(404, "Job not found.");
+  if (decision === "approve") {
+    if (request.kind === "early_pickup") {
+      await createJob({
+        customerName: job.customerName,
+        customerPhone: job.customerPhone,
+        address: job.address,
+        jobType: "pickup",
+        sizeId: job.sizeId,
+        dumpsterId: job.dumpsterId,
+        facilityId: job.facilityId,
+        scheduledDate: companyToday(),
+        notes: `Customer asked for an early pickup. ${request.note || ""}`.trim(),
+      });
+    } else if (request.kind === "swap") {
+      await createJob({
+        customerName: job.customerName,
+        customerPhone: job.customerPhone,
+        address: job.address,
+        jobType: "swap",
+        sizeId: job.sizeId,
+        dumpsterId: job.dumpsterId,
+        facilityId: job.facilityId,
+        scheduledDate: companyToday(),
+        notes: `Customer asked for a swap. ${request.note || ""}`.trim(),
+      });
+    } else {
+      db.prepare("UPDATE jobs SET notes = ?, updated_at = ? WHERE id = ?").run(
+        `${job.notes ? `${job.notes}\n` : ""}Customer asked for ${request.extra_days} extra days. ${request.note || ""}`.trim(),
+        nowIso(),
+        job.id,
+      );
+    }
+  }
+  db.prepare("UPDATE job_requests SET status = ?, resolved_at = ? WHERE id = ?").run(
+    decision === "approve" ? "approved" : "declined",
+    nowIso(),
+    id,
+  );
+  changed();
+  return listRequests().find((item) => item.id === id);
+}
+
+// ---------- Update location (manual, no job needed) ----------
+
+function historyRow(r) {
+  return {
+    id: r.id,
+    dumpsterId: r.dumpster_id,
+    changedAt: r.changed_at,
+    changedByName: r.changed_by_name,
+    changedByRole: r.changed_by_role,
+    placeKind: r.place_kind,
+    status: r.status,
+    customerId: r.customer_id || null,
+    customerName: r.customer_name,
+    facilityId: r.facility_id || null,
+    facilityName: r.facility_name || null,
+    address: r.address,
+    lat: r.lat,
+    lng: r.lng,
+    note: r.note,
+    dropReset: !!r.drop_reset,
+    droppedAt: r.dropped_at || null,
+    prevStatus: r.prev_status || null,
+    prevCustomerName: r.prev_customer_name,
+    prevAddress: r.prev_address,
+    yardId: r.yard_id || null,
+    yardName: r.yard_name || "",
+  };
+}
+
+export function locationHistory(dumpsterId, limit = 50) {
+  if (!dumpsterById(dumpsterId)) throw httpError(404, "Dumpster not found.");
+  return db.prepare(
+    `SELECT h.*, f.name AS facility_name FROM dumpster_location_history h
+     LEFT JOIN facilities f ON f.id = h.facility_id
+     WHERE h.dumpster_id = ? ORDER BY h.changed_at DESC, h.rowid DESC LIMIT ?`,
+  ).all(dumpsterId, limit).map(historyRow);
+}
+
+function dropStampForDate(dateStr) {
+  // Midday in the company zone keeps the calendar date stable whatever the server's zone is.
+  const probe = new Date(`${dateStr}T12:00:00Z`);
+  const offsetName = new Intl.DateTimeFormat("en-US", { timeZone: COMPANY.tz, timeZoneName: "shortOffset" })
+    .formatToParts(probe).find((p) => p.type === "timeZoneName")?.value || "GMT";
+  const m = offsetName.match(/GMT([+-]\d+)(?::(\d+))?/);
+  const hours = m ? Number(m[1]) : 0;
+  const mins = m && m[2] ? Number(m[2]) * Math.sign(hours || 1) : 0;
+  const utcMs = Date.UTC(...dateStr.split("-").map(Number).map((n, i) => (i === 1 ? n - 1 : n)), 12) - (hours * 60 + mins) * 60000;
+  return new Date(utcMs).toISOString();
+}
+
+export async function updateDumpsterLocation(id, input, user) {
+  const existing = db.prepare("SELECT * FROM dumpsters WHERE id = ?").get(id);
+  if (!existing) throw httpError(404, "Dumpster not found.");
+  const kind = assertEnum(input.placeKind || "site", ["site", "yard", "facility"], "Place");
+  const note = text(input.note, 1000, { label: "Note" });
+  const num = (v) => (v == null || v === "" || !Number.isFinite(Number(v)) ? null : Number(v));
+  let lat = num(input.lat);
+  let lng = num(input.lng);
+  let address = text(input.address, 240, { label: "Address" });
+  let customerId = null;
+  let customerName = "";
+  let facilityId = null;
+  let status;
+  const today = companyToday();
+  const now = nowIso();
+
+  let yardRow = null;
+  if (kind === "yard") {
+    status = "in_yard";
+    const active = db.prepare("SELECT * FROM yards WHERE active = 1 ORDER BY sort_order, created_at").all();
+    if (input.yardId) yardRow = requireYard(String(input.yardId));
+    else if (active.length === 1) yardRow = active[0];
+    else if (existing.yard_id && active.some((y) => y.id === existing.yard_id)) yardRow = active.find((y) => y.id === existing.yard_id);
+    else yardRow = requireYard(defaultYard()?.id || "");
+    address = yardRow.address;
+    lat = yardRow.lat;
+    lng = yardRow.lng;
+  } else if (kind === "facility") {
+    status = "at_dump";
+    if (!input.facilityId) throw httpError(400, "Pick the dump facility.");
+    const placed = await placeFromFacility(input.facilityId);
+    facilityId = placed.facilityId;
+    address = placed.address;
+    lat = placed.lat ?? null;
+    lng = placed.lng ?? null;
+  } else {
+    status = "on_site";
+    if (input.customerId) {
+      const customer = db.prepare("SELECT id, name FROM customers WHERE id = ?").get(String(input.customerId));
+      if (!customer) throw httpError(400, "That customer is not in the list.");
+      customerId = customer.id;
+      customerName = customer.name;
+    } else {
+      customerName = text(input.customerName, 120, { label: "Customer" });
+    }
+    if (!address && lat != null && lng != null) {
+      const found = await reverseGeocode(lat, lng).catch(() => null);
+      address = found || `GPS ${lat.toFixed(5)}, ${lng.toFixed(5)}`;
+    }
+    if (!address) throw httpError(400, "Type an address or use your current location.");
+    if (lat == null || lng == null) {
+      const pin = await geocode(address).catch(() => null);
+      if (pin) {
+        lat = pin.lat;
+        lng = pin.lng;
+      }
+    }
+  }
+
+  // Drop timestamp / days-on-site
+  let droppedAt = existing.dropped_at || null;
+  let startedAt = existing.rental_started_at || null;
+  let locationSince = existing.location_since;
+  let dropReset = 0;
+  const newYardId = yardRow ? yardRow.id : null;
+  const movedPlace = existing.status !== status || (existing.address || "") !== address || (existing.yard_id || null) !== newYardId;
+  if (kind === "site") {
+    const wantReset = input.startCount !== undefined
+      ? !!input.startCount
+      : !(existing.status === "on_site" && !movedPlace);
+    if (wantReset) {
+      if (input.dropDate) {
+        const d = assertDate(input.dropDate, "Drop date");
+        droppedAt = dropStampForDate(d);
+      } else {
+        droppedAt = now;
+      }
+      startedAt = droppedAt;
+      locationSince = companyDate(droppedAt);
+      dropReset = 1;
+    }
+  } else {
+    droppedAt = null;
+    startedAt = null;
+    if (movedPlace) locationSince = today;
+  }
+
+  db.exec("BEGIN");
+  try {
+    db.prepare(
+      `UPDATE dumpsters SET status=?, customer_name=?, customer_id=?, address=?, lat=?, lng=?, facility_id=?,
+        location_since=?, dropped_at=?, rental_started_at=?, yard_id=?, updated_at=? WHERE id=?`,
+    ).run(status, customerName, customerId, address, lat, lng, facilityId, locationSince, droppedAt, startedAt, newYardId, now, id);
+    db.prepare(
+      `INSERT INTO dumpster_location_history (
+        id, dumpster_id, changed_at, changed_by_id, changed_by_name, changed_by_role, place_kind, status,
+        customer_id, customer_name, facility_id, address, lat, lng, note, drop_reset, dropped_at,
+        prev_status, prev_customer_name, prev_address, yard_id, yard_name
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      randomUUID(), id, now, user?.id || null, user?.name || "", user?.role || "", kind, status,
+      customerId, customerName, facilityId, address, lat, lng, note, dropReset, kind === "site" ? droppedAt : null,
+      existing.status, existing.customer_name || "", existing.address || "", newYardId, yardRow?.name || "",
+    );
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+  changed();
+  return { dumpster: dumpsterById(id), history: locationHistory(id) };
+}
+
+// ---------- Daily pre-trip hard lock for drivers ----------
+// "Today" for the pre-trip lock is the company calendar day (settings.company_tz).
+export function pretripToday() {
+  return companyToday();
+}
+
+function trucksForDriverToday(driverId, day) {
+  const ids = new Set();
+  const driver = db.prepare("SELECT truck_id FROM drivers WHERE id = ?").get(driverId);
+  if (driver?.truck_id) ids.add(driver.truck_id);
+  for (const row of db.prepare(
+    "SELECT DISTINCT truck_id FROM jobs WHERE driver_id = ? AND scheduled_date = ? AND truck_id IS NOT NULL AND status != 'cancelled'",
+  ).all(driverId, day)) ids.add(row.truck_id);
+  return [...ids];
+}
+
+function pretripState(driverId, truckId, day) {
+  const { status, failedLabels: blocking, defectLabels } = inspectionStatus(driverId, truckId, day);
+  return { status, failedLabels: blocking, defectLabels };
+}
+
+export function driverPretripLock(driverId) {
+  const day = pretripToday();
+  const truckIds = trucksForDriverToday(driverId, day);
+  const trucks = truckIds.map((truckId) => {
+    const truck = db.prepare("SELECT name FROM trucks WHERE id = ?").get(truckId);
+    return { truckId, truckName: truck?.name || "Truck", ...pretripState(driverId, truckId, day) };
+  });
+  const locked = trucks.some((t) => t.status !== "done");
+  const missing = trucks.filter((t) => t.status === "missing");
+  const failed = trucks.filter((t) => t.failedLabels.length);
+  const parts = [];
+  if (locked) {
+    if (!trucks.length) {
+      parts.push("No truck is assigned to you today, so there is no pre-trip to complete. Ask the office to assign your truck.");
+    } else {
+      if (missing.length) parts.push(`Complete today's pre-trip inspection (DVIR) for ${missing.map((t) => t.truckName).join(", ")} to unlock your loads.`);
+      if (failed.length) {
+        parts.push(`${failed.map((t) => t.truckName).join(", ")} has an out-of-service defect (${failed.flatMap((t) => t.failedLabels).join(", ")}). Loads stay locked until a mechanic or the office certifies it repaired.`);
+      }
+    }
+  }
+  return { locked, date: day, trucks, message: parts.join(" ") };
+}
+
+// Throws 403 when a driver has not passed today's pre-trip. Optionally checks one truck.
+export function assertDriverPretripUnlocked(user, truckId) {
+  if (!user || user.role !== "driver" || !user.driverId) return;
+  const lock = driverPretripLock(user.driverId);
+  if (lock.locked) throw httpError(403, lock.message);
+  if (truckId) {
+    const state = pretripState(user.driverId, truckId, lock.date);
+    if (state.status !== "done") {
+      const truck = db.prepare("SELECT name FROM trucks WHERE id = ?").get(truckId);
+      const name = truck?.name || "this truck";
+      throw httpError(403, state.status === "failed"
+        ? `${name} has an out-of-service defect (${state.failedLabels.join(", ")}). Loads stay locked until it is certified repaired.`
+        : `Complete today's pre-trip inspection (DVIR) for ${name} to unlock your loads.`);
+    }
+  }
+}
+
+// ---------- Dump-completed notifications (office only, in-app) ----------
+const DUMP_JOB_TYPES = new Set(["swap", "pickup_return", "straight_pickup"]);
+
+function ticketForJob(jobId) {
+  if (!jobId) return null;
+  return db.prepare(
+    "SELECT ticket_number, net_lb FROM attachments WHERE job_id = ? AND kind = 'weight_ticket' ORDER BY created_at DESC LIMIT 1",
+  ).get(jobId) || null;
+}
+
+export function recordDumpNotification({ jobId = null, dumpTripId = null, dumpsterId = null, facilityId = null, driverId = null, tons = null }) {
+  const job = jobId ? db.prepare("SELECT * FROM jobs WHERE id = ?").get(jobId) : null;
+  const can = dumpsterId ? db.prepare("SELECT number FROM dumpsters WHERE id = ?").get(dumpsterId) : null;
+  const facility = facilityId ? db.prepare("SELECT name FROM facilities WHERE id = ?").get(facilityId) : null;
+  const driver = driverId ? db.prepare("SELECT name FROM drivers WHERE id = ?").get(driverId) : null;
+  const ticket = ticketForJob(jobId);
+  const stamp = nowIso();
+  db.prepare(
+    `INSERT INTO notifications (id, kind, created_at, job_id, dump_trip_id, dumpster_id, can_number, driver_id, driver_name,
+      facility_id, facility_name, customer_id, customer_name, ticket_number, net_lb, tons, occurred_at)
+     VALUES (?, 'dump_completed', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    randomUUID(), stamp, jobId, dumpTripId, dumpsterId, can?.number || "", driverId, driver?.name || "",
+    facilityId, facility?.name || "", job?.customer_id || null, job?.customer_name || "",
+    ticket?.ticket_number || "", ticket?.net_lb ?? null, tons, stamp,
+  );
+}
+
+function mapNotification(r, userId) {
+  return {
+    id: r.id,
+    kind: r.kind,
+    createdAt: r.created_at,
+    occurredAt: r.occurred_at,
+    jobId: r.job_id || null,
+    dumpTripId: r.dump_trip_id || null,
+    canNumber: r.can_number,
+    driverName: r.driver_name,
+    facilityName: r.facility_name,
+    customerId: r.customer_id || null,
+    customerName: r.customer_name,
+    ticketNumber: r.ticket_number,
+    netLb: r.net_lb,
+    tons: r.tons,
+    read: !!r.read_at,
+  };
+}
+
+export function listNotifications(user, limit = 50) {
+  const rows = db.prepare(
+    `SELECT n.*, r.read_at FROM notifications n
+     LEFT JOIN notification_reads r ON r.notification_id = n.id AND r.user_id = ?
+     ORDER BY n.created_at DESC LIMIT ?`,
+  ).all(user.id, limit);
+  const unread = db.prepare(
+    `SELECT COUNT(*) AS n FROM notifications n
+     WHERE NOT EXISTS (SELECT 1 FROM notification_reads r WHERE r.notification_id = n.id AND r.user_id = ?)`,
+  ).get(user.id).n;
+  return { notifications: rows.map((r) => mapNotification(r, user.id)), unread };
+}
+
+export function markNotificationRead(user, id) {
+  db.prepare(
+    "INSERT INTO notification_reads (notification_id, user_id, read_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+  ).run(id, user.id, nowIso());
+  return listNotifications(user);
+}
+
+export function markAllNotificationsRead(user) {
+  db.prepare(
+    `INSERT INTO notification_reads (notification_id, user_id, read_at)
+     SELECT id, ?, ? FROM notifications WHERE true ON CONFLICT DO NOTHING`,
+  ).run(user.id, nowIso());
+  return listNotifications(user);
+}
+
+// ---------- Customer history (read-only) ----------
+export function customerHistory(customerId, { from = "", to = "" } = {}) {
+  const customer = db.prepare("SELECT * FROM customers WHERE id = ?").get(customerId);
+  if (!customer) throw httpError(404, "Customer not found.");
+  const clauses = ["(j.customer_id = ? OR (j.customer_id IS NULL AND lower(j.customer_name) = lower(?)))"];
+  const params = [customerId, customer.name];
+  if (from) { clauses.push("j.scheduled_date >= ?"); params.push(assertDate(from, "From")); }
+  if (to) { clauses.push("j.scheduled_date <= ?"); params.push(assertDate(to, "To")); }
+  const jobs = db.prepare(
+    `${JOB_SELECT} WHERE ${clauses.join(" AND ")} ORDER BY j.scheduled_date DESC, j.created_at DESC`,
+  ).all(...params).map(mapJob);
+  const jobIds = jobs.map((j) => j.id);
+  const attachments = jobIds.length
+    ? db.prepare(`${ATTACHMENT_SELECT} WHERE a.job_id IN (${jobIds.map(() => "?").join(",")}) ORDER BY a.created_at`).all(...jobIds).map(mapAttachment)
+    : [];
+  const trips = jobIds.length
+    ? db.prepare(`${TRIP_SELECT} WHERE t.job_id IN (${jobIds.map(() => "?").join(",")})`).all(...jobIds).map(mapTrip)
+    : [];
+  const history = jobs.map((job) => ({
+    ...job,
+    attachments: attachments.filter((a) => a.jobId === job.id),
+    dumpTrips: trips.filter((t) => t.jobId === job.id),
+  }));
+  let totalTons = 0;
+  for (const a of attachments) if (a.kind === "weight_ticket" && a.netLb != null) totalTons += a.netLb / 2000;
+  for (const t of trips) {
+    const hasTicket = attachments.some((a) => a.kind === "weight_ticket" && a.jobId === t.jobId);
+    if (t.tonnage != null && !hasTicket) totalTons += t.tonnage;
+  }
+  const cansOnSite = listDumpsters().filter((c) => !c.retired && c.status === "on_site" && (
+    c.customerId === customerId || (!c.customerId && c.customerName && c.customerName.toLowerCase() === customer.name.toLowerCase())
+  )).map((c) => ({ id: c.id, number: c.number, sizeLabel: c.sizeLabel, address: c.address, daysOnSite: c.daysOnSite, droppedAt: c.droppedAt }));
+  return {
+    customer: { id: customer.id, name: customer.name, company: customer.company },
+    summary: {
+      jobs: jobs.length,
+      totalTons: Math.round(totalTons * 100) / 100,
+      cansOnSite,
+    },
+    jobs: history,
+  };
+}
+
+export function searchTickets(q) {
+  const needle = String(q || "").trim();
+  if (!needle) return [];
+  return db.prepare(
+    `SELECT a.id, a.ticket_number, a.net_lb, a.ticket_fee, a.job_id, a.dump_trip_id,
+       j.customer_name, j.customer_id, j.scheduled_date, j.job_type, j.address
+     FROM attachments a LEFT JOIN jobs j ON j.id = a.job_id
+     WHERE a.kind = 'weight_ticket' AND a.ticket_number LIKE ? ESCAPE '\\'
+     ORDER BY a.created_at DESC LIMIT 20`,
+  ).all(`%${needle.replace(/[\\%_]/g, (c) => `\\${c}`)}%`).map((r) => ({
+    attachmentId: r.id,
+    ticketNumber: r.ticket_number,
+    netLb: r.net_lb,
+    ticketFee: r.ticket_fee,
+    jobId: r.job_id,
+    dumpTripId: r.dump_trip_id,
+    customerName: r.customer_name || "",
+    customerId: r.customer_id || null,
+    scheduledDate: r.scheduled_date || null,
+    jobType: r.job_type || null,
+    address: r.address || "",
+    url: `/api/files/${r.id}`,
+  }));
+}

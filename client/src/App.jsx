@@ -1,0 +1,81 @@
+import { useCallback, useEffect, useState } from "react";
+import { api } from "./api.js";
+import { YardProvider } from "./yard.jsx";
+import Login from "./pages/Login.jsx";
+import Dispatch from "./pages/Dispatch.jsx";
+import Jobs from "./pages/Jobs.jsx";
+import Dumpsters from "./pages/Dumpsters.jsx";
+import MapPage from "./pages/MapPage.jsx";
+import Yards from "./pages/Yards.jsx";
+import Facilities from "./pages/Facilities.jsx";
+import Inspections from "./pages/Inspections.jsx";
+import Trucks from "./pages/Trucks.jsx";
+import Drivers from "./pages/Drivers.jsx";
+import Customers from "./pages/Customers.jsx";
+import Reports from "./pages/Reports.jsx";
+import Settings from "./pages/Settings.jsx";
+import DriverDay from "./pages/DriverDay.jsx";
+import CustomerRequest from "./pages/CustomerRequest.jsx";
+import DvirPrint from "./pages/DvirPrint.jsx";
+import Shell from "./components/Shell.jsx";
+
+function useRoute() {
+  const [path, setPath] = useState(window.location.pathname);
+  useEffect(() => {
+    const onPop = () => setPath(window.location.pathname);
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+  const navigate = useCallback((to) => {
+    window.history.pushState({}, "", to);
+    setPath(to);
+  }, []);
+  return [path, navigate];
+}
+
+export default function App() {
+  const [user, setUser] = useState(undefined);
+  const [path, navigate] = useRoute();
+  const [focus, setFocus] = useState(null); // { jobId } | { customerId } opened from search / notifications
+  useEffect(() => {
+    const out = () => setUser(null);
+    window.addEventListener("haul:unauthorized", out);
+    api("/api/auth/me").then((d) => setUser(d.user)).catch(() => setUser(null));
+    return () => window.removeEventListener("haul:unauthorized", out);
+  }, []);
+  async function logout() {
+    await api("/api/auth/logout", { method: "POST" }).catch(() => {});
+    setUser(null);
+    navigate("/");
+  }
+  if (path.startsWith("/r/")) return <CustomerRequest token={path.split("/")[2]} />;
+  if (user === undefined) return <div className="boot">Loading the yard…</div>;
+  if (!user) return <Login onLogin={setUser} />;
+  if (path.startsWith("/dvir/")) return <DvirPrint id={path.split("/")[2]} />;
+  if (user.role === "driver") return <DriverDay user={user} onLogout={logout} />;
+  const page = path.startsWith("/jobs") ? <Jobs focusJobId={focus?.jobId || ""} onFocusDone={() => setFocus(null)} />
+    : path.startsWith("/dumpsters") ? <Dumpsters />
+    : path.startsWith("/map") ? <MapPage />
+    : path.startsWith("/yards") ? <Yards />
+    : path.startsWith("/facilities") ? <Facilities focusTripId={focus?.tripId || ""} onFocusDone={() => setFocus(null)} />
+    : path.startsWith("/inspections") ? <Inspections />
+    : path.startsWith("/trucks") ? <Trucks />
+    : path.startsWith("/drivers") ? <Drivers />
+    : path.startsWith("/reports") ? <Reports />
+    : path.startsWith("/settings") ? <Settings />
+    : path.startsWith("/customers") ? <Customers focusCustomerId={focus?.customerId || ""} onFocusDone={() => setFocus(null)} onOpenJob={({ jobId }) => { setFocus({ jobId }); navigate("/jobs"); }} />
+    : <Dispatch navigate={navigate} onOpenJob={({ jobId }) => { setFocus({ jobId }); navigate("/jobs"); }} onOpenTrip={(tripId) => { setFocus({ tripId }); navigate("/facilities"); }} />;
+  return (
+    <YardProvider>
+      <Shell
+        user={user}
+        path={path}
+        navigate={navigate}
+        onLogout={logout}
+        onOpenJob={({ jobId }) => { setFocus({ jobId }); navigate("/jobs"); }}
+        onOpenTrip={(tripId) => { setFocus({ tripId }); navigate("/facilities"); }}
+        onOpenCustomer={(customerId) => { setFocus({ customerId }); navigate("/customers"); }}
+      >{page}</Shell>
+    </YardProvider>
+  );
+}

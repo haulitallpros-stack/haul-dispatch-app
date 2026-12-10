@@ -1,0 +1,138 @@
+import { useEffect, useState } from "react";
+import { api } from "../api.js";
+import { JOB_TYPES } from "../model.js";
+import { useYard } from "../yard.jsx";
+import { Drawer, Field } from "./Shell.jsx";
+import { Gallery, Uploader } from "./Gallery.jsx";
+import NavigateButton from "./NavigateButton.jsx";
+
+const empty = (date) => ({
+  customerName: "", customerPhone: "", address: "", jobType: "dropoff", sizeId: "", dumpsterId: "",
+  facilityId: "", scheduledDate: date, driverId: "", truckId: "", notes: "", status: "scheduled",
+});
+
+export default function JobDrawer({ job, defaultDate, onClose }) {
+  const { data, reload, notify } = useYard();
+  const [form, setForm] = useState(job ? { ...job } : empty(defaultDate));
+  const [siteQuery, setSiteQuery] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [files, setFiles] = useState([]);
+  const set = (key) => (e) => setForm((f) => ({ ...f, [key]: e.target.value }));
+
+  useEffect(() => {
+    if (!job) return;
+    api(`/api/attachments?jobId=${job.id}`).then((d) => setFiles(d.attachments)).catch(() => {});
+  }, [job]);
+
+  const sizes = data.sizes.filter((s) => s.active || s.id === form.sizeId);
+  const cans = data.dumpsters.filter((c) => !c.retired && (!form.sizeId || c.sizeId === form.sizeId));
+  const dumping = ["pickup", "swap", "junk", "pickup_return", "straight_pickup"].includes(form.jobType);
+  const yardList = (data.yards || []).filter((y) => y.active || y.id === form.returnYardId);
+  const yardBound = form.jobType === "swap" || form.jobType === "straight_pickup";
+  const truck = data.trucks.find((t) => t.id === form.truckId);
+  const fallbackYard = (truck?.yardId && yardList.find((y) => y.id === truck.yardId)) || yardList.find((y) => y.isDefault);
+
+  async function save(event) {
+    event.preventDefault();
+    setBusy(true);
+    setError("");
+    try {
+      const body = { ...form, sizeId: form.jobType === "junk" ? null : form.sizeId, dumpsterId: form.dumpsterId || null, facilityId: dumping ? form.facilityId || null : null, returnYardId: yardBound ? form.returnYardId || null : null, driverId: form.driverId || null, truckId: form.truckId || null };
+      const result = job
+        ? await api(`/api/jobs/${job.id}`, { method: "PATCH", body })
+        : await api("/api/jobs", { method: "POST", body });
+      if (result.effect) notify(result.effect);
+      if (result.warning) notify(result.warning);
+      await reload();
+      onClose();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Drawer title={job ? job.customerName : "New job"} onClose={onClose}>
+      <form onSubmit={save}>
+        {error ? <p className="error">{error}</p> : null}
+        <Field label="Customer">
+          <select value={form.customerId || ""} onChange={(e) => {
+            const customer = (data.customers || []).find((item) => item.id === e.target.value);
+            setForm((f) => ({
+              ...f,
+              customerId: e.target.value,
+              customerName: customer?.name || f.customerName,
+              customerPhone: customer?.phone || customer?.mobile || f.customerPhone,
+              address: customer?.sites?.[0]?.address || customer?.billingAddress || f.address,
+            }));
+          }}>
+            <option value="">Type a name, or pick a saved customer</option>
+            {(data.customers || []).map((customer) => <option key={customer.id} value={customer.id}>{customer.name}</option>)}
+          </select>
+        </Field>
+        {form.customerId ? (
+          <div className="seg">
+            {(data.customers.find((c) => c.id === form.customerId)?.sites || []).map((site) => (
+              <button type="button" key={site.id} onClick={() => setForm((f) => ({ ...f, address: site.address }))}>{site.label || site.address}</button>
+            ))}
+          </div>
+        ) : null}
+        <Field label="Or search sites"><input value={siteQuery} onChange={(e) => setSiteQuery(e.target.value)} placeholder="Previous address or can on site" /></Field>
+        {siteQuery ? (
+          <div className="stack">
+            {(data.customers || []).flatMap((c) => c.sites.map((s) => ({ ...s, customer: c }))).filter((s) => `${s.address} ${s.customer.name}`.toLowerCase().includes(siteQuery.toLowerCase())).slice(0, 6).map((s) => (
+              <button type="button" className="btn secondary" key={s.id} onClick={() => setForm((f) => ({ ...f, customerId: s.customer.id, customerName: s.customer.name, customerPhone: s.customer.phone, address: s.address }))}>{s.customer.name} · {s.address}</button>
+            ))}
+            {data.dumpsters.filter((c) => c.status === "on_site" && `${c.number} ${c.address} ${c.customerName}`.toLowerCase().includes(siteQuery.toLowerCase())).slice(0, 6).map((c) => (
+              <button type="button" className="btn secondary" key={c.id} onClick={() => setForm((f) => ({ ...f, jobType: "swap", address: c.address, customerName: c.customerName || f.customerName, dumpsterId: c.id, sizeId: c.sizeId }))}>Can {c.number} on site · start a swap</button>
+            ))}
+          </div>
+        ) : null}
+        <Field label="Name on the stop"><input value={form.customerName} onChange={set("customerName")} required /></Field>
+        <Field label="Phone"><input value={form.customerPhone || ""} onChange={set("customerPhone")} /></Field>
+        <Field label="Address"><input value={form.address} onChange={set("address")} required /></Field>
+        {job && form.address ? <div className="nav-row" style={{ marginTop: -6, marginBottom: 14 }}><NavigateButton address={form.address} lat={form.address === job.address ? job.lat : null} lng={form.address === job.address ? job.lng : null} label="Navigate to stop" /></div> : null}
+        <Field label="Job type"><div className="seg big">{JOB_TYPES.map((t) => <button type="button" key={t.id} aria-pressed={form.jobType === t.id} onClick={() => setForm((f) => ({ ...f, jobType: t.id }))}>{t.label}</button>)}</div></Field>
+        {form.jobType !== "junk" ? (
+          <Field label="Size"><div className="seg">{sizes.map((s) => <button type="button" key={s.id} aria-pressed={form.sizeId === s.id} onClick={() => setForm((f) => ({ ...f, sizeId: s.id }))}>{s.label}</button>)}</div></Field>
+        ) : null}
+        {form.jobType !== "junk" ? (
+          <Field label="Suggested can" hint="The driver still confirms the painted number before the stop can be finished.">
+            <select value={form.dumpsterId || ""} onChange={set("dumpsterId")}>
+              <option value="">None yet</option>
+              {cans.map((c) => <option key={c.id} value={c.id}>{c.number} · {c.sizeLabel} · {c.status.replaceAll("_", " ")}</option>)}
+            </select>
+          </Field>
+        ) : null}
+        {dumping ? (
+          <Field label="Dump facility"><select value={form.facilityId || ""} onChange={set("facilityId")}><option value="">Choose later</option>{data.facilities.filter((f) => f.active).map((f) => <option key={f.id} value={f.id}>{f.name}</option>)}</select></Field>
+        ) : null}
+        {yardBound && yardList.length > 1 ? (
+          <Field label="Return to yard" hint="Where the full can goes after the dump. Optional.">
+            <select value={form.returnYardId || ""} onChange={set("returnYardId")}>
+              <option value="">{fallbackYard ? `${fallbackYard.name} (${truck?.yardId === fallbackYard.id ? "truck's home yard" : "default yard"})` : "Default yard"}</option>
+              {yardList.map((y) => <option key={y.id} value={y.id}>{y.name}</option>)}
+            </select>
+          </Field>
+        ) : null}
+        <Field label="Date"><input type="date" value={form.scheduledDate} onChange={set("scheduledDate")} required /></Field>
+        <Field label="Driver"><select value={form.driverId || ""} onChange={(e) => { const driver = data.drivers.find((d) => d.id === e.target.value); setForm((f) => ({ ...f, driverId: e.target.value, truckId: driver?.truckId || f.truckId })); }}><option value="">Unassigned</option>{data.drivers.filter((d) => d.active).map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}</select></Field>
+        <Field label="Truck"><select value={form.truckId || ""} onChange={set("truckId")}><option value="">No truck</option>{data.trucks.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}</select></Field>
+        {job ? <Field label="Status"><select value={form.status} onChange={set("status")}><option value="scheduled">Scheduled</option><option value="en_route">En route</option><option value="done">Done</option><option value="cancelled">Cancelled</option></select></Field> : null}
+        <Field label="Notes"><textarea value={form.notes || ""} onChange={set("notes")} /></Field>
+        <button className="btn" disabled={busy} type="submit">{busy ? "Saving…" : "Save job"}</button>
+        {job?.requestToken ? <p>Customer link (copy and send it yourself): {window.location.origin}/r/{job.requestToken}</p> : null}
+      </form>
+      {job ? (
+        <>
+          <h3>Photos and tickets</h3>
+          <Gallery attachments={files} />
+          <Uploader kind="photo" jobId={job.id} dumpsterId={job.dumpsterId} facilities={data.facilities} onDone={() => api(`/api/attachments?jobId=${job.id}`).then((d) => setFiles(d.attachments))} />
+          {job.jobType !== "dropoff" ? <Uploader kind="weight_ticket" jobId={job.id} dumpTripId={data.dumpTrips.find((t) => t.jobId === job.id)?.id} facilities={data.facilities} onDone={() => api(`/api/attachments?jobId=${job.id}`).then((d) => setFiles(d.attachments))} /> : null}
+        </>
+      ) : null}
+    </Drawer>
+  );
+}

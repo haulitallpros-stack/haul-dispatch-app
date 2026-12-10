@@ -1,0 +1,15 @@
+node_modules
+dist
+data
+*.log
+.DS_Store
+.env
+.env.*
+!.env.example
+*.db
+*.db-wal
+*.db-shm
+backups/
+uploads/
+*.tar.gz
+*.patch

@@ -1,0 +1,576 @@
+import { spawn, spawnSync } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
+import * as XLSX from "xlsx";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { randomUUID } from "node:crypto";
+import { fileURLToPath } from "node:url";
+
+const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), "haul-check-"));
+const child = spawn(process.execPath, ["server/index.js"], {
+  cwd: root,
+  env: { ...process.env, DATA_DIR: dir, PORT: "0", GEOCODE_DISABLED: "1", NODE_ENV: "test", BACKUP_TOKEN: "selfcheck-backup-token-1234" },
+  stdio: ["ignore", "pipe", "pipe"],
+});
+
+let logs = "";
+child.stdout.on("data", (buf) => {
+  logs += buf.toString();
+});
+child.stderr.on("data", (buf) => {
+  logs += buf.toString();
+});
+
+const port = await new Promise((resolve, reject) => {
+  const timer = setTimeout(() => reject(new Error("server did not start\n" + logs)), 15000);
+  child.stdout.on("data", () => {
+    const match = logs.match(/LISTENING (\d+)/);
+    if (match) {
+      clearTimeout(timer);
+      resolve(match[1]);
+    }
+  });
+  child.on("exit", (code) => {
+    clearTimeout(timer);
+    reject(new Error("server exited " + code + "\n" + logs));
+  });
+});
+
+const base = `http://127.0.0.1:${port}`;
+function client() {
+  let cookie = "";
+  return async function request(pathname, opts = {}) {
+    const res = await fetch(base + pathname, {
+      method: opts.method || "GET",
+      headers: {
+        ...(opts.body ? { "Content-Type": "application/json" } : {}),
+        ...(cookie ? { Cookie: cookie } : {}),
+      },
+      body: opts.body ? JSON.stringify(opts.body) : undefined,
+    });
+    const set = typeof res.headers.getSetCookie === "function" ? res.headers.getSetCookie() : [];
+    if (set[0]) cookie = set[0].split(";")[0];
+    const text = await res.text();
+    const type = res.headers.get("content-type") || "";
+    const data = type.includes("json") && text ? JSON.parse(text) : { raw: true, bytes: text.length };
+    if (!res.ok) {
+      const err = new Error(`${opts.method || "GET"} ${pathname} -> ${res.status} ${data?.error || text}`);
+      err.status = res.status;
+      err.data = data;
+      throw err;
+    }
+    return data;
+  };
+}
+
+function assert(cond, message) {
+  if (!cond) throw new Error(message);
+}
+
+const tinyPng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+try {
+  const admin = client();
+  await admin("/api/auth/login", { method: "POST", body: { username: "admin", password: "dispatch" } });
+  const state = await admin("/api/state");
+  assert(state.trucks.length === 1 && state.trucks[0].name === "Unit 1", "one real truck");
+  assert(state.dumpsters.length === 19, "19 dumpsters");
+  assert(state.dumpsters.every((d) => d.status === "in_yard" && !d.retired), "every can starts in the yard");
+  const numbers = new Set(state.dumpsters.map((d) => d.number));
+  for (const number of ["15-00", "15-01", "15-02", "21-00", "21-13", "30-00", "30-01"]) {
+    assert(numbers.has(number), "missing " + number);
+  }
+  assert(!numbers.has("15-03") && !numbers.has("21-14") && !numbers.has("20-01"), "old numbers removed");
+  const yards = Object.fromEntries(state.sizes.map((s) => [s.yards, state.dumpsters.filter((d) => d.sizeYards === s.yards).length]));
+  assert(yards[15] === 3 && yards[20] === 14 && yards[30] === 2, "size counts " + JSON.stringify(yards));
+  const unit = state.pretrip.trucks.find((t) => t.truckName === "Unit 1");
+  assert(unit.rollup === "missing", "unit 1 pre-trip missing");
+  for (const name of ["Maria Santos", "Derek Alvarez", "Aisha Rahman"]) {
+    const row = unit.drivers.find((d) => d.driverName === name);
+    assert(row && row.status === "missing", name + " missing on the truck");
+    const driverRow = state.pretrip.drivers.find((d) => d.driverName === name);
+    assert(driverRow.trucks.some((t) => t.truckName === "Unit 1" && t.status === "missing"), name + " column missing");
+  }
+
+  const maria = client();
+  await maria("/api/auth/login", { method: "POST", body: { driverId: "driver-maria", pin: "1234" } });
+  let blocked = false;
+  try {
+    await maria("/api/jobs/job-rino", { method: "PATCH", body: { status: "done" } });
+  } catch (err) {
+    blocked = [400, 403].includes(err.status) && /pre-trip/i.test(err.data.error);
+  }
+  assert(blocked, "maria blocked before pre-trip");
+  const lockedRoute = await maria("/api/my/route");
+  assert(lockedRoute.pretripLock.locked && lockedRoute.jobs.length === 0 && lockedRoute.lockedJobs > 0, "loads are hidden until the pre-trip is signed");
+  assert(lockedRoute.checklist.length >= 35, "DVIR checklist is served to the driver");
+  assert(lockedRoute.checklist.every((item) => item.sectionName), "every item has a section");
+
+  const checklist = lockedRoute.checklist;
+  const dvir = (truckId, items, { fails = {}, ...over } = {}) => ({
+    truckId,
+    odometer: 84220,
+    confirmed: true,
+    signatureImage: tinyPng,
+    performedAt: new Date().toISOString(),
+    clientId: randomUUID(),
+    results: items.map((item) => (fails[item.id]
+      ? { itemId: item.id, result: "fail", note: fails[item.id].note ?? "Needs a look", outOfService: !!fails[item.id].oos, photos: fails[item.id].photos || [] }
+      : { itemId: item.id, result: "pass", note: "" })),
+    ...over,
+  });
+  const post = (who, body) => who("/api/inspections", { method: "POST", body });
+  async function rejects(promise, pattern, label) {
+    try {
+      await promise;
+    } catch (err) {
+      assert(err.status && /./.test(err.data.error) && pattern.test(err.data.error), `${label}: ${err.data?.error}`);
+      return;
+    }
+    throw new Error(`${label}: expected a rejection`);
+  }
+  // the seeded demo report left a backup-alarm defect open on Unit 1: the next driver must acknowledge it first
+  const priorAlarm = lockedRoute.dvirReview["truck-1"];
+  assert(priorAlarm.length === 1 && priorAlarm[0].itemLabel === "Backup alarm" && priorAlarm[0].status === "open", "prior open defect is shown before the pre-trip");
+  const ack = (list) => ({ reviewedDefectIds: list.map((d) => d.id), reviewConfirmed: true, reviewSignatureImage: tinyPng });
+  await rejects(post(maria, dvir("truck-1", checklist)), /Review the last report/, "unreviewed prior defect");
+  // every item must be answered, a fail needs a note, odometer and signature are required
+  await rejects(post(maria, dvir("truck-1", checklist.slice(1))), /every item/i, "unanswered item");
+  await rejects(post(maria, dvir("truck-1", checklist, { fails: { "item-horn": { note: "" } } })), /Describe the defect/, "fail without note");
+  await rejects(post(maria, dvir("truck-1", checklist, { odometer: "" })), /odometer/i, "no odometer");
+  await rejects(post(maria, dvir("truck-1", checklist, { signatureImage: "" })), /signature/i, "no signature");
+  await rejects(post(maria, dvir("truck-1", checklist, { confirmed: false })), /certify/i, "no certification");
+  const mariaBody = dvir("truck-1", checklist, { ...ack(priorAlarm), notes: "Morning check", gps: { lat: 47.185, lng: -122.29, accuracy: 12 } });
+  const first = await post(maria, mariaBody);
+  assert(first.inspection.outcome === "no_defects" && first.inspection.results.length === checklist.length, "all-pass DVIR has no defects");
+  assert(first.inspection.results.every((r) => r.section && r.result === "pass"), "every item recorded Pass with its section");
+  assert(first.inspection.gps && first.inspection.signatureUrl.includes("/signature"), "gps and signature saved");
+  const again = await post(maria, mariaBody);
+  assert(again.inspection.id === first.inspection.id, "a retried sync does not duplicate the DVIR");
+  await rejects(post(maria, dvir("truck-1", checklist, ack(priorAlarm))), /already submitted/, "second DVIR same truck and day");
+  let needsNumber = false;
+  try {
+    await maria("/api/jobs/job-rino", { method: "PATCH", body: { status: "done" } });
+  } catch (err) {
+    needsNumber = /Confirm the can number/.test(err.data.error);
+  }
+  assert(needsNumber, "driver must confirm the can number");
+  const proof = { file: tinyPng, takenAt: new Date().toISOString(), lat: 39.7511, lng: -104.9988 };
+  let needsPhoto = false;
+  try {
+    await maria("/api/jobs/job-rino", { method: "PATCH", body: { status: "done", dumpsterNumber: "21-01" } });
+  } catch (err) {
+    needsPhoto = /proof photo/.test(err.data.error);
+  }
+  assert(needsPhoto, "drop requires a proof photo");
+  const done = await maria("/api/jobs/job-rino", { method: "PATCH", body: { status: "done", dumpsterNumber: "21-01", proof } });
+  assert(done.effect.includes("21-01") && done.effect.includes("on site"), done.effect);
+  const after = await admin("/api/state");
+  const can = after.dumpsters.find((d) => d.number === "21-01");
+  assert(can.status === "on_site" && can.address.includes("Ringsby") && can.droppedAt && can.daysOnSite === 0, "dropoff stamps the drop time");
+  const mariaRow = after.pretrip.drivers.find((d) => d.driverName === "Maria Santos").trucks.find((t) => t.truckId === "truck-1");
+  assert(mariaRow.status === "done", "maria pre-trip done");
+  const derekRow = after.pretrip.trucks.find((t) => t.truckId === "truck-1").drivers.find((d) => d.driverName === "Derek Alvarez");
+  assert(derekRow.status === "missing", "derek still missing after maria passed the same truck");
+
+  const derek = client();
+  await derek("/api/auth/login", { method: "POST", body: { driverId: "driver-derek", pin: "2345" } });
+  let derekBlocked = false;
+  try {
+    await derek("/api/jobs/job-wash", { method: "PATCH", body: { status: "en_route" } });
+  } catch (err) {
+    derekBlocked = /pre-trip/i.test(err.data.error);
+  }
+  assert(derekBlocked, "derek blocked even though maria passed Unit 1");
+  // an out-of-service failure (brakes) with a photo
+  const derekDvir = await post(derek, dvir("truck-1", checklist, { ...ack(priorAlarm), odometer: 84221, fails: { "item-brakes": { note: "Pedal sinks slowly", photos: [tinyPng] } } }));
+  assert(derekDvir.inspection.outcome === "defects_found" && derekDvir.inspection.outOfService, "brakes fail is defects found and out of service");
+  const brakeRow = derekDvir.inspection.results.find((r) => r.itemId === "item-brakes");
+  assert(brakeRow.outOfService && brakeRow.photos.length === 1 && brakeRow.defectId, "brake defect is flagged out of service with its photo");
+  assert(derekDvir.inspection.defects.length === 1 && derekDvir.inspection.defects[0].status === "open", "failed item opened a defect");
+  let failBlocked = false;
+  try {
+    await derek("/api/jobs/job-wash", { method: "PATCH", body: { status: "en_route" } });
+  } catch (err) {
+    failBlocked = err.status === 403 && /out-of-service defect \(Service brakes/.test(err.data.error);
+  }
+  assert(failBlocked, "an out-of-service failure keeps the loads locked");
+  const derekRoute = await derek("/api/my/route");
+  assert(derekRoute.pretripLock.locked && derekRoute.jobs.length === 0, "derek's loads are hidden");
+  const failedBoard = await admin("/api/state");
+  const failedTruck = failedBoard.pretrip.trucks.find((t) => t.truckId === "truck-1");
+  assert(failedTruck.rollup === "failed", "truck rollup failed");
+  assert(failedTruck.drivers.find((d) => d.driverName === "Derek Alvarez").status === "failed", "derek failed on the board");
+  const openDefect = failedBoard.defects.find((d) => d.itemId === "item-brakes");
+  assert(openDefect && openDefect.outOfService && openDefect.status === "open", "defect is listed open for the office");
+
+  // repair certification (396.11(a)(3)) needs the office or a mechanic, a signature, and a reason when no repair is needed
+  await rejects(derek(`/api/defects/${openDefect.id}/repair`, { method: "POST", body: { certification: "repaired", signerName: "Derek", signatureImage: tinyPng } }), /office/i, "driver cannot certify");
+  await rejects(admin(`/api/defects/${openDefect.id}/repair`, { method: "POST", body: { certification: "repaired", signerName: "Shop Mike", signerRole: "mechanic" } }), /Sign/, "certification needs a signature");
+  await rejects(admin(`/api/defects/${openDefect.id}/repair`, { method: "POST", body: { certification: "not_needed", signerName: "Shop Mike", signerRole: "mechanic", signatureImage: tinyPng } }), /why/i, "not_needed needs a reason");
+  const certified = await admin(`/api/defects/${openDefect.id}/repair`, {
+    method: "POST",
+    body: { certification: "repaired", notes: "Replaced the brake chamber", signerName: "Shop Mike", signerRole: "mechanic", signatureImage: tinyPng },
+  });
+  assert(certified.defect.status === "repaired" && certified.defect.certification === "repaired" && certified.defect.certName === "Shop Mike" && certified.defect.certSignatureUrl, "repair certification saved");
+  await rejects(admin(`/api/defects/${openDefect.id}/repair`, { method: "POST", body: { certification: "repaired", signerName: "X", signatureImage: tinyPng } }), /already/, "cannot certify twice");
+  await derek("/api/jobs/job-wash", { method: "PATCH", body: { status: "en_route" } });
+  assert(!(await derek("/api/my/route")).pretripLock.locked, "loads unlock once the defect is certified repaired");
+
+  // next driver on the same truck must acknowledge the prior report and its repair certification (396.13(b))
+  const aisha = client();
+  await aisha("/api/auth/login", { method: "POST", body: { driverId: "driver-aisha", pin: "3456" } });
+  const aishaRoute = await aisha("/api/my/route");
+  const pending = aishaRoute.dvirReview["truck-1"];
+  const brakes = pending.find((d) => d.itemId === "item-brakes");
+  assert(pending.length === 2 && brakes.certName === "Shop Mike" && brakes.status === "repaired", "next driver is shown the open defect and the new repair certification");
+  await rejects(post(aisha, dvir("truck-1", checklist)), /Review the last report/, "must review the last report");
+  await rejects(post(aisha, dvir("truck-1", checklist, { reviewedDefectIds: pending.map((d) => d.id) })), /acknowledge/, "must sign the acknowledgement");
+  const aishaDvir = await post(aisha, dvir("truck-1", checklist, {
+    fails: { "item-horn": { note: "Weak horn", oos: false } },
+    ...ack(pending),
+  }));
+  assert(aishaDvir.inspection.review && aishaDvir.inspection.review.defects.length === 2 && aishaDvir.inspection.review.signatureUrl, "acknowledgement signature is stored with the report");
+  assert(!aishaDvir.inspection.outOfService, "a non-out-of-service failure is not flagged out of service");
+  const aishaAfter = await aisha("/api/my/route");
+  assert(!aishaAfter.pretripLock.locked, "a non-out-of-service failure does not lock the loads");
+  assert(aishaAfter.openDefects.some((d) => d.itemId === "item-horn" && !d.outOfService), "the minor defect is still shown");
+  assert((aishaAfter.dvirReview["truck-1"] || []).some((d) => d.itemId === "item-horn"), "the minor defect is shown to the next driver");
+  assert(!(aishaAfter.dvirReview["truck-1"] || []).some((d) => d.itemId === "item-brakes"), "an acknowledged repair is not shown again");
+
+  // records: filters, detail, and no way to delete
+  const byTruck = await admin("/api/inspections?truckId=truck-1");
+  assert(byTruck.inspections.length === 4, "three new DVIRs plus the earlier sample on Unit 1");
+  assert(byTruck.inspections.some((r) => !r.version), "the earlier-format report stays readable");
+  const byDriver = await admin("/api/inspections?driverId=driver-derek");
+  assert(byDriver.inspections.length === 1 && byDriver.inspections[0].outOfService, "filter by driver");
+  const today = failedBoard.today;
+  assert((await admin(`/api/inspections?from=${today}&to=${today}`)).inspections.length === 3, "filter by date range");
+  assert((await admin("/api/inspections?from=2000-01-01&to=2000-01-02")).inspections.length === 0, "date filter excludes other days");
+  const detail = (await admin(`/api/inspections/${derekDvir.inspection.id}`)).inspection;
+  assert(detail.defects[0].certification === "repaired" && detail.results.length === checklist.length, "printable report has results and the repair certification");
+  const legacy = (await admin("/api/inspections/insp-yesterday")).inspection;
+  assert(legacy.results.length > 0 && legacy.results.every((r) => r.label && r.section), "an earlier-format report still opens with its labels");
+  let noDelete = false;
+  try {
+    await admin(`/api/inspections/${derekDvir.inspection.id}`, { method: "DELETE" });
+  } catch (err) {
+    noDelete = err.status === 404;
+  }
+  assert(noDelete, "DVIRs cannot be deleted through the app");
+
+  // checklist admin: sections and items, out-of-service flag
+  const sectionAdd = await admin("/api/checklist/sections", { method: "POST", body: { name: "Yard checks" } });
+  const itemAdd = await admin("/api/checklist", { method: "POST", body: { label: "Yard gate latch", sectionId: sectionAdd.section.id, unsafeIfFailed: true } });
+  assert(itemAdd.item.unsafeIfFailed && itemAdd.item.sectionName === "Yard checks", "office can add a section and an item");
+  const secs = (await admin("/api/checklist/sections")).sections;
+  await admin("/api/checklist/sections/reorder", { method: "POST", body: { ids: [sectionAdd.section.id, ...secs.filter((x) => x.id !== sectionAdd.section.id).map((x) => x.id)] } });
+  assert((await admin("/api/checklist/sections")).sections[0].id === sectionAdd.section.id, "sections reorder");
+  await admin(`/api/checklist/${itemAdd.item.id}`, { method: "PATCH", body: { active: false } });
+
+  const truck = await admin("/api/trucks", { method: "POST", body: { name: "Unit 9", type: "Roll-off", status: "available" } });
+  const sam = await admin("/api/drivers", {
+    method: "POST",
+    body: { name: "Sam Lee", phone: "(303) 555-0100", pin: "6789", truckId: truck.truck.id, active: true },
+  });
+  const size20 = state.sizes.find((s) => s.yards === 20);
+  const created = await admin("/api/jobs", {
+    method: "POST",
+    body: {
+      customerName: "Switch Test",
+      customerPhone: "(303) 555-0101",
+      address: "100 Test St, Denver, CO",
+      jobType: "hourly",
+      scheduledDate: state.today,
+      driverId: "driver-maria",
+      truckId: truck.truck.id,
+      notes: "Mid-day truck switch",
+    },
+  });
+  let switchBlocked = false;
+  try {
+    await maria("/api/jobs/" + created.job.id, { method: "PATCH", body: { status: "en_route" } });
+  } catch (err) {
+    switchBlocked = /pre-trip/i.test(err.data.error);
+  }
+  assert(switchBlocked, "switching trucks requires a new pre-trip");
+  const checklistNow = (await maria("/api/my/route")).checklist;
+  await post(maria, dvir(truck.truck.id, checklistNow, { odometer: 10 }));
+  await maria("/api/jobs/" + created.job.id, { method: "PATCH", body: { status: "en_route" } });
+
+  const samClient = client();
+  await samClient("/api/auth/login", { method: "POST", body: { driverId: sam.driver.id, pin: "6789" } });
+  const samJob = await admin("/api/jobs", {
+    method: "POST",
+    body: {
+      customerName: "New Driver Haul",
+      address: "200 Test St, Denver, CO",
+      jobType: "dropoff",
+      sizeId: size20.id,
+      dumpsterId: "dump-21-05",
+      scheduledDate: state.today,
+      driverId: sam.driver.id,
+      truckId: truck.truck.id,
+    },
+  });
+  let samBlocked = false;
+  try {
+    await samClient("/api/jobs/" + samJob.job.id, { method: "PATCH", body: { status: "en_route" } });
+  } catch (err) {
+    samBlocked = /pre-trip/i.test(err.data.error);
+  }
+  assert(samBlocked, "a driver added later is not exempt");
+  await post(samClient, dvir(truck.truck.id, checklistNow, { odometer: 11 }));
+  const dropped = await samClient("/api/jobs/" + samJob.job.id, {
+    method: "PATCH",
+    body: { status: "done", dumpsterNumber: "21-05", proof: { file: tinyPng, takenAt: new Date().toISOString(), lat: 39.74, lng: -104.99 } },
+  });
+  assert(dropped.effect.includes("on site"), dropped.effect);
+
+  const size10 = await admin("/api/sizes", { method: "POST", body: { yards: 10, label: "10 yard" } });
+  const can10 = await admin("/api/dumpsters", {
+    method: "POST",
+    body: { number: "10-01", sizeId: size10.size.id, status: "in_yard" },
+  });
+  assert(can10.dumpster.number === "10-01" && can10.dumpster.sizeYards === 10, "new size and can");
+  await admin("/api/sizes/" + size10.size.id, { method: "PATCH", body: { active: false } });
+  let retired = false;
+  try {
+    await admin("/api/dumpsters", { method: "POST", body: { number: "10-02", sizeId: size10.size.id, status: "in_yard" } });
+  } catch (err) {
+    retired = err.status === 400;
+  }
+  assert(retired, "retired size cannot be used");
+
+  const photo = await admin("/api/attachments", {
+    method: "POST",
+    body: { kind: "photo", jobId: "job-highlands", caption: "Placement", photoLabel: "after", file: tinyPng },
+  });
+  const file = await fetch(base + "/api/files/" + photo.attachment.id, { headers: { Cookie: "sid=no" } });
+  assert(file.status === 401, "files require auth");
+  const authed = await admin("/api/files/" + photo.attachment.id);
+  assert(authed, "admin can fetch");
+  const ticket = await maria("/api/attachments", {
+    method: "POST",
+    body: {
+      kind: "weight_ticket",
+      jobId: "job-capitol",
+      dumpTripId: "trip-capitol",
+      file: tinyPng,
+      ticketNumber: "T-42",
+      facilityId: "fac-east",
+      grossLb: 20000,
+      tareLb: 8000,
+      ticketFee: 88,
+      caption: "Scale ticket",
+    },
+  });
+  assert(ticket.attachment.netLb === 12000 && ticket.attachment.ticketFee === 88, "ticket math");
+  const trip = await admin("/api/dump-trips", {
+    method: "POST",
+    body: { facilityId: "fac-north", dumpsterId: "dump-21-07", tonnage: 1.2, placeCan: true, notes: "Check" },
+  });
+  const moved = (await admin("/api/state")).dumpsters.find((d) => d.number === "21-07");
+  assert(moved.status === "at_dump" && moved.facilityId === "fac-north", "dump trip places the can");
+  assert(trip.trip.id, "trip id");
+
+  const fresh = await admin("/api/state");
+  const unit9 = fresh.pretrip.trucks.find((t) => t.truckName === "Unit 9");
+  assert(unit9 && unit9.drivers.some((d) => d.status === "done"), "new truck shows on the board");
+  const spare = fresh.dumpsters.find((d) => d.number === "21-13");
+  assert(spare, "21-13 is in the seed fleet");
+  const parked = await admin(`/api/dumpsters/${spare.id}/retired`, { method: "POST", body: { retired: true } });
+  assert(parked.dumpster.retired && parked.dumpster.number === "21-13", "retire keeps the number");
+  await admin(`/api/dumpsters/${spare.id}`, { method: "DELETE" });
+  const gone = await admin("/api/state");
+  assert(!gone.dumpsters.some((d) => d.number === "21-13"), "deleted can is gone");
+  assert(gone.dumpsters.some((d) => d.number === "21-12"), "other cans stay");
+  assert(!gone.overdue && Array.isArray(gone.availability) && gone.availability.length === 14, "lookahead is scheduled jobs only");
+  assert(gone.reminders.some((item) => /oil change|inspection expired/.test(item.text)), "maintenance reminders");
+  const backdated = new Date(Date.now() - 10 * 86400000).toISOString();
+  const edited = await admin(`/api/dumpsters/dump-21-01`, { method: "PATCH", body: { droppedAt: backdated } });
+  assert(edited.dumpster.daysOnSite === 10 && edited.dumpster.droppedAt, "admin can correct the drop time");
+  const highlands = gone.jobs.find((job) => job.id === "job-highlands");
+  const asked = await fetch(`${base}/api/public/jobs/${highlands.requestToken}/requests`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ kind: "swap", note: "Need it emptied" }),
+  });
+  const askedBody = await asked.json();
+  assert(asked.ok, askedBody.error);
+  await admin(`/api/requests/${askedBody.request.id}/approve`, { method: "POST" });
+  const afterAsk = await admin("/api/state");
+  assert(afterAsk.jobs.some((job) => job.jobType === "swap" && /Customer asked for a swap/.test(job.notes)), "approved request creates a job");
+  const csv = [
+    "Customer Contact List",
+    "December 8, 2026",
+    "",
+    "Customer,Company,Main Phone,Main Email,Bill to,Ship to,Notes",
+    "Peak Roofing,Peak Roofing,(303) 555-2222,ada@peak.test,\"10 Market St, Denver, CO\",\"400 E 11th Ave, Denver, CO\",Sample import",
+    "Peak Roofing:Capitol Hill,,(303) 555-2222,,,\"400 E 11th Ave, Denver, CO\",Sub site",
+    "Capitol Hill Remodel,,(303) 555-0174,office@hill.test,\"400 E 11th Ave, Denver, CO\",,Already seeded",
+  ].join("\n");
+  const imported = await admin("/api/customers/import/preview", { method: "POST", body: { file: Buffer.from(csv).toString("base64") } });
+  assert(imported.rows.some((row) => row.name === "Peak Roofing" && row.sites.some((site) => site.address.includes("11th"))), "sub-customer becomes a site");
+  const duplicate = imported.rows.find((row) => row.name === "Capitol Hill Remodel");
+  assert(duplicate?.duplicateOf, "seeded customer flagged as a duplicate");
+  const decisions = imported.rows.map((row) => ({ index: row.index, action: row.duplicateOf ? "merge" : "create", mergeId: row.duplicateOf }));
+  const result = await admin("/api/customers/import", { method: "POST", body: { file: Buffer.from(csv).toString("base64"), mapping: imported.mapping, decisions } });
+  assert(result.created >= 1 && result.merged >= 1, "import creates and merges");
+  const people = await admin("/api/customers");
+  const peak = people.customers.find((customer) => customer.name === "Peak Roofing");
+  assert(peak && peak.sites.some((site) => site.address.includes("11th")), "imported parent and sub-customer site");
+  const exported = await admin("/api/customers.csv");
+  assert(exported.bytes > 40, "customer csv export");
+
+  // ---------- go-live: QuickBooks import (Online and Desktop exports, .xlsx) ----------
+  const qboRows = [
+    ["Customer", "Phone Numbers", "Email", "Full Name", "Billing Address", "Shipping Address"],
+    ["Rainier Concrete", "(253) 555-0100", "office@rainier.test", "Dana Lee", "PO Box 9, Puyallup, WA 98371", "88 River Rd, Puyallup, WA 98371"],
+  ];
+  const qboBook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(qboBook, XLSX.utils.aoa_to_sheet(qboRows), "Customers");
+  const qboXlsx = XLSX.write(qboBook, { type: "buffer", bookType: "xlsx" }).toString("base64");
+  const qboPreview = await admin("/api/customers/import/preview", { method: "POST", body: { file: qboXlsx } });
+  const qboRow = qboPreview.rows.find((row) => row.name === "Rainier Concrete");
+  assert(qboRow && qboRow.phone === "(253) 555-0100" && qboRow.email === "office@rainier.test", "QuickBooks Online xlsx maps name, phone and email");
+  assert(qboRow.billingAddress.includes("Puyallup") && qboRow.sites.some((site) => site.address.includes("River Rd")), "QuickBooks Online xlsx maps billing and ship-to");
+  const deskRows = [
+    ["Customer Contact List"], ["December 9, 2026"], [],
+    ["Customer", "Balance Total", "Company", "First Name", "Last Name", "Phone", "Alt. Phone", "Email", "Bill to 1", "Bill to 2", "Bill to 3", "Ship to 1", "Ship to 2", "Ship to 3"],
+    ["Summit Framing", "0", "Summit Framing LLC", "Joe", "Ruiz", "(253) 555-0111", "(253) 555-0112", "joe@summit.test", "Summit Framing", "12 Meridian Ave", "Puyallup, WA 98371", "Summit Framing", "300 Shaw Rd", "Puyallup, WA 98372"],
+  ];
+  const deskBook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(deskBook, XLSX.utils.aoa_to_sheet(deskRows), "Sheet1");
+  const deskXlsx = XLSX.write(deskBook, { type: "buffer", bookType: "xlsx" }).toString("base64");
+  const deskPreview = await admin("/api/customers/import/preview", { method: "POST", body: { file: deskXlsx } });
+  const deskRow = deskPreview.rows.find((row) => row.name === "Summit Framing");
+  assert(deskRow && deskRow.mobile === "(253) 555-0112", "QuickBooks Desktop xlsx finds the header under title rows");
+  assert(deskRow.billingAddress === "12 Meridian Ave, Puyallup, WA 98371", `Desktop bill-to lines join without repeating the name: ${deskRow?.billingAddress}`);
+  assert(deskRow.sites.some((site) => site.address === "300 Shaw Rd, Puyallup, WA 98372"), "Desktop ship-to lines become a site");
+  const deskDone = await admin("/api/customers/import", { method: "POST", body: { file: deskXlsx, mapping: deskPreview.mapping, decisions: deskPreview.rows.map((row) => ({ index: row.index, action: "create" })) } });
+  assert(deskDone.created === 1, "Desktop xlsx imports");
+
+  // QuickBooks CSV with split address columns, shared phones and duplicates
+  const qbCsv = [
+    "first_name,last_name,email,phone,customer_type,company_name,address_line1,city,state,zip_code,notes",
+    ",,acct@acme.test,+12532602466,,Acme Framing,,Lakewood,WA,98499,",
+    "duane,,d@k.test,+12067932394,,,,,,,",
+    "Duane,Klinge,d@k.test,+12067932394,,,,,,,",
+    "Igor,Dotsenko,i1@x.test,(425) 598-3187,,,,,,,",
+    "Igor,Naumchik,i2@x.test,(425) 598-3187,,,4457 185th ave e,Lake Tapps,WA,98391,",
+  ].join("\n");
+  const qbPrev = await admin("/api/customers/import/preview", { method: "POST", body: { file: Buffer.from(qbCsv).toString("base64") } });
+  const qbRes = await admin("/api/customers/import", { method: "POST", body: { file: Buffer.from(qbCsv).toString("base64"), mapping: qbPrev.mapping, decisions: qbPrev.rows.map((row) => ({ index: row.index, action: "create" })) } });
+  assert(qbRes.created === 4 && qbRes.merged === 1, `csv import counts ${JSON.stringify(qbRes)}`);
+  const qbPeople = (await admin("/api/customers")).customers;
+  const acme = qbPeople.find((c) => c.name === "Acme Framing");
+  assert(acme && acme.phone === "(253) 260-2466" && acme.billingAddress === "Lakewood, WA 98499", "company name, tidy phone and city/state/zip address");
+  assert(qbPeople.find((c) => c.name === "Duane Klinge") && !qbPeople.find((c) => c.name === "duane"), "duplicate merged under the fuller name");
+  assert(qbPeople.filter((c) => c.name.startsWith("Igor ")).length === 2, "different people sharing a phone stay separate");
+  assert(qbPeople.find((c) => c.name === "Igor Naumchik").sites[0].address === "4457 185th ave e, Lake Tapps, WA 98391", "street address becomes a site");
+
+  // ---------- go-live: monthly report ----------
+  const sizesNow = (await admin("/api/state")).sizes;
+  const size20b = sizesNow.find((x) => x.yards === 20);
+  const reportJob = async (body) => (await admin("/api/jobs", { method: "POST", body: { customerName: "Report Test Co", address: "1 Report Way, Puyallup, WA", sizeId: size20b.id, scheduledDate: state.today, ...body } })).job;
+  const dropReport = await reportJob({ jobType: "dropoff", dumpsterId: "dump-21-12" });
+  await admin(`/api/jobs/${dropReport.id}`, { method: "PATCH", body: { status: "done" } });
+  const rawDb = new DatabaseSync(path.join(dir, "haul.db"));
+  const fiveAgo = new Date(Date.now() - 5 * 86400000).toISOString();
+  rawDb.prepare("UPDATE dumpsters SET rental_started_at = ?, dropped_at = ? WHERE id = 'dump-21-12'").run(fiveAgo, fiveAgo);
+  const pickReport = await reportJob({ jobType: "straight_pickup", dumpsterId: "dump-21-12", facilityId: "fac-east" });
+  await admin(`/api/jobs/${pickReport.id}`, { method: "PATCH", body: { status: "done" } });
+  assert(rawDb.prepare("SELECT pickup_days_on_site AS d FROM jobs WHERE id = ?").get(pickReport.id).d === 5, "pickup records days on site");
+  const rep = (await admin("/api/reports/monthly")).report;
+  const thisMonth = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Los_Angeles", year: "numeric", month: "2-digit" }).format(new Date()).slice(0, 7);
+  assert(rep.month === thisMonth, `report defaults to the current Pacific month (${rep.month} vs ${thisMonth})`);
+  const afterState = await admin("/api/state");
+  const monthOf = (iso) => new Intl.DateTimeFormat("en-CA", { timeZone: "America/Los_Angeles", year: "numeric", month: "2-digit" }).format(new Date(iso)).slice(0, 7);
+  const doneThisMonth = afterState.jobs.filter((job) => job.status === "done" && job.completedAt && monthOf(job.completedAt) === rep.month);
+  assert(rep.totals.jobs === doneThisMonth.length && doneThisMonth.length >= 2, `report counts completed jobs (${rep.totals.jobs} vs ${doneThisMonth.length})`);
+  assert(rep.customers.reduce((sum, c) => sum + c.jobs, 0) === rep.totals.jobs, "customer rows add up to the job total");
+  const reportCustomer = rep.customers.find((c) => c.name === "Report Test Co");
+  assert(reportCustomer && reportCustomer.jobs === 2 && reportCustomer.types.dropoff === 1 && reportCustomer.types.straight_pickup === 1, "jobs by customer and type");
+  assert(rep.customers[0].jobs >= rep.customers[rep.customers.length - 1].jobs, "customers sorted by most jobs");
+  assert(rep.totals.cansWithDays >= 1 && rep.totals.avgDaysOnSite >= 0, "average days on site is reported");
+  const east = rep.facilities.find((f) => f.name.includes("East"));
+  assert(east && east.tickets >= 1 && east.fees >= 88 && east.tons >= 6 && east.dumps >= 1, "facility tons, fees and tickets");
+  assert(Math.abs(rep.facilities.reduce((sum, f) => sum + f.tons, 0) - rep.totals.tons) < 0.02, "facility tons add up");
+  assert(rep.totals.ticketFees === Math.round(rep.facilities.reduce((sum, f) => sum + f.fees, 0) * 100) / 100, "fees add up");
+  const prevMonth = (await admin("/api/reports/monthly?month=2020-01")).report;
+  assert(prevMonth.totals.jobs === 0 && prevMonth.facilities.length === 0, "an empty month is empty");
+  let badMonth = 0;
+  try { await admin("/api/reports/monthly?month=banana"); } catch (err) { badMonth = err.status; }
+  assert(badMonth === 400, "bad month rejected");
+  let driverReport = 0;
+  try { await maria("/api/reports/monthly"); } catch (err) { driverReport = err.status; }
+  assert(driverReport === 403, "drivers cannot open reports");
+
+  // ---------- go-live: backup ----------
+  const rawFetch = (pathname, headers = {}) => fetch(base + pathname, { headers });
+  assert((await rawFetch("/api/admin/backup")).status === 401, "backup needs a login");
+  assert((await rawFetch("/api/admin/backup", { Authorization: "Bearer nope" })).status === 401, "wrong backup token rejected");
+  let driverBackup = 0;
+  try { await maria("/api/admin/backup"); } catch (err) { driverBackup = err.status; }
+  assert(driverBackup === 403, "drivers cannot download a backup");
+  const tokenRes = await rawFetch("/api/admin/backup", { Authorization: "Bearer selfcheck-backup-token-1234" });
+  assert(tokenRes.status === 200 && /gzip/.test(tokenRes.headers.get("content-type")), "backup token downloads a gzip");
+  assert(/attachment; filename="haul-backup-\d{4}-\d{2}-\d{2}-\d{4}\.tar\.gz"/.test(tokenRes.headers.get("content-disposition")), "backup filename");
+  const archive = Buffer.from(await tokenRes.arrayBuffer());
+  const restoreDir = fs.mkdtempSync(path.join(os.tmpdir(), "haul-restore-"));
+  fs.writeFileSync(path.join(restoreDir, "b.tar.gz"), archive);
+  const untar = spawnSync("tar", ["-xzf", "b.tar.gz"], { cwd: restoreDir, encoding: "utf8" });
+  assert(untar.status === 0, `backup extracts: ${untar.stderr}`);
+  const restored = new DatabaseSync(path.join(restoreDir, "haul.db"), { readOnly: true });
+  assert(restored.prepare("PRAGMA integrity_check").get().integrity_check === "ok", "backup database is intact");
+  const liveJobs = rawDb.prepare("SELECT COUNT(*) AS n FROM jobs").get().n;
+  assert(restored.prepare("SELECT COUNT(*) AS n FROM jobs").get().n === liveJobs, "backup has every job");
+  assert(!fs.existsSync(path.join(restoreDir, "haul.db-wal")), "backup is a single consistent file");
+  assert(fs.existsSync(path.join(restoreDir, "uploads")) && fs.readdirSync(path.join(restoreDir, "uploads")).length > 0, "backup includes uploads");
+  restored.close();
+  // Restore into a clean folder with the CLI and confirm the data round-trips.
+  const restoreTarget = fs.mkdtempSync(path.join(os.tmpdir(), "haul-restore-target-"));
+  fs.writeFileSync(path.join(restoreTarget, "haul.db"), "stale");
+  const cli = spawnSync(process.execPath, ["scripts/restore-backup.mjs", path.join(restoreDir, "b.tar.gz"), `--data-dir=${restoreTarget}`], { cwd: root, encoding: "utf8" });
+  assert(cli.status === 0, `restore script: ${cli.stderr}${cli.stdout}`);
+  const roundTrip = new DatabaseSync(path.join(restoreTarget, "haul.db"), { readOnly: true });
+  assert(roundTrip.prepare("SELECT COUNT(*) AS n FROM jobs").get().n === rawDb.prepare("SELECT COUNT(*) AS n FROM jobs").get().n, "restore round-trips the jobs");
+  roundTrip.close();
+  assert(fs.readdirSync(restoreTarget).some((name) => name.startsWith("pre-restore-")), "restore keeps the previous data aside");
+  const bad = spawnSync(process.execPath, ["scripts/restore-backup.mjs", path.join(restoreDir, "haul.db"), `--data-dir=${restoreTarget}`], { cwd: root, encoding: "utf8" });
+  assert(bad.status !== 0, "restore refuses a file that is not a backup");
+  const sessionRes = await (async () => {
+    const login = await fetch(base + "/api/auth/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username: "admin", password: "dispatch" }) });
+    const cookie = login.headers.getSetCookie()[0].split(";")[0];
+    return fetch(base + "/api/admin/backup", { headers: { Cookie: cookie } });
+  })();
+  assert(sessionRes.status === 200 && (await sessionRes.arrayBuffer()).byteLength > 1000, "admin session downloads a backup");
+  rawDb.close();
+  // With BACKUP_TOKEN unset, a bearer header must not open the endpoint.
+  const noTokenDir = fs.mkdtempSync(path.join(os.tmpdir(), "haul-notoken-"));
+  const env2 = { ...process.env, DATA_DIR: noTokenDir, PORT: "0", GEOCODE_DISABLED: "1", NODE_ENV: "test" };
+  delete env2.BACKUP_TOKEN;
+  const child2 = spawn(process.execPath, ["server/index.js"], { cwd: root, env: env2, stdio: ["ignore", "pipe", "pipe"] });
+  const port2 = await new Promise((resolve, reject) => {
+    let out = "";
+    const timer = setTimeout(() => reject(new Error("second server did not start")), 15000);
+    child2.stdout.on("data", (buf) => { out += buf; const m = out.match(/LISTENING (\d+)/); if (m) { clearTimeout(timer); resolve(m[1]); } });
+  });
+  const open = await fetch(`http://127.0.0.1:${port2}/api/admin/backup`, { headers: { Authorization: "Bearer " } });
+  const emptyBearer = await fetch(`http://127.0.0.1:${port2}/api/admin/backup`, { headers: { Authorization: "Bearer selfcheck-backup-token-1234" } });
+  child2.kill();
+  assert(open.status === 401 && emptyBearer.status === 401, "bearer auth is off when BACKUP_TOKEN is unset");
+  assert((await rawFetch("/api/health")).status === 200, "health check");
+
+  console.log("selfcheck ok");
+} catch (err) {
+  console.error(err);
+  console.error(logs);
+  process.exitCode = 1;
+} finally {
+  child.kill("SIGTERM");
+  setTimeout(() => process.exit(process.exitCode || 0), 200);
+}

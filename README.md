@@ -1,1 +1,133 @@
-# haul-dispatch-app
+# Haul It All Pros
+
+Dispatch for one roll-off truck: cans, stops, drivers, and customers. The office and the phones share one database.
+
+## Run
+
+Node 22 or newer.
+
+```bash
+npm install
+npm start
+```
+
+Open http://localhost:3000
+
+Development (API on port 3000, UI with reload on port 5173):
+
+```bash
+npm run dev
+```
+
+Reset the demo by stopping the server and deleting `data/`. The next start loads the sample yard again. (Sample data is only loaded outside production, or when `SEED_SAMPLE_DATA=1`. A production first boot starts clean.)
+
+## Sign in
+
+Office: the `admin` login (change `ADMIN_USER` / `ADMIN_PASSWORD` before the first start; in production `ADMIN_PASSWORD` is required). Drivers pick their name and enter a 4-digit PIN. The office sets or resets a PIN on **Drivers > Edit > New PIN**; drivers cannot change their own PIN.
+
+Development and tests only (not in production, unless `SHOW_SAMPLE_LOGINS=1`): the sign-in screen shows demo buttons, and a fresh non-production database loads sample data with the office login `admin` / `dispatch` and demo driver PINs. Production never shows these and never loads sample data unless `SEED_SAMPLE_DATA=1`.
+
+Set `COMPANY_TZ` (default `America/Los_Angeles`, stored in the `settings` table as `company_tz`). Data lives in `data/haul.db` plus `data/uploads/`.
+
+## Customers
+
+The Customers page stores name, company, contact, phones, email, billing address, job sites, and notes. Stops can be tied to a customer, and Add stop can pick that customer and a saved site.
+
+Import a QuickBooks customer list (.csv, .xls, or .xlsx) from QuickBooks Online (Customer list, Export to Excel) or QuickBooks Desktop (Customer Contact List). The importer skips title lines, maps common column names, and turns `Parent:Job` into a site under the parent. Review the preview, fix the column mapping, then skip or merge duplicates. Export is Customers → Export CSV. There is no invoicing.
+
+## Navigate
+
+Every stop on the driver's phone has a **Navigate** button, and so do the dump facility and return yard lines on a stop, the driver's "Dump sites and yards" list, and the office stop details and Edit stop drawer. It opens turn-by-turn directions to the address (using the saved latitude and longitude when there is one). Apple Maps opens on iPhone and iPad, Google Maps everywhere else. The small arrow next to the button picks the other app and remembers it on that phone.
+
+## Monthly report
+
+Office only: **Reports** in the top menu. Pick a month (it opens on the current month, Pacific time). It shows jobs completed, tons, dumps, hourly trucking hours, the average days on site for cans picked up that month, tons and ticket fees per facility (with ticket counts), and jobs per customer by job type with tons, most jobs first. Each table has an Export CSV button, and Print gives a clean one-page-per-section layout. Ticket fees are what the company paid at the scale. Nothing here bills a customer.
+
+Notes on the numbers: a "dump" is one dump trip or ticketed job (a ticket and its trip are counted once). Tons come from the scale ticket's net pounds, or the trip's tonnage if there is no ticket. Days on site is saved on the job at the moment a can is picked up (the pickup clears the can's drop date), so jobs finished before this release have no days on site and are left out of that average.
+
+## Backups
+
+**Download backup** is on the Settings page (office login). It downloads one `.tar.gz` with a consistent snapshot of the database (made with SQLite `VACUUM INTO`, safe while the app is running) and the whole `uploads/` folder (photos, scale tickets, signatures). Never copy a live `haul.db` file by hand: the database runs in WAL mode and a raw copy can be torn.
+
+Same file from a script, for a nightly pull job from another computer:
+
+```bash
+curl -fsS -H "Authorization: Bearer $BACKUP_TOKEN" -o "haul-$(date +%F).tar.gz" https://YOUR-SITE.onrender.com/api/admin/backup
+```
+
+`BACKUP_TOKEN` (16 or more random characters) turns the bearer login on. If it is not set, only a signed-in office session can download, and a bearer header does nothing. Admin sessions always work.
+
+Optional on-disk snapshots: set `BACKUP_NIGHTLY=1` and the app writes `data/backups/haul-YYYY-MM-DD.db` once a night after 2 a.m. Pacific (`BACKUP_HOUR` changes the hour) and keeps the newest 7 (`BACKUP_KEEP`). These are database-only and live on the same disk, so they protect against a bad edit, not a lost disk. Keep off-site copies too.
+
+### Restore from a backup
+
+Every restore moves the current data aside to `pre-restore-<time>/` inside the data folder first, and refuses an archive that is not a valid backup. Nothing is deleted.
+
+**On your own computer or server (app stopped):**
+
+```bash
+npm start   # stop it with Ctrl+C first
+node scripts/restore-backup.mjs haul-backup-2026-12-09-0215.tar.gz          # uses ./data or $DATA_DIR
+node scripts/restore-backup.mjs backup.tar.gz --data-dir=/var/data           # another folder
+```
+
+**On Render (disk at /var/data):**
+
+1. Copy the backup onto the disk (SSH key setup is in Render's "SSH" docs): `scp -s haul-backup.tar.gz srv-XXXX@ssh.oregon.render.com:/var/data/restore.tar.gz` (the exact `srv-XXXX@ssh...` text is under the service's Connect > SSH).
+2. In the service's Environment tab add `RESTORE_FROM` = `/var/data/restore.tar.gz` and save. Render redeploys.
+3. The log shows `RESTORED from /var/data/restore.tar.gz`. Open the site and check your data.
+4. Delete the `RESTORE_FROM` variable (it is harmless if left, the archive is renamed to `restore.tar.gz.restored`, but remove it anyway).
+5. To undo a restore, restore the backup you took just before (same steps). The replaced files also stay in `/var/data/pre-restore-<time>/`.
+
+## Going live checklist
+
+1. Back up first (Settings > Download backup), even though the script below takes its own.
+2. See what would be removed: `node scripts/clear-sample-data.mjs` (a dry run, changes nothing).
+3. Stop the app, then `node scripts/clear-sample-data.mjs --apply`. It writes `data/backups/before-clear-sample-<time>.tar.gz` first, removes only rows flagged sample (demo drivers and their PIN logins, customers, jobs, job requests, dump trips, photos and tickets, inspections, defects, notifications, flagged facilities), and keeps every can, size, truck, yard, the DVIR checklist, settings and the office login. Real records that pointed at demo rows are kept and unlinked. Add `--keep-facilities` to keep demo facilities, `--data-dir=...` for another folder.
+4. Add your real drivers (Drivers), facilities, and customers. **Customers > Import QuickBooks** takes the customer list from QuickBooks Online (Customers, Export to Excel) or QuickBooks Desktop (Reports > Customer Contact List > Export to Excel), as .csv, .xls or .xlsx. It skips title rows, maps the columns (including Desktop's "Bill to 1-5" lines and Online's "Phone Numbers"), and shows a preview where you fix the mapping and skip or merge duplicates before anything is saved.
+5. Open **Yards** and set the real yard address (a fresh install uses the `YARD_*` settings below).
+
+## Deploy to Render
+
+One process, one disk. Never run two copies against the same SQLite file (the Blueprint uses one instance).
+
+**What the app needs**
+
+| Setting | Value |
+| --- | --- |
+| `ADMIN_PASSWORD` | **Required on the first boot** of an empty disk (8+ characters, not `dispatch`). The app refuses to start without it. Used only to create the office login the first time. |
+| `COOKIE_SECURE` | `1` (already set in the Dockerfile and `render.yaml`). Sign-in cookies are HTTPS-only. |
+| `DATA_DIR` | `/var/data` (set in the Dockerfile). Must be the persistent disk. |
+| `NODE_ENV` | `production` |
+| `COMPANY_TZ` | `America/Los_Angeles` |
+| `BACKUP_TOKEN` | Optional. Enables bearer-token backup pulls. |
+| `BACKUP_NIGHTLY` | Optional. `1` keeps 7 nightly snapshots on the disk. `BACKUP_KEEP`, `BACKUP_HOUR` tune it. |
+| `ADMIN_USER` | Optional. Default `admin`. First boot only. |
+| `SEED_SAMPLE_DATA` | Optional. `1` loads demo data. Production defaults to clean. |
+| `YARD_NAME`, `YARD_ADDRESS`, `YARD_LAT`, `YARD_LNG` | Optional. First boot only. Otherwise set the yard on the Yards page. |
+| `RESTORE_FROM` | Only for a restore (see above). |
+| `PORT` | Render sets it. The app listens on it. |
+
+A brand-new disk starts with the 3 can sizes, Unit 1, the 19 cans, the DVIR checklist and the office login, and no demo drivers, customers or jobs. To carry over what is on the box today, clear the sample data, download a backup, and restore it onto Render as described above.
+
+**Exact steps (git deploy)**
+
+1. Put the code on GitHub (or GitLab/Bitbucket). `data/` is already ignored, so no customer data is committed:
+   ```bash
+   git remote add origin git@github.com:YOUR-ORG/haul-it-all-pros.git
+   git push -u origin master
+   ```
+2. In the Render dashboard: **New > Blueprint**, connect the repo, pick the branch. Render reads `render.yaml`: a Docker web service named `haul-it-all-pros`, **Starter** plan, a **1 GB disk mounted at `/var/data`**, health check `/api/health`.
+3. When it asks for the secret values, enter `ADMIN_PASSWORD` (and `BACKUP_TOKEN` if you want scripted pulls). Click **Apply**.
+4. Wait for the first build (a few minutes) and for the service to show Live. Open the `https://haul-it-all-pros.onrender.com` address and sign in as `admin` with your password.
+5. Go to **Yards** and set the yard address, add **Drivers**, import **Customers**.
+6. Optional: Settings > Custom Domains to use your own address (Render issues the certificate).
+7. Every `git push` to the branch redeploys automatically (turn off `autoDeploy` in `render.yaml` to deploy by hand). A deploy restarts the app for under a minute and keeps the disk.
+
+Without the Blueprint: New > Web Service > Docker, plan Starter, add a disk with mount path `/var/data`, set the Health Check Path to `/api/health`, and add the environment variables above.
+
+Run the same image anywhere: `docker build -t haul-it-all . && docker run -p 3000:3000 -v "$PWD/data:/var/data" -e ADMIN_PASSWORD=choose-one-here haul-it-all` (`COOKIE_SECURE=1` is on, so sign-in needs HTTPS or `-e COOKIE_SECURE=0` for a local test).
+
+## Installing on a phone (PWA)
+
+The app is an installable web app named **Haul It All Pros**, with 192 and 512 px logo icons, a maskable icon, and the charcoal theme color. It meets the install criteria over HTTPS (manifest with name, icons and `start_url`, standalone display, and a service worker). Android Chrome shows "Install app". On iPhone, open the site in Safari, tap Share, then Add to Home Screen. It will not install from plain `http://` (except `localhost`), which is another reason to deploy with the Render HTTPS address.

@@ -1,0 +1,125 @@
+import { db } from "./db.js";
+import { nowIso } from "./util.js";
+
+const UA = "HaulItAllPros/1.0 (roll-off dispatch; operations app)";
+let lastAt = 0;
+let queue = Promise.resolve();
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function lookup(address) {
+  const key = address.trim().toLowerCase();
+  const cached = db.prepare("SELECT lat, lng FROM geocode_cache WHERE address = ?").get(key);
+  if (cached) return { lat: cached.lat, lng: cached.lng };
+
+  const wait = Math.max(0, 1100 - (Date.now() - lastAt));
+  if (wait) await sleep(wait);
+  lastAt = Date.now();
+
+  const url = new URL("https://nominatim.openstreetmap.org/search");
+  url.searchParams.set("format", "json");
+  url.searchParams.set("limit", "1");
+  url.searchParams.set("q", address);
+  const res = await fetch(url, {
+    headers: { "User-Agent": UA, Accept: "application/json" },
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!res.ok) return null;
+  const data = await res.json();
+  if (!Array.isArray(data) || !data[0]) return null;
+  const lat = Number(data[0].lat);
+  const lng = Number(data[0].lon);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  db.prepare(
+    "INSERT INTO geocode_cache (address, lat, lng, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(address) DO UPDATE SET lat = excluded.lat, lng = excluded.lng, updated_at = excluded.updated_at",
+  ).run(key, lat, lng, nowIso());
+  return { lat, lng };
+}
+
+export function geocode(address) {
+  if (process.env.GEOCODE_DISABLED === "1") return Promise.resolve(null);
+  if (!address || !String(address).trim()) return Promise.resolve(null);
+  const task = queue.then(() => lookup(String(address).trim()));
+  queue = task.then(
+    () => {},
+    () => {},
+  );
+  return task;
+}
+
+const reverseCache = new Map();
+
+async function reverseLookup(lat, lng) {
+  const key = `${lat.toFixed(5)},${lng.toFixed(5)}`;
+  if (reverseCache.has(key)) return reverseCache.get(key);
+  const wait = Math.max(0, 1100 - (Date.now() - lastAt));
+  if (wait) await sleep(wait);
+  lastAt = Date.now();
+  const url = new URL("https://nominatim.openstreetmap.org/reverse");
+  url.searchParams.set("format", "jsonv2");
+  url.searchParams.set("lat", String(lat));
+  url.searchParams.set("lon", String(lng));
+  url.searchParams.set("zoom", "18");
+  const res = await fetch(url, {
+    headers: { "User-Agent": UA, Accept: "application/json" },
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!res.ok) return null;
+  const data = await res.json();
+  const a = data?.address || {};
+  const street = [a.house_number, a.road].filter(Boolean).join(" ");
+  const city = a.city || a.town || a.village || a.hamlet || a.county || "";
+  const parts = [street, city, [a.state, a.postcode].filter(Boolean).join(" ")].filter(Boolean);
+  const label = parts.length ? parts.join(", ") : data?.display_name || null;
+  if (label) reverseCache.set(key, label);
+  return label;
+}
+
+export function reverseGeocode(lat, lng) {
+  if (process.env.GEOCODE_DISABLED === "1") return Promise.resolve(null);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return Promise.resolve(null);
+  const task = queue.then(() => reverseLookup(lat, lng));
+  queue = task.then(() => {}, () => {});
+  return task;
+}
+
+async function searchLookup(q) {
+  const wait = Math.max(0, 1100 - (Date.now() - lastAt));
+  if (wait) await sleep(wait);
+  lastAt = Date.now();
+  const url = new URL("https://nominatim.openstreetmap.org/search");
+  url.searchParams.set("format", "jsonv2");
+  url.searchParams.set("limit", "5");
+  url.searchParams.set("addressdetails", "1");
+  url.searchParams.set("q", q);
+  const res = await fetch(url, {
+    headers: { "User-Agent": UA, Accept: "application/json" },
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!res.ok) return [];
+  const data = await res.json();
+  if (!Array.isArray(data)) return [];
+  return data
+    .map((item) => ({ label: shortLabel(item), lat: Number(item.lat), lng: Number(item.lon) }))
+    .filter((item) => item.label && Number.isFinite(item.lat) && Number.isFinite(item.lng));
+}
+
+export function searchAddresses(q) {
+  if (process.env.GEOCODE_DISABLED === "1" || !q || !String(q).trim()) return Promise.resolve([]);
+  const task = queue.then(() => searchLookup(String(q).trim()));
+  queue = task.then(() => [], () => []);
+  return task;
+}
+
+function shortLabel(item) {
+  const a = item.address || {};
+  const street = [a.house_number, a.road].filter(Boolean).join(" ");
+  const city = a.city || a.town || a.village || a.hamlet || a.county || "";
+  const name = item.name && item.name !== a.road && item.name !== a.house_number ? item.name : "";
+  const parts = [street || name, city, [a.state, a.postcode].filter(Boolean).join(" ")].filter(Boolean);
+  let label = parts.length >= 2 ? parts.join(", ") : item.display_name;
+  if (street && name && name !== street) label = `${name}, ${label}`;
+  return label;
+}

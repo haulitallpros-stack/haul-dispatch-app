@@ -1,0 +1,30 @@
+# Render Blueprint for Haul It All Pros.
+# Create it from the Render dashboard: New > Blueprint > pick this repo. Render reads this file.
+services:
+  - type: web
+    name: haul-it-all-pros
+    runtime: docker
+    plan: starter            # a persistent disk needs a paid plan
+    region: oregon           # closest to Puyallup, WA
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    autoDeploy: true         # redeploys when you push to the branch
+    disk:
+      name: haul-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATA_DIR
+        value: /var/data
+      - key: COOKIE_SECURE
+        value: "1"
+      - key: COMPANY_TZ
+        value: America/Los_Angeles
+      - key: ADMIN_PASSWORD      # required on the very first boot; you type it in the dashboard
+        sync: false
+      - key: BACKUP_TOKEN        # optional: lets a nightly job pull /api/admin/backup. 16+ random characters.
+        sync: false
+      - key: BACKUP_NIGHTLY      # optional: keep 7 daily snapshots on the disk
+        value: "1"

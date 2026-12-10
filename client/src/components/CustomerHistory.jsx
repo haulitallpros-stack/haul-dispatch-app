@@ -1,0 +1,105 @@
+import { useEffect, useState } from "react";
+import { api } from "../api.js";
+import { formatStamp, jobLabel } from "../model.js";
+import { Drawer } from "./Shell.jsx";
+import { Gallery } from "./Gallery.jsx";
+
+function statusText(s) {
+  return { scheduled: "Scheduled", en_route: "En route", done: "Done", cancelled: "Cancelled" }[s] || s;
+}
+
+export default function CustomerHistory({ customer, onClose, onOpenJob }) {
+  const [from, setFrom] = useState("");
+  const [to, setTo] = useState("");
+  const [data, setData] = useState(null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    const params = new URLSearchParams();
+    if (from) params.set("from", from);
+    if (to) params.set("to", to);
+    api(`/api/customers/${customer.id}/history?${params}`).then((d) => { setData(d); setError(""); }).catch((e) => setError(e.message));
+  }, [customer.id, from, to]);
+  return (
+    <Drawer title={customer.name} onClose={onClose}>
+      <p className="muted" style={{ marginTop: -8 }}>Job history · read-only</p>
+      <div className="hist-filter">
+        <label className="field">From<input type="date" value={from} onChange={(e) => setFrom(e.target.value)} /></label>
+        <label className="field">To<input type="date" value={to} onChange={(e) => setTo(e.target.value)} /></label>
+        {from || to ? <button className="btn secondary tiny" type="button" onClick={() => { setFrom(""); setTo(""); }}>Clear</button> : null}
+      </div>
+      {error ? <p className="error">{error}</p> : null}
+      {data ? (
+        <>
+          <div className="tiles hist-tiles">
+            <div className="tile"><b>{data.summary.jobs}</b>Jobs</div>
+            <div className="tile"><b>{data.summary.totalTons}</b>Total tons</div>
+            <div className="tile"><b>{data.summary.cansOnSite.length}</b>Cans on site now</div>
+          </div>
+          {data.summary.cansOnSite.length ? (
+            <div className="panel hist-cans">
+              <strong>Cans on site with this customer</strong>
+              {data.summary.cansOnSite.map((c) => (
+                <div key={c.id}><span className="can-no">{c.number}</span> · {c.sizeLabel} · {c.daysOnSite} {c.daysOnSite === 1 ? "day" : "days"} on site<div className="muted">{c.address}</div></div>
+              ))}
+            </div>
+          ) : null}
+          <div className="list">
+            {data.jobs.map((job) => {
+              const tickets = job.attachments.filter((a) => a.kind === "weight_ticket");
+              const photos = job.attachments.filter((a) => a.kind !== "weight_ticket");
+              return (
+                <article key={job.id} className="can hist-job">
+                  <div className="row-actions"><span className={`chip ${job.jobType}`}>{jobLabel(job.jobType)}</span><span className="chip">{statusText(job.status)}</span></div>
+                  <strong>{job.scheduledDate}</strong>
+                  <div>{job.address}</div>
+                  <div className="can-no">{job.dumpsterNumber ? `Can ${job.dumpsterNumber}` : "No can"}{job.driverName ? ` · ${job.driverName}` : " · Unassigned"}</div>
+                  {tickets.length ? (
+                    <div className="hist-tickets">
+                      <div className="hist-sub">Weight tickets</div>
+                      {tickets.map((t) => <TicketRow key={t.id} t={t} all={job.attachments} />)}
+                    </div>
+                  ) : null}
+                  {photos.length ? (
+                    <div className="hist-photos">
+                      <div className="hist-sub">Photos</div>
+                      <Gallery attachments={photos} />
+                    </div>
+                  ) : null}
+                  {onOpenJob ? <button className="btn secondary tiny" type="button" onClick={() => onOpenJob(job)}>Open job</button> : null}
+                </article>
+              );
+            })}
+            {!data.jobs.length ? <p className="muted">No jobs for this customer{from || to ? " in this date range" : ""}.</p> : null}
+          </div>
+        </>
+      ) : <p className="loading">Loading history…</p>}
+    </Drawer>
+  );
+}
+
+function TicketRow({ t }) {
+  const [open, setOpen] = useState(false);
+  const tons = t.netLb != null ? (t.netLb / 2000).toFixed(2) : null;
+  return (
+    <>
+      <button type="button" className="hist-ticket" onClick={() => setOpen(true)}>
+        <img src={t.url} alt="" />
+        <span>
+          <strong>Ticket #{t.ticketNumber || "—"}</strong>
+          <span className="muted">{tons != null ? `${tons} tons (${Math.round(t.netLb).toLocaleString()} lb net)` : "Net weight not read"}</span>
+          <span className="muted">{t.ticketFee != null ? `Ticket fee $${Number(t.ticketFee).toFixed(2)}` : "No fee on ticket"}</span>
+        </span>
+      </button>
+      {open ? (
+        <div className="lightbox" onClick={() => setOpen(false)}>
+          <div className="sheet" onClick={(e) => e.stopPropagation()}>
+            <img src={t.url} alt="Weight ticket" />
+            <p><strong>Ticket #{t.ticketNumber || "—"}</strong></p>
+            <p>Net {t.netLb ?? "—"} lb · Fee {t.ticketFee ?? "—"}{t.facilityName ? ` · ${t.facilityName}` : ""}</p>
+            <button className="btn secondary" type="button" onClick={() => setOpen(false)}>Close</button>
+          </div>
+        </div>
+      ) : null}
+    </>
+  );
+}
