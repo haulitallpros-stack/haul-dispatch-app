@@ -1,6 +1,6 @@
 // Monthly operations report. Read-only. No billing: fees here are the dump/ticket fees the company paid.
 import { db } from "./db.js";
-import { COMPANY, addDays, companyDate, companyToday, httpError } from "./util.js";
+import { COMPANY, addDays, companyDate, companyToday, daysBetween, httpError } from "./util.js";
 
 const TYPE_ORDER = ["dropoff", "swap", "pickup_return", "straight_pickup", "hourly"];
 const round2 = (n) => Math.round(n * 100) / 100;
@@ -23,6 +23,12 @@ const inMonth = (date, start, next) => !!date && date >= start && date < next;
 export function monthlyReport(monthInput) {
   const month = monthInput || currentReportMonth();
   const { start, next, label } = monthBounds(month);
+  const { events, ...report } = rangeReport(start, next, label);
+  return { month, ...report };
+}
+
+// Totals for any run of company (Pacific) calendar days: start inclusive, next exclusive.
+export function rangeReport(start, next, label) {
   // Stored timestamps are UTC; widen the SQL window by a day each side, then filter by the company calendar day.
   const lo = `${addDays(start, -1)}T00:00:00.000Z`;
   const hi = `${addDays(next, 1)}T00:00:00.000Z`;
@@ -145,7 +151,8 @@ export function monthlyReport(monthInput) {
   ).get(start, next).n;
 
   return {
-    month,
+    start,
+    end: addDays(next, -1),
     label,
     timezone: COMPANY.tz,
     generatedAt: new Date().toISOString(),
@@ -164,5 +171,157 @@ export function monthlyReport(monthInput) {
     },
     facilities,
     customers: customerRows,
+    events: monthEvents.map((e) => ({ date: e.date, tons: e.tons })),
+  };
+}
+
+
+// ----- Period report: Day, Month, YTD, Custom range. Read-only. Same counting rules as the monthly report. -----
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const isDate = (v) => /^\d{4}-\d{2}-\d{2}$/.test(String(v || "")) && !Number.isNaN(Date.parse(`${v}T12:00:00Z`)) && new Date(`${v}T12:00:00Z`).toISOString().slice(0, 10) === v;
+const isMonth = (v) => /^\d{4}-(0[1-9]|1[0-2])$/.test(String(v || ""));
+const isYear = (v) => /^\d{4}$/.test(String(v || "")) && Number(v) >= 2000 && Number(v) <= 2100;
+const fmtDay = (d, opts) => new Intl.DateTimeFormat("en-US", { timeZone: "UTC", ...opts }).format(new Date(`${d}T12:00:00Z`));
+const daysIn = (start, next) => Math.round((Date.parse(`${next}T00:00:00Z`) - Date.parse(`${start}T00:00:00Z`)) / 86400000);
+const shiftMonthKey = (month, delta) => {
+  const [y, m] = month.split("-").map(Number);
+  const d = new Date(Date.UTC(y, m - 1 + delta, 1));
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
+};
+// Same month/day one year earlier (Feb 29 becomes Feb 28).
+function yearBefore(date) {
+  const [y, m, d] = date.split("-").map(Number);
+  const last = new Date(Date.UTC(y - 1, m, 0)).getUTCDate();
+  return `${y - 1}-${String(m).padStart(2, "0")}-${String(Math.min(d, last)).padStart(2, "0")}`;
+}
+
+// Works out the days a period covers, its label, and the period it is compared with.
+export function periodBounds(q = {}, today = companyToday()) {
+  const period = ["day", "month", "ytd", "custom"].includes(q.period) ? q.period : "month";
+  if (period === "day") {
+    const date = q.date ? String(q.date) : today;
+    if (!isDate(date)) throw httpError(400, "Choose a day like 2026-12-14.");
+    return {
+      period, date, start: date, next: addDays(date, 1),
+      label: fmtDay(date, { weekday: "long", month: "long", day: "numeric", year: "numeric" }),
+      prev: { start: addDays(date, -1), next: date }, prevLabel: "the day before",
+      nav: { prev: addDays(date, -1), next: addDays(date, 1) },
+    };
+  }
+  if (period === "month") {
+    const month = q.month ? String(q.month) : today.slice(0, 7);
+    const { start, next, label } = monthBounds(month);
+    const pm = monthBounds(shiftMonthKey(month, -1));
+    return { period, month, start, next, label, prev: { start: pm.start, next: pm.next }, prevLabel: "last month", nav: { prev: shiftMonthKey(month, -1), next: shiftMonthKey(month, 1) } };
+  }
+  if (period === "ytd") {
+    const year = q.year ? String(q.year) : today.slice(0, 4);
+    if (!isYear(year)) throw httpError(400, "Choose a year like 2026.");
+    const y = Number(year);
+    const start = `${year}-01-01`;
+    // This year: Jan 1 to today. An earlier year: the whole year. A later year: nothing yet.
+    const lastDay = year < today.slice(0, 4) ? `${year}-12-31` : year === today.slice(0, 4) ? today : `${year}-01-01`;
+    const next = year > today.slice(0, 4) ? start : addDays(lastDay, 1);
+    const prevLast = yearBefore(lastDay);
+    return {
+      period, year: y, start, next,
+      label: year < today.slice(0, 4) ? `${year} (full year)` : `${year} year to date`,
+      through: year > today.slice(0, 4) ? null : lastDay,
+      prev: year > today.slice(0, 4) ? { start, next: start } : { start: `${y - 1}-01-01`, next: addDays(prevLast, 1) },
+      prevLabel: `the same time in ${y - 1}`,
+      nav: { prev: String(y - 1), next: String(y + 1) },
+    };
+  }
+  const from = q.from ? String(q.from) : `${today.slice(0, 7)}-01`;
+  const to = q.to ? String(q.to) : today;
+  if (!isDate(from) || !isDate(to)) throw httpError(400, "Choose a start and end day like 2026-12-01.");
+  if (to < from) throw httpError(400, "The end day can't be before the start day.");
+  const len = daysIn(from, addDays(to, 1));
+  if (len > 3660) throw httpError(400, "Choose a range of 10 years or less.");
+  const sameYear = from.slice(0, 4) === to.slice(0, 4);
+  const a = fmtDay(from, { month: "short", day: "numeric", ...(sameYear ? {} : { year: "numeric" }) });
+  const b = fmtDay(to, { month: "short", day: "numeric", year: "numeric" });
+  return {
+    period, from, to, start: from, next: addDays(to, 1),
+    label: from === to ? fmtDay(from, { month: "short", day: "numeric", year: "numeric" }) : `${a} – ${b}`,
+    prev: { start: addDays(from, -len), next: from },
+    prevLabel: len === 1 ? "the day before" : `the ${len} days before`,
+    nav: { prev: { from: addDays(from, -len), to: addDays(from, -1) }, next: { from: addDays(to, 1), to: addDays(to, len) } },
+  };
+}
+
+function pctChange(now, before) {
+  if (!before) return null;
+  return Math.round(((now - before) / before) * 1000) / 10;
+}
+
+export function periodReport(query = {}) {
+  const today = companyToday();
+  const b = periodBounds(query, today);
+  const { events, ...r } = rangeReport(b.start, b.next, b.label);
+  const p = rangeReport(b.prev.start, b.prev.next, "");
+
+  // Jobs completed by type.
+  const byType = Object.fromEntries(TYPE_ORDER.map((t) => [t, 0]));
+  for (const c of r.customers) for (const t of TYPE_ORDER) byType[t] += c.types[t] || 0;
+
+  // Chart: by day for a month or a short range, by month for YTD or a long range.
+  const span = daysIn(b.start, b.next);
+  const unit = b.period === "ytd" || span > 62 ? "month" : "day";
+  // A single day is one bar, so the Day view charts the 7 days ending on the chosen day.
+  const chartStart = b.period === "day" ? addDays(b.start, -6) : b.start;
+  const chartEvents = b.period === "day" ? rangeReport(chartStart, b.next, "").events : events;
+  const buckets = new Map();
+  if (unit === "day") {
+    for (let d = chartStart; d < b.next; d = addDays(d, 1)) buckets.set(d, { key: d, label: String(Number(d.slice(8, 10))), tons: 0, dumps: 0, selected: b.period === "day" ? d === b.start : undefined });
+  } else {
+    for (let m = b.start.slice(0, 7); b.start < b.next && m <= addDays(b.next, -1).slice(0, 7); m = shiftMonthKey(m, 1)) {
+      buckets.set(m, { key: m, label: MONTHS[Number(m.slice(5, 7)) - 1], tons: 0, dumps: 0 });
+    }
+  }
+  for (const ev of chartEvents) {
+    const k = unit === "day" ? ev.date : ev.date.slice(0, 7);
+    const bk = buckets.get(k);
+    if (bk) { bk.tons += ev.tons; bk.dumps += 1; }
+  }
+  const chart = [...buckets.values()].map((x) => ({ ...x, tons: round2(x.tons) }));
+  const chartNote = b.period === "day" ? "7 days ending on this day" : null;
+
+  // Cans out right now (today, Pacific), with days out counted the same way as the Dumpsters page.
+  const cans = db.prepare(
+    `SELECT d.number, d.customer_name, d.address, d.dropped_at, d.location_since, s.yards AS size_yards
+     FROM dumpsters d LEFT JOIN sizes s ON s.id = d.size_id
+     WHERE d.status = 'on_site' AND d.retired = 0`,
+  ).all().map((c) => ({
+    number: c.number,
+    sizeYards: c.size_yards ?? null,
+    customerName: c.customer_name || "",
+    address: c.address || "",
+    daysOut: Math.max(0, daysBetween(c.dropped_at ? companyDate(c.dropped_at) : String(c.location_since).slice(0, 10), today)),
+  })).sort((a, z) => z.daysOut - a.daysOut || String(a.number).localeCompare(String(z.number)));
+
+  const loads = r.totals.dumps;
+  return {
+    ...r,
+    period: b.period,
+    today,
+    selection: { date: b.date || null, month: b.month || null, year: b.year || null, from: b.from || null, to: b.to || null },
+    through: b.through ?? null,
+    nav: b.nav,
+    byType,
+    avgTonsPerLoad: loads ? round2(r.totals.tons / loads) : null,
+    compare: {
+      label: b.prevLabel,
+      start: b.prev.start,
+      end: addDays(b.prev.next, -1),
+      jobs: p.totals.jobs,
+      tons: p.totals.tons,
+      dumps: p.totals.dumps,
+      jobsPct: pctChange(r.totals.jobs, p.totals.jobs),
+      tonsPct: pctChange(r.totals.tons, p.totals.tons),
+      dumpsPct: pctChange(r.totals.dumps, p.totals.dumps),
+    },
+    chart: { unit, buckets: chart, note: chartNote },
+    cansOut: { count: cans.length, cans },
   };
 }

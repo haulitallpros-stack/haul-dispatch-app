@@ -10,7 +10,7 @@ import * as store from "./store.js";
 import * as customers from "./customers.js";
 import { reverseGeocode, searchAddresses } from "./geocode.js";
 import { verifySecret } from "./util.js";
-import { monthlyReport } from "./reports.js";
+import { monthlyReport, periodReport } from "./reports.js";
 import fs from "node:fs";
 import { validateArchive, PENDING_RESTORE } from "./restore.js";
 import { dataDir } from "./db.js";
@@ -130,6 +130,17 @@ app.get("/api/health", (_req, res) => {
 app.get("/api/reports/monthly", requireAdmin, (req, res, next) => {
   try {
     res.json({ report: monthlyReport(req.query.month ? String(req.query.month) : null) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Day / Month / YTD / Custom range report. Read-only; same counting rules as the monthly report.
+app.get("/api/reports/period", requireAdmin, (req, res, next) => {
+  try {
+    const q = {};
+    for (const k of ["period", "date", "month", "year", "from", "to"]) if (req.query[k] != null && req.query[k] !== "") q[k] = String(req.query[k]);
+    res.json({ report: periodReport(q) });
   } catch (err) {
     next(err);
   }

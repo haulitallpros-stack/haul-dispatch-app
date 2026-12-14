@@ -1056,6 +1056,89 @@ try {
     }
   }
 
+  // ---- reports: Day / Month / YTD / Custom range, Pacific day boundaries ----
+  {
+    const raw = new DatabaseSync(path.join(dir, "haul.db"));
+    const period = async (q) => (await admin(`/api/reports/period?${q}`)).report;
+    // Month view of the period report matches the existing monthly report exactly.
+    for (const m of ["", `?month=${thisMonth}`, "?month=2020-01"]) {
+      const monthly = (await admin(`/api/reports/monthly${m}`)).report;
+      const pm = await period(`period=month${m ? `&month=${m.slice(7)}` : ""}`);
+      assert(pm.selection.month === monthly.month, "period month selects the same month");
+      for (const k of ["label", "totals", "facilities", "customers", "typeOrder"]) {
+        assert(JSON.stringify(pm[k]) === JSON.stringify(monthly[k]), `period month matches monthly report: ${k} ${m}`);
+      }
+    }
+    assert((await period("")).period === "month", "period report defaults to Month");
+
+    // Fixed history in 2024 (PST in winter, PDT in summer), written straight to the test DB.
+    const mkJob = (id, type, status, completedAt, customer = "Period Test Co") => raw.prepare(
+      "INSERT INTO jobs (id, customer_name, address, job_type, scheduled_date, status, completed_at, created_at, updated_at) VALUES (?, ?, '1 Test Rd', ?, ?, ?, ?, ?, ?)",
+    ).run(id, customer, type, completedAt.slice(0, 10), status, completedAt, completedAt, completedAt);
+    const mkTicket = (id, jobId, netLb, createdAt) => raw.prepare(
+      "INSERT INTO attachments (id, kind, job_id, net_lb, filename, mime, byte_size, created_at) VALUES (?, 'weight_ticket', ?, ?, 'x.png', 'image/png', 1, ?)",
+    ).run(id, jobId, netLb, createdAt);
+    mkJob("pt-a", "dropoff", "done", "2024-01-16T07:59:59.000Z");          // Jan 15, 11:59:59 PM PT
+    mkJob("pt-b", "swap", "done", "2024-01-16T08:00:00.000Z");             // Jan 16, 12:00:00 AM PT
+    mkJob("pt-c", "straight_pickup", "done", "2024-07-01T06:59:59.000Z");  // Jun 30, 11:59:59 PM PDT
+    mkJob("pt-d", "hourly", "done", "2024-07-01T07:00:00.000Z");           // Jul 1, 12:00:00 AM PDT
+    mkJob("pt-x", "pickup_return", "cancelled", "2024-01-16T20:00:00.000Z");
+    mkJob("pt-prev", "dropoff", "done", "2023-06-10T19:00:00.000Z");
+    mkTicket("pt-t1", "pt-a", 2000, "2024-01-16T07:59:59.000Z");  // 1.00 ton on Jan 15 PT
+    mkTicket("pt-t2", "pt-b", 4000, "2024-01-16T08:00:00.000Z");  // 2.00 tons on Jan 16 PT
+    mkTicket("pt-t3", "pt-c", 6000, "2024-07-01T06:59:59.000Z");  // 3.00 tons on Jun 30 PT
+    mkTicket("pt-t4", "pt-x", 9000, "2024-01-16T20:00:00.000Z");  // canceled load: never counted
+    mkTicket("pt-t5", "pt-prev", 1000, "2023-06-10T19:00:00.000Z"); // 0.50 ton in 2023
+
+    const jan15 = await period("period=day&date=2024-01-15");
+    assert(jan15.totals.jobs === 1 && jan15.totals.tons === 1 && jan15.byType.dropoff === 1, "day: 11:59:59 PM PT stays on that Pacific day (winter): " + JSON.stringify(jan15.totals));
+    assert(jan15.label === "Monday, January 15, 2024" && jan15.start === "2024-01-15" && jan15.end === "2024-01-15", "day label and bounds");
+    assert(jan15.nav.prev === "2024-01-14" && jan15.nav.next === "2024-01-16", "day arrows move one day");
+    const jan16 = await period("period=day&date=2024-01-16");
+    assert(jan16.totals.jobs === 1 && jan16.totals.tons === 2 && jan16.byType.swap === 1, "day: 12:00 AM PT starts the next Pacific day; canceled load left out: " + JSON.stringify(jan16.totals));
+    assert(jan16.compare.label === "the day before" && jan16.compare.tons === 1 && jan16.compare.tonsPct === 100, "day compares with the day before: " + JSON.stringify(jan16.compare));
+    assert(jan16.chart.buckets.length === 7 && jan16.chart.buckets[6].key === "2024-01-16" && jan16.chart.buckets[6].selected && jan16.chart.buckets[5].tons === 1, "day chart shows the 7 days ending on that day");
+    const jun30 = await period("period=day&date=2024-06-30");
+    const jul1 = await period("period=day&date=2024-07-01");
+    assert(jun30.totals.jobs === 1 && jun30.totals.tons === 3 && jul1.totals.jobs === 1 && jul1.totals.tons === 0, "day edges hold in summer time (PDT): " + JSON.stringify([jun30.totals.tons, jul1.totals.tons]));
+
+    const jan = await period("period=month&month=2024-01");
+    assert(jan.totals.jobs === 2 && jan.totals.tons === 3 && jan.start === "2024-01-01" && jan.end === "2024-01-31", "month totals: " + JSON.stringify(jan.totals));
+    assert(jan.compare.tonsPct === null || typeof jan.compare.tonsPct === "number", "month comparison present");
+
+    const ytdPast = await period("period=ytd&year=2024");
+    assert(ytdPast.start === "2024-01-01" && ytdPast.end === "2024-12-31" && ytdPast.totals.jobs === 4 && ytdPast.totals.tons === 6, "YTD of an earlier year is the full year: " + JSON.stringify([ytdPast.end, ytdPast.totals]));
+    assert(ytdPast.chart.unit === "month" && ytdPast.chart.buckets.length === 12 && ytdPast.chart.buckets[0].tons === 3 && ytdPast.chart.buckets[5].tons === 3, "YTD chart is by month");
+    assert(ytdPast.compare.label === "the same time in 2023" && ytdPast.compare.tons === 0.5 && ytdPast.compare.tonsPct === 1100, "YTD compares with the same time last year: " + JSON.stringify(ytdPast.compare));
+    assert(ytdPast.avgTonsPerLoad === 2, "average tons per load: " + ytdPast.avgTonsPerLoad);
+    const ytdNow = await period("period=ytd");
+    const ptToday = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Los_Angeles", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
+    assert(ytdNow.start === `${ptToday.slice(0, 4)}-01-01` && ytdNow.end === ptToday && ytdNow.through === ptToday, "YTD this year runs Jan 1 to today (Pacific): " + JSON.stringify([ytdNow.start, ytdNow.end]));
+    const ytdNext = await period(`period=ytd&year=${Number(ptToday.slice(0, 4)) + 1}`);
+    assert(ytdNext.totals.jobs === 0 && ytdNext.totals.tons === 0, "YTD of a future year is empty");
+
+    const range = await period("period=custom&from=2024-01-15&to=2024-06-30");
+    assert(range.totals.jobs === 3 && range.totals.tons === 6 && range.label === "Jan 15 – Jun 30, 2024", "custom range is inclusive of both days: " + JSON.stringify([range.label, range.totals]));
+    assert(range.chart.unit === "month", "a long custom range charts by month");
+    const shortRange = await period("period=custom&from=2024-01-15&to=2024-01-16");
+    assert(shortRange.totals.jobs === 2 && shortRange.chart.unit === "day" && shortRange.chart.buckets.length === 2, "a short custom range charts by day");
+    assert(shortRange.nav.prev.from === "2024-01-13" && shortRange.nav.prev.to === "2024-01-14" && shortRange.nav.next.from === "2024-01-17" && shortRange.nav.next.to === "2024-01-18", "custom arrows move by the length of the range");
+    assert(shortRange.compare.label === "the 2 days before", "custom compares with the same number of days before");
+    const cross = await period("period=custom&from=2023-12-31&to=2024-01-16");
+    assert(cross.totals.jobs === 2 && cross.label === "Dec 31, 2023 – Jan 16, 2024", "custom range across a year boundary: " + cross.label);
+
+    assert(Array.isArray(jan16.cansOut.cans) && jan16.cansOut.count === jan16.cansOut.cans.length, "cans out right now is listed");
+    for (const [q, why] of [["period=day&date=2024-02-30", "bad day"], ["period=day&date=banana", "bad day text"], ["period=ytd&year=20x4", "bad year"], ["period=custom&from=2024-02-02&to=2024-02-01", "end before start"], ["period=custom&from=2024-02-02&to=nope", "bad end day"]]) {
+      let st = 0;
+      try { await period(q); } catch (err) { st = err.status; }
+      assert(st === 400, `period report rejects ${why}`);
+    }
+    let driverPeriod = 0;
+    try { await maria("/api/reports/period?period=day"); } catch (err) { driverPeriod = err.status; }
+    assert(driverPeriod === 403, "drivers cannot open period reports");
+    raw.close();
+  }
+
   console.log("selfcheck ok");
 } catch (err) {
   console.error(err);
