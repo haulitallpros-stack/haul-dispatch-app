@@ -68,9 +68,10 @@ export default function Shell({ user, path, navigate, onLogout, onOpenJob, onOpe
   );
 }
 
-export function Drawer({ title, onClose, children }) {
+// onBackdrop: what a tap on the dimmed area outside does (defaults to onClose).
+export function Drawer({ title, onClose, onBackdrop, children }) {
   return (
-    <div className="drawer-back" onMouseDown={onClose}>
+    <div className="drawer-back" onMouseDown={onBackdrop || onClose}>
       <div className="drawer" role="dialog" aria-modal="true" aria-label={title} onMouseDown={(e) => e.stopPropagation()}>
         <div className="page-head">
           <h2 style={{ fontFamily: "var(--display)", fontSize: 36, margin: 0 }}>{title}</h2>

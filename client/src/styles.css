@@ -918,3 +918,14 @@ th { font-weight: 600; color: var(--muted); font-size: 14px; }
 .tons-col.sel .tons-lbl { font-weight: 700; color: var(--charcoal); }
 @media (min-width: 700px) { .type-chips { grid-template-columns: repeat(3, minmax(0, 1fr)); } .period-tabs { max-width: 560px; } .tons-val { font-size: 11px; } }
 @media print { .tons-chart.many .tons-val { display: none; } }
+
+/* ---------- Cans page: retired sizes in the Sizes row ---------- */
+.size-chip.size-retired { color: var(--muted); border-style: dashed; background: transparent; opacity: 0.8; }
+.size-chip.size-retired s { text-decoration-thickness: 2px; }
+.size-retired-note { font-size: 12px; font-weight: 500; }
+
+/* ---------- Job form: draft kept on this device ---------- */
+.draft-note { margin: 0 0 10px; font-size: 14px; }
+.draft-note .link-btn, .link-btn { background: none; border: 0; padding: 0 2px; color: var(--charcoal); font: inherit; font-weight: 700; text-decoration: underline; cursor: pointer; }
+.job-save-row { display: flex; gap: 10px; flex-wrap: wrap; }
+.job-save-row .btn { flex: 1 1 140px; }

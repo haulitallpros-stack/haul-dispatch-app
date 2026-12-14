@@ -1,5 +1,6 @@
 import { poText } from "../po.js";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { Modal } from "./CancelDelete.jsx";
 import { api } from "../api.js";
 import { sendOrQueue } from "../queue.js";
 import { JOB_TYPES } from "../model.js";
@@ -10,6 +11,18 @@ import NavigateButton from "./NavigateButton.jsx";
 import { CanceledBadge, LoadActions } from "./CancelDelete.jsx";
 import { SiteDialog, SiteTag, activeSites } from "./Sites.jsx";
 
+// Fields kept in a draft. Photos are never part of this form, so nothing binary is stored.
+const DRAFT_FIELDS = ["customerName", "customerPhone", "address", "jobType", "sizeId", "dumpsterId", "emptyDumpsterId", "facilityId", "returnYardId", "scheduledDate", "driverId", "truckId", "notes", "status", "customerId", "siteId", "poNumber"];
+const pickFields = (f) => Object.fromEntries(DRAFT_FIELDS.filter((k) => f[k] !== undefined).map((k) => [k, f[k] ?? ""]));
+const sameFields = (a, b) => JSON.stringify(pickFields(a)) === JSON.stringify(pickFields(b));
+const draftKey = (userId, job) => `hiap-job-draft:${userId || "office"}:${job ? `edit:${job.id}` : "new"}`;
+function readDraft(key) {
+  try { const d = JSON.parse(localStorage.getItem(key) || "null"); return d && d.form && typeof d.form === "object" ? d : null; } catch { return null; }
+}
+function writeDraft(key, value) {
+  try { if (value) localStorage.setItem(key, JSON.stringify(value)); else localStorage.removeItem(key); } catch { /* private mode or storage full */ }
+}
+
 const empty = (date) => ({
   customerName: "", customerPhone: "", address: "", jobType: "dropoff", sizeId: "", dumpsterId: "",
   facilityId: "", scheduledDate: date, driverId: "", truckId: "", notes: "", status: "scheduled", customerId: "", siteId: "", poNumber: "",
@@ -17,8 +30,66 @@ const empty = (date) => ({
 
 export default function JobDrawer({ job, defaultDate, onClose }) {
   const { data, reload, notify } = useYard();
-  const [form, setForm] = useState(job ? { ...job } : empty(defaultDate));
+  // Draft: the unsaved form is kept on this device as it is typed, so closing the drawer never loses it.
+  const baseline = useRef(job ? { ...job } : empty(defaultDate)).current;
+  const [draftUser, setDraftUser] = useState(null); // null until the signed-in user is known
+  const [restored, setRestored] = useState(false);
+  const [askDiscard, setAskDiscard] = useState(false);
+  const [form, setForm] = useState(() => {
+    const start = job ? { ...job } : empty(defaultDate);
+    return start;
+  });
   const [siteQuery, setSiteQuery] = useState("");
+  const key = draftKey(draftUser, job);
+  useEffect(() => {
+    let alive = true;
+    api("/api/auth/me").then((d) => { if (alive) setDraftUser(d.user?.id || "office"); }).catch(() => { if (alive) setDraftUser("office"); });
+    return () => { alive = false; };
+  }, []);
+  const restoredFor = useRef(null);
+  useEffect(() => {
+    if (!draftUser || restoredFor.current === key) return;
+    restoredFor.current = key;
+    const d = readDraft(key);
+    // An edit draft is only used if the job hasn't changed since the draft was written.
+    if (d && (!job || d.jobUpdatedAt === job.updatedAt)) {
+      const next = { ...baseline, ...pickFields(d.form) };
+      if (!sameFields(next, baseline)) {
+        // Don't overwrite anything typed in the moment before the draft was looked up.
+        setForm((cur) => (sameFields(cur, baseline) ? next : cur));
+        setRestored(true);
+      }
+    }
+  }, [draftUser, key]);
+  const dirty = !sameFields(form, baseline);
+  useEffect(() => {
+    if (!draftUser || restoredFor.current !== key) return;
+    if (dirty) writeDraft(key, { form: pickFields(form), jobUpdatedAt: job?.updatedAt || null, savedAt: new Date().toISOString() });
+    else writeDraft(key, null);
+  }, [form, dirty, draftUser, key]);
+  function clearDraft() {
+    writeDraft(key, null);
+    setForm({ ...baseline });
+    setRestored(false);
+  }
+  // Backdrop tap: close and keep the draft (it comes back when the form is reopened).
+  function closeKeepDraft() {
+    onClose();
+  }
+  // Close button: a new job with something typed in asks first. Editing keeps the edits as a draft.
+  function closePressed() {
+    if (!job && dirty) setAskDiscard(true);
+    else onClose();
+  }
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.key !== "Escape" || siteDialog) return;
+      if (askDiscard) { setAskDiscard(false); return; }
+      closeKeepDraft();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [files, setFiles] = useState([]);
@@ -83,6 +154,7 @@ export default function JobDrawer({ job, defaultDate, onClose }) {
       if (result.queued) notify("Saved on this device. It will sync when you're back online.");
       if (result.effect) notify(result.effect);
       if (result.warning) notify(result.warning);
+      writeDraft(key, null); // saved: the draft is no longer needed
       await reload().catch(() => {});
       onClose();
     } catch (err) {
@@ -95,8 +167,14 @@ export default function JobDrawer({ job, defaultDate, onClose }) {
   }
 
   return (
-    <Drawer title={job ? job.customerName : "New job"} onClose={onClose}>
+    <Drawer title={job ? job.customerName : "New job"} onClose={closePressed} onBackdrop={closeKeepDraft}>
       {job && (job.siteLabel || job.poNumber) ? <p className="drawer-site"><SiteTag job={job} /></p> : null}
+      {restored ? (
+        <p className="draft-note" role="status">Draft restored · <button type="button" className="link-btn" onClick={clearDraft}>Clear</button></p>
+      ) : dirty ? (
+        <p className="draft-note muted" role="status">Draft saved on this device{job ? " · unsaved edits" : ""}</p>
+      ) : null}
+      {job && dirty ? <p className="draft-note muted">Closing keeps these edits as a draft. <button type="button" className="link-btn" onClick={() => setAskDiscard(true)}>Discard edits</button></p> : null}
       <form onSubmit={save}>
         {error ? <p className="error">{error}</p> : null}
         <Field label="Customer">
@@ -182,7 +260,10 @@ export default function JobDrawer({ job, defaultDate, onClose }) {
         {job ? <Field label="Status"><select value={form.status} onChange={set("status")}><option value="scheduled">Scheduled</option><option value="en_route">En route</option><option value="done">Done</option><option value="cancelled">Cancelled</option></select></Field> : null}
         <Field label="Notes"><textarea value={form.notes || ""} onChange={set("notes")} /></Field>
         {error ? <p className="error" role="alert">{error}</p> : null}
-        <button className="btn" disabled={busy} type="submit">{busy ? "Saving…" : "Save job"}</button>
+        <div className="job-save-row">
+          <button className="btn" disabled={busy} type="submit">{busy ? "Saving…" : "Save job"}</button>
+          {!job ? <button className="btn secondary" disabled={busy} type="button" onClick={closePressed}>Cancel</button> : null}
+        </div>
         {job ? (
           <div className="drawer-load-actions">
             {job.status === "cancelled" ? <CanceledBadge job={job} tz={data.company?.tz} /> : null}
@@ -199,6 +280,16 @@ export default function JobDrawer({ job, defaultDate, onClose }) {
           <Uploader kind="photo" jobId={job.id} dumpsterId={job.dumpsterId} facilities={data.facilities} onDone={() => api(`/api/attachments?jobId=${job.id}`).then((d) => setFiles(d.attachments))} />
           {job.jobType !== "dropoff" ? <Uploader kind="weight_ticket" jobId={job.id} dumpTripId={data.dumpTrips.find((t) => t.jobId === job.id)?.id} facilities={data.facilities} onDone={() => api(`/api/attachments?jobId=${job.id}`).then((d) => setFiles(d.attachments))} /> : null}
         </>
+      ) : null}
+      {askDiscard ? (
+        <Modal title={job ? "Discard these edits?" : "Discard this job?"} onClose={() => setAskDiscard(false)}>
+          <p>{job ? "The changes you made to this job won't be saved." : "What you typed won't be saved as a job."}</p>
+          <div className="cd-actions">
+            <button className="btn secondary" type="button" autoFocus onClick={() => setAskDiscard(false)}>Keep editing</button>
+            {!job ? <button className="btn secondary" type="button" onClick={() => { setAskDiscard(false); onClose(); }}>Close, keep draft</button> : null}
+            <button className="btn danger" type="button" onClick={() => { writeDraft(key, null); setAskDiscard(false); onClose(); }}>Discard</button>
+          </div>
+        </Modal>
       ) : null}
       {siteDialog ? (
         <SiteDialog

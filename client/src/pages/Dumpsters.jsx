@@ -5,6 +5,7 @@ import { useYard } from "../yard.jsx";
 import { Drawer, Field } from "../components/Shell.jsx";
 import { Gallery, Uploader } from "../components/Gallery.jsx";
 import LocationSheet, { LocationHistory } from "../components/LocationSheet.jsx";
+import { Modal } from "../components/CancelDelete.jsx";
 
 export default function Dumpsters() {
   const { data, reload, notify } = useYard();
@@ -18,6 +19,8 @@ export default function Dumpsters() {
   const [numbers, setNumbers] = useState({});
   const [sizeYards, setSizeYards] = useState("");
   const [sizeLabel, setSizeLabel] = useState("");
+  const [retiringSize, setRetiringSize] = useState(null); // size waiting for "Retire?" confirmation
+  const [sizeBusy, setSizeBusy] = useState(false);
   const shown = useMemo(() => (data?.dumpsters || []).filter((c) => {
     const hay = `${c.number} ${c.customerName} ${c.address} ${c.notes}`.toLowerCase();
     if (q && !hay.includes(q.toLowerCase())) return false;
@@ -60,6 +63,24 @@ export default function Dumpsters() {
       notify(err.message);
     }
   }
+  async function setSizeActive(size, active) {
+    setSizeBusy(true);
+    try {
+      await api(`/api/sizes/${size.id}`, { method: "PATCH", body: { active } });
+      notify(active ? `${size.label} is back on` : `Retired ${size.label}`);
+      setRetiringSize(null);
+      reload();
+    } catch (err) {
+      notify(err.message);
+    } finally {
+      setSizeBusy(false);
+    }
+  }
+  // Retiring asks first; turning a retired size back on stays one tap.
+  function tapSize(size) {
+    if (size.active) setRetiringSize(size);
+    else setSizeActive(size, true);
+  }
   async function addSize(event) {
     event.preventDefault();
     try {
@@ -95,8 +116,10 @@ export default function Dumpsters() {
         <strong>Sizes</strong>
         <div className="row-actions" style={{ marginTop: 8 }}>
           {data.sizes.map((s) => (
-            <button key={s.id} className="btn tiny secondary" type="button" onClick={() => api(`/api/sizes/${s.id}`, { method: "PATCH", body: { active: !s.active } }).then(reload).catch((e) => notify(e.message))}>
-              {s.label}{s.active ? "" : " (retired)"}
+            <button key={s.id} className={`btn tiny secondary size-chip${s.active ? "" : " size-retired"}`} type="button" disabled={sizeBusy}
+              title={s.active ? `Retire ${s.label}` : `Turn ${s.label} back on`} aria-label={s.active ? `${s.label}, active. Tap to retire.` : `${s.label}, retired. Tap to turn back on.`}
+              onClick={() => tapSize(s)}>
+              {s.active ? s.label : <><s>{s.label}</s> <span className="size-retired-note">(retired, tap to turn back on)</span></>}
             </button>
           ))}
           <input className="search" style={{ maxWidth: 100 }} placeholder="Yards" value={sizeYards} onChange={(e) => setSizeYards(e.target.value)} />
@@ -104,6 +127,7 @@ export default function Dumpsters() {
           <button className="btn tiny" type="submit">Add size</button>
         </div>
       </form>
+      {retiringSize ? <RetireSizeDialog size={retiringSize} cans={active.filter((c) => c.sizeId === retiringSize.id).length} busy={sizeBusy} onClose={() => setRetiringSize(null)} onRetire={() => setSizeActive(retiringSize, false)} /> : null}
       <input className="search" placeholder="Search number, customer, address" value={q} onChange={(e) => setQ(e.target.value)} />
       <div className="filters">
         {["all", "in_yard", "on_site", "at_dump", "needs_repair", "retired"].map((id) => (
@@ -249,5 +273,19 @@ function CanLocationPanel({ can, onUpdated }) {
         />
       ) : null}
     </section>
+  );
+}
+
+function RetireSizeDialog({ size, cans, busy, onClose, onRetire }) {
+  const stays = cans === 0 ? "No cans use this size right now." : cans === 1 ? "Your 1 can of this size stays as it is." : `Your ${cans} cans of this size stay as they are.`;
+  return (
+    <Modal title={`Retire ${size.label}?`} onClose={onClose}>
+      <p>It won't show as a size choice for new or edited cans. {stays}</p>
+      <p className="muted">You can turn it back on later by tapping it in the Sizes row.</p>
+      <div className="cd-actions">
+        <button className="btn secondary" type="button" onClick={onClose} disabled={busy} autoFocus>Keep {size.label}</button>
+        <button className="btn danger" type="button" onClick={onRetire} disabled={busy}>{busy ? "Retiring…" : "Retire size"}</button>
+      </div>
+    </Modal>
   );
 }
