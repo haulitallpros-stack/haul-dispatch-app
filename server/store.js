@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { db } from "./db.js";
 import { appSettings, requirePhotos } from "./features.js";
+import { snapshotBeforeEffect, clearSnapshots, listCanChanges, logCompletionCanChange } from "./canfix.js";
 import { geocode, reverseGeocode } from "./geocode.js";
 import { removeUpload, saveDataUrl } from "./files.js";
 import { listCustomers, mapSite } from "./customers.js";
@@ -408,6 +409,7 @@ function mapJob(r) {
     status: r.status,
     routeOrder: r.route_order,
     routeOrderSource: r.route_order_source || "",
+    canChanges: listCanChanges(r.id),
     effectApplied: !!r.effect_applied,
     completedAt: r.completed_at,
     requestToken: r.request_token || null,
@@ -1142,9 +1144,16 @@ export async function updateJob(id, input, user) {
       fields.siteId, fields.siteLabel, fields.poNumber, id,
     );
     if (becomingDone && fields.jobType !== "hourly") {
+      snapshotBeforeEffect(id, fields);
       recordDaysOnSite(id, fields, completedAt);
       applyEffect(fields);
+      // A driver who typed a different can at "Confirm can" changed the office's can: keep an audit entry.
+      if (user.role === "driver") {
+        logCompletionCanChange(id, "main", existing.dumpster_id, fields.dumpsterId, user, "done");
+        if (fields.jobType === "swap") logCompletionCanChange(id, "empty", existing.empty_dumpster_id, fields.emptyDumpsterId, user, "done");
+      }
     }
+    if (nextStatus !== "done" && existing.status === "done") clearSnapshots(id);
     if (nextStatus !== "done" && existing.status === "done") db.prepare("UPDATE jobs SET pickup_days_on_site = NULL WHERE id = ?").run(id);
     for (const [col, value] of cancelMeta) db.prepare(`UPDATE jobs SET ${col} = ? WHERE id = ?`).run(value, id);
     if (nextStatus !== "cancelled" && existing.status === "cancelled" && (existing.released_dumpster_id || existing.released_empty_dumpster_id)) {
@@ -2297,6 +2306,8 @@ export function driverRoute(driverId, date) {
         address: can.address,
         yardId: can.yardId,
         yardName: can.yardName,
+        customerId: can.customerId,
+        siteId: can.siteId,
       })),
       facilities: listFacilities().filter((facility) => facility.active).map((facility) => ({
         id: facility.id,
@@ -2343,6 +2354,8 @@ export function driverRoute(driverId, date) {
       lng: can.lng,
       yardId: can.yardId,
       yardName: can.yardName,
+      customerId: can.customerId,
+      siteId: can.siteId,
       facilityId: can.facilityId,
       facilityName: can.facilityName,
       locationSince: can.locationSince,

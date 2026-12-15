@@ -9,6 +9,7 @@ import NavigateButton from "../components/NavigateButton.jsx";
 import LocationSheet from "../components/LocationSheet.jsx";
 import { CancelDialog } from "../components/CancelDelete.jsx";
 import StopOrder from "../components/StopOrder.jsx";
+import CanFix, { canChangeText } from "../components/CanFix.jsx";
 import { navUrl } from "../model.js";
 import { SiteTag } from "../components/Sites.jsx";
 import { byNumber, statusLabel } from "../model.js";
@@ -58,6 +59,7 @@ export default function DriverDay({ user, onLogout }) {
   const [showPretrip, setShowPretrip] = useState(false);
   const [canceling, setCanceling] = useState(null);
   const [ordering, setOrdering] = useState(false);
+  const [fixing, setFixing] = useState(null); // job whose can is being corrected
   const [jobErrors, setJobErrors] = useState({});
   const [focusId, setFocusId] = useState(null);
   const [ticketFor, setTicketFor] = useState(null); // job id whose dump ticket is being added
@@ -548,7 +550,7 @@ export default function DriverDay({ user, onLogout }) {
           ) : (
             <NextStop
               job={focus} index={stopNo(focus)} total={jobs.length} tz={tz} data={data}
-              requirePhotos={requirePhotos} cleared={clearedFor(focus)} step={stepFor(focus, { proof: proofs[focus.id], requirePhotos })} proof={proofs[focus.id]}
+              onFixCan={() => setFixing(focus)} requirePhotos={requirePhotos} cleared={clearedFor(focus)} step={stepFor(focus, { proof: proofs[focus.id], requirePhotos })} proof={proofs[focus.id]}
               cans={canState(focus)} setCan={(change) => setCan(focus, change)}
               onNavigate={() => startDriving(focus)} onRetake={() => openCamera({ kind: "proof", jobId: focus.id })}
               error={jobErrors[focus.id]}
@@ -586,7 +588,7 @@ export default function DriverDay({ user, onLogout }) {
 
         {!locked && doneToday.length ? (
           <DoneToday jobs={doneToday} attachments={attachments} stopNo={stopNo} label={notToday ? "Done this day" : "Done today"}
-            onAddTicket={(job) => { setTicketFor(job.id); setTicketDraft(null); setFlash(null); window.scrollTo({ top: 0, behavior: "smooth" }); }} />
+            onFixCan={(job) => setFixing(job)} tz={tz} onAddTicket={(job) => { setTicketFor(job.id); setTicketDraft(null); setFlash(null); window.scrollTo({ top: 0, behavior: "smooth" }); }} />
         ) : null}
 
         {!stale && !jobs.length && !locked && !(data.pretripLock?.locked && queuedPretrip) ? <p className="banner">{notToday ? `No stops on ${formatDay(shownDay, tz)}.` : "No stops on this day."}</p> : null}
@@ -648,6 +650,27 @@ export default function DriverDay({ user, onLogout }) {
           onClose={() => setLocating(null)}
         />
       ) : null}
+      {fixing ? (
+        <CanFix
+          job={(data.jobs || []).find((j) => j.id === fixing.id) || fixing}
+          data={data}
+          onClose={() => setFixing(null)}
+          onSave={async (body) => {
+            const job = fixing;
+            const result = await write(`/api/jobs/${job.id}/correct-can`, "POST", { ...body, clientId: `fix-${job.id}-${Date.now()}` }, (cur) => ({
+              ...cur,
+              jobs: (cur.jobs || []).map((j) => (j.id === job.id ? {
+                ...j,
+                ...(body.slot === "empty" ? { emptyDumpsterId: body.dumpsterId, emptyDumpsterNumber: body.dumpsterNumber } : { dumpsterId: body.dumpsterId, dumpsterNumber: body.dumpsterNumber }),
+                canChanges: [...(j.canChanges || []), { slot: body.slot, oldNumber: (body.slot === "empty" ? j.emptyDumpsterNumber : j.dumpsterNumber) || "(none)", newNumber: body.dumpsterNumber, by: user.name, role: "driver", at: new Date().toISOString(), pending: true }],
+              } : j)),
+              dumpsters: cur.dumpsters,
+            }));
+            setCans((cur) => { const next = { ...cur }; delete next[job.id]; return next; });
+            setSyncNote(result?.queued ? "Can change saved on this phone. It syncs when the signal comes back." : `Can changed to ${body.dumpsterNumber}.${result?.warning ? ` ${result.warning}` : ""} The office can see the change.`);
+          }}
+        />
+      ) : null}
       {canceling ? (
         <CancelDialog
           job={canceling}
@@ -670,7 +693,7 @@ function pruneEmpty(obj = {}) {
 }
 
 // ----- Next stop: one big card -----
-function NextStop({ job, index, total, tz, data, cleared, step, proof, cans, setCan, onNavigate, onRetake, error, requirePhotos = true }) {
+function NextStop({ job, index, total, tz, data, cleared, step, proof, cans, setCan, onNavigate, onRetake, error, requirePhotos = true, onFixCan }) {
   const swap = job.jobType === "swap";
   const confirmRef = useRef(null);
   // Once the proof photo is in, bring the can check up above the big button.
@@ -724,6 +747,8 @@ function NextStop({ job, index, total, tz, data, cleared, step, proof, cans, set
       ) : null}
 
       <p className="stop-directions"><a className="btn secondary tiny" href={navUrl("apple", { address: job.address, lat: job.lat, lng: job.lng })} target="_blank" rel="noreferrer">Directions (Apple Maps)</a></p>
+      {job.jobType !== "hourly" ? <p className="stop-directions can-fix-line">Can {job.dumpsterNumber || "—"}{job.jobType === "swap" && job.emptyDumpsterNumber ? ` out · ${job.emptyDumpsterNumber} in` : ""} <button type="button" className="btn secondary tiny" onClick={onFixCan}>Wrong dumpster? Change</button></p> : null}
+      {(job.canChanges || []).length ? <p className="muted can-change-note">{canChangeText(job.canChanges[job.canChanges.length - 1], tz)}</p> : null}
       {!proof && !requirePhotos && job.arrivedAt && step === "confirm" ? (
         <p className="stop-directions"><button type="button" className="btn secondary tiny" onClick={onRetake}>Add photo (optional)</button></p>
       ) : null}
@@ -881,7 +906,7 @@ function TicketCard({ job, flash, draft, setDraft, facilities, error, busy }) {
   );
 }
 
-function DoneToday({ jobs, attachments, stopNo, onAddTicket, label = "Done today" }) {
+function DoneToday({ jobs, attachments, stopNo, onAddTicket, label = "Done today", onFixCan, tz }) {
   const [open, setOpen] = useState(false);
   const missing = jobs.filter((j) => ticketMissing(j, attachments));
   return (
@@ -900,6 +925,7 @@ function DoneToday({ jobs, attachments, stopNo, onAddTicket, label = "Done today
                 <span>{jobLabel(job.jobType)}{job.dumpsterNumber ? ` · Can ${job.dumpsterNumber}` : ""}{job.pendingDone ? " · waiting to sync" : ""}</span>
                 {ticketMissing(job, attachments) ? <span className="flag-chip ticket">Ticket missing</span> : null}
               </span>
+              {job.jobType !== "hourly" && onFixCan ? <button type="button" className="btn secondary tiny" onClick={() => onFixCan(job)}>Wrong dumpster? Change</button> : null}
               {ticketMissing(job, attachments) ? <button type="button" className="btn secondary add-ticket" onClick={() => onAddTicket(job)}>Add ticket</button> : null}
             </div>
           ))}

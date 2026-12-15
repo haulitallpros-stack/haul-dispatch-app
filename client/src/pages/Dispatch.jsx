@@ -9,6 +9,7 @@ import JobIcon from "../components/JobIcon.jsx";
 import { SiteTag } from "../components/Sites.jsx";
 import NavigateButton from "../components/NavigateButton.jsx";
 import { LoadActions } from "../components/CancelDelete.jsx";
+import { canChangeText } from "../components/CanFix.jsx";
 
 const STATUS_TEXT = { scheduled: "Scheduled", en_route: "En route", done: "Done", cancelled: "Cancelled" };
 const wide = () => typeof window !== "undefined" && window.matchMedia?.("(min-width: 900px)").matches;
@@ -186,6 +187,7 @@ export default function Dispatch({ navigate, onOpenJob, onOpenTrip }) {
           <div className="stop-top">
             <span className={`stop-type ${job.jobType}`}><i><JobIcon type={job.jobType} /></i>{jobLabel(job.jobType)}</span>
             <span className={`pill ${job.status}`}>{STATUS_TEXT[job.status] || job.status.replace("_", " ")}</span>
+            {job.canChanges?.length ? <span className="chip can-changed" title={canChangeText(job.canChanges[job.canChanges.length - 1], data.company?.tz)}>Can changed</span> : null}
           </div>
           <button className="stop-name" type="button" aria-label={`Edit stop for ${job.customerName}`} onClick={() => setEditing(job)}>{job.customerName}</button>
           <div className="stop-addr">{shortAddress(job.address)}</div>

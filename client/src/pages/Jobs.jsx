@@ -5,6 +5,7 @@ import { useYard } from "../yard.jsx";
 import { SiteTag } from "../components/Sites.jsx";
 import JobDrawer from "../components/JobDrawer.jsx";
 import { CanceledBadge, LoadActions } from "../components/CancelDelete.jsx";
+import { canChangeText } from "../components/CanFix.jsx";
 
 export default function Jobs({ focusJobId = "", onFocusDone }) {
   const { data, date, setDate, reload, notify } = useYard();
@@ -29,7 +30,7 @@ export default function Jobs({ focusJobId = "", onFocusDone }) {
       <div className="list">
         {data.jobs.map((job) => (
           <article key={job.id} className="can">
-            <div className="row-actions"><span className={`chip ${job.jobType}`}>{jobLabel(job.jobType)}</span>{job.status === "cancelled" ? <CanceledBadge job={job} tz={data.company?.tz} /> : <span className="chip">{job.status.replace("_", " ")}</span>}{job.sample ? <span className="chip">Sample</span> : null}</div>
+            <div className="row-actions"><span className={`chip ${job.jobType}`}>{jobLabel(job.jobType)}</span>{job.status === "cancelled" ? <CanceledBadge job={job} tz={data.company?.tz} /> : <span className="chip">{job.status.replace("_", " ")}</span>}{job.sample ? <span className="chip">Sample</span> : null}{job.canChanges?.length ? <span className="chip can-changed" title={canChangeText(job.canChanges[job.canChanges.length - 1], data.company?.tz)}>Can changed</span> : null}</div>
             <strong>{job.customerName}</strong>
             <div>{job.address}</div>
             <SiteTag job={job} />

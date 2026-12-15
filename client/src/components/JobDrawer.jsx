@@ -10,6 +10,7 @@ import { Gallery, Uploader } from "./Gallery.jsx";
 import NavigateButton from "./NavigateButton.jsx";
 import { CanceledBadge, LoadActions } from "./CancelDelete.jsx";
 import { SiteDialog, SiteTag, activeSites } from "./Sites.jsx";
+import { canChangeText } from "./CanFix.jsx";
 
 // Fields kept in a draft. Photos are never part of this form, so nothing binary is stored.
 const DRAFT_FIELDS = ["customerName", "customerPhone", "address", "jobType", "sizeId", "dumpsterId", "emptyDumpsterId", "facilityId", "returnYardId", "scheduledDate", "driverId", "truckId", "notes", "status", "customerId", "siteId", "poNumber"];
@@ -173,6 +174,18 @@ export default function JobDrawer({ job, defaultDate, onClose, prefill = null, o
   return (
     <Drawer title={job ? job.customerName : "New job"} onClose={closePressed} onBackdrop={closeKeepDraft}>
       {job && (job.siteLabel || job.poNumber) ? <p className="drawer-site"><SiteTag job={job} /></p> : null}
+      {job?.canChanges?.length ? (
+        <div className="can-change-admin">
+          <span className="flag-chip can-changed">Can changed</span>
+          {job.canChanges.map((ch) => (
+            <p key={ch.id || ch.at} className="can-change-note">
+              {canChangeText(ch, data.company?.tz)}
+              {ch.jobStatus === "done" ? (ch.effectsMoved ? " · can locations updated" : " · after this stop was finished") : ""}
+              {ch.note ? <span className="muted"> {ch.note}</span> : null}
+            </p>
+          ))}
+        </div>
+      ) : null}
       {restored ? (
         <p className="draft-note" role="status">Draft restored · <button type="button" className="link-btn" onClick={clearDraft}>Clear</button></p>
       ) : dirty ? (

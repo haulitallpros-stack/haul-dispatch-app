@@ -709,3 +709,32 @@ BEGIN
   UPDATE dumpsters SET pin_manual = 0 WHERE id = NEW.id;
 END;
 `);
+
+// Driver can corrections ("Wrong dumpster? Change"). Additive only.
+db.exec(`CREATE TABLE IF NOT EXISTS job_can_changes (
+  id TEXT PRIMARY KEY,
+  job_id TEXT NOT NULL,
+  slot TEXT NOT NULL DEFAULT 'main',
+  old_dumpster_id TEXT,
+  new_dumpster_id TEXT,
+  old_number TEXT NOT NULL DEFAULT '',
+  new_number TEXT NOT NULL DEFAULT '',
+  changed_by_id TEXT,
+  changed_by_name TEXT NOT NULL DEFAULT '',
+  changed_by_role TEXT NOT NULL DEFAULT '',
+  job_status TEXT NOT NULL DEFAULT '',
+  effects_moved INTEGER NOT NULL DEFAULT 0,
+  note TEXT NOT NULL DEFAULT '',
+  client_id TEXT,
+  changed_at TEXT NOT NULL
+)`);
+db.exec("CREATE INDEX IF NOT EXISTS idx_job_can_changes_job ON job_can_changes(job_id, changed_at)");
+// Where each can was just before a stop was completed, so a later correction can put the wrong can back.
+db.exec(`CREATE TABLE IF NOT EXISTS job_can_snapshots (
+  job_id TEXT NOT NULL,
+  dumpster_id TEXT NOT NULL,
+  slot TEXT NOT NULL DEFAULT 'main',
+  state TEXT NOT NULL,
+  taken_at TEXT NOT NULL,
+  PRIMARY KEY (job_id, dumpster_id)
+)`);

@@ -14,6 +14,7 @@ import { monthlyReport, periodReport, periodWithInsights } from "./reports.js";
 import * as features from "./features.js";
 import { geocode } from "./geocode.js";
 import { buildPdf } from "./pdf.js";
+import { correctCan } from "./canfix.js";
 import fs from "node:fs";
 import { validateArchive, PENDING_RESTORE } from "./restore.js";
 import { dataDir } from "./db.js";
@@ -408,6 +409,13 @@ app.post("/api/jobs/reorder", requireAdmin, (req, res) => {
 app.post("/api/jobs", requireAdmin, asyncRoute(async (req, res) => {
   res.status(201).json(await store.createJob(req.body || {}));
 }));
+// Driver (own stop) or office corrects a wrongly assigned can. Works from the offline queue (clientId makes replays safe).
+app.post("/api/jobs/:id/correct-can", requireUser, (req, res) => {
+  const out = correctCan(req.params.id, req.body || {}, req.user);
+  store.changed();
+  res.json(out);
+});
+
 app.patch("/api/jobs/:id", requireUser, asyncRoute(async (req, res) => {
   res.json(await store.updateJob(req.params.id, req.body || {}, req.user));
 }));
