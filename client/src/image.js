@@ -60,7 +60,8 @@ function render(img, max, stampLine) {
 export const dataUrlBytes = (dataUrl) => Math.floor(((dataUrl.length - dataUrl.indexOf(",") - 1) * 3) / 4);
 
 // Returns a JPEG data URL no bigger than PHOTO_MAX_BYTES. `stamp` adds the time/GPS band used on proof photos.
-export async function shrinkPhoto(file, { max = 2000, quality = 0.8, stamp = null } = {}) {
+// `targetBytes` (drop/pickup photos: ~1600px, ~200-300KB) lowers quality until the photo fits.
+export async function shrinkPhoto(file, { max = 2000, quality = 0.8, stamp = null, targetBytes = null } = {}) {
   const img = await decode(file);
   try {
     let size = max;
@@ -70,7 +71,12 @@ export async function shrinkPhoto(file, { max = 2000, quality = 0.8, stamp = nul
       const out = canvas.toDataURL("image/jpeg", q);
       canvas.width = 0; canvas.height = 0; // free the memory right away (iOS Safari is strict)
       if (!out.startsWith("data:image/jpeg")) throw new PhotoError("This phone couldn't process the photo. Try again.");
-      if (dataUrlBytes(out) <= PHOTO_MAX_BYTES) return out;
+      const bytes = dataUrlBytes(out);
+      if (targetBytes && bytes > targetBytes && q > 0.5) {
+        q = Math.max(0.5, q - 0.08);
+        continue;
+      }
+      if (bytes <= PHOTO_MAX_BYTES) return out;
       size = Math.round(size * 0.8);
       q = Math.max(0.6, q - 0.06);
     }

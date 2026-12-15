@@ -22,7 +22,7 @@ export const ISSUE_CHOICES = [
 ];
 
 // start → arrive → photo → confirm → done (+ ticket for swaps and pickups). Hourly: start → stop → finish.
-export function stepFor(job, { proof = null } = {}) {
+export function stepFor(job, { proof = null, requirePhotos = true } = {}) {
   if (!job) return "none";
   if (job.status === "done") return "done";
   if (job.jobType === "hourly") {
@@ -32,15 +32,17 @@ export function stepFor(job, { proof = null } = {}) {
     return "hourly_idle";
   }
   if (job.status === "scheduled" && !job.arrivedAt) return "start";
-  if (!proof) return job.arrivedAt ? "photo" : "arrive";
+  // Photos optional (Settings → Require photos off): go straight to the can check; a photo can still be added.
+  if (!proof && requirePhotos) return job.arrivedAt ? "photo" : "arrive";
+  if (!proof && !job.arrivedAt) return "arrive";
   return "confirm";
 }
 
-export function mainLabel(job, step, { full = "", empty = "", editing = false } = {}) {
+export function mainLabel(job, step, { full = "", empty = "", editing = false, requirePhotos = true } = {}) {
   const word = jobWord(job?.jobType);
   switch (step) {
     case "start": return { title: "Start driving", sub: `to this ${word}` };
-    case "arrive": return { title: "Arrived", sub: "take the proof photo" };
+    case "arrive": return { title: "Arrived", sub: requirePhotos ? "take the proof photo" : "then confirm the can" };
     case "photo": return { title: "Take proof photo", sub: `for this ${word}` };
     case "confirm":
       if (job.jobType === "swap") {

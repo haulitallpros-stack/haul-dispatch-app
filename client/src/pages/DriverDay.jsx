@@ -8,6 +8,8 @@ import { DvirForm } from "../components/Dvir.jsx";
 import NavigateButton from "../components/NavigateButton.jsx";
 import LocationSheet from "../components/LocationSheet.jsx";
 import { CancelDialog } from "../components/CancelDelete.jsx";
+import StopOrder from "../components/StopOrder.jsx";
+import { navUrl } from "../model.js";
 import { SiteTag } from "../components/Sites.jsx";
 import { byNumber, statusLabel } from "../model.js";
 import { tonsText } from "../tons.js";
@@ -55,6 +57,7 @@ export default function DriverDay({ user, onLogout }) {
   const [queuedOos, setQueuedOos] = useState([]);
   const [showPretrip, setShowPretrip] = useState(false);
   const [canceling, setCanceling] = useState(null);
+  const [ordering, setOrdering] = useState(false);
   const [jobErrors, setJobErrors] = useState({});
   const [focusId, setFocusId] = useState(null);
   const [ticketFor, setTicketFor] = useState(null); // job id whose dump ticket is being added
@@ -229,7 +232,10 @@ export default function DriverDay({ user, onLogout }) {
       }
       const coords = await currentCoords();
       const takenAt = new Date().toISOString();
-      const stamped = await shrinkPhoto(file, { max: 2000, quality: 0.8, stamp: stampText(takenAt, coords, tz) });
+      // Drop/pickup and extra photos: ~1600px, aimed at ~200-300KB. Issue photos keep the larger size.
+      const stamped = kind === "issue"
+        ? await shrinkPhoto(file, { max: 2000, quality: 0.8, stamp: stampText(takenAt, coords, tz) })
+        : await shrinkPhoto(file, { max: 1600, quality: 0.72, stamp: stampText(takenAt, coords, tz), targetBytes: 300_000 });
       const photo = { file: stamped, takenAt, lat: coords?.lat ?? null, lng: coords?.lng ?? null };
       if (kind === "proof") setProofs((p) => ({ ...p, [jobId]: photo }));
       else if (kind === "issue") setIssueDraft((d) => ({ ...d, photo }));
@@ -270,6 +276,7 @@ export default function DriverDay({ user, onLogout }) {
   const notToday = shownDay !== data.today;
   const stale = dayMissing || data.date !== shownDay; // showing a day whose stops aren't loaded (yet)
   const jobs = stale ? [] : data.jobs || [];
+  const requirePhotos = data.settings?.requirePhotos !== false;
   const attachments = stale ? [] : data.attachments || [];
   const filesFor = (jobId) => attachments.filter((f) => f.jobId === jobId);
   const locked = !!data.pretripLock?.locked && !queuedPretrip; // today's DVIR lock applies on every day shown
@@ -334,7 +341,7 @@ export default function DriverDay({ user, onLogout }) {
   }
 
   function arrived(job) {
-    openCamera({ kind: "proof", jobId: job.id }); // first, while the tap still counts as a user gesture
+    if (requirePhotos) openCamera({ kind: "proof", jobId: job.id }); // first, while the tap still counts as a user gesture
     if (job.arrivedAt) return;
     write(`/api/jobs/${job.id}`, "PATCH", { arrived: true }, patchJob(job.id, { status: "en_route", arrivedAt: new Date().toISOString() }))
       .catch((e) => jobError(job.id, e.message));
@@ -541,7 +548,7 @@ export default function DriverDay({ user, onLogout }) {
           ) : (
             <NextStop
               job={focus} index={stopNo(focus)} total={jobs.length} tz={tz} data={data}
-              cleared={clearedFor(focus)} step={stepFor(focus, { proof: proofs[focus.id] })} proof={proofs[focus.id]}
+              requirePhotos={requirePhotos} cleared={clearedFor(focus)} step={stepFor(focus, { proof: proofs[focus.id], requirePhotos })} proof={proofs[focus.id]}
               cans={canState(focus)} setCan={(change) => setCan(focus, change)}
               onNavigate={() => startDriving(focus)} onRetake={() => openCamera({ kind: "proof", jobId: focus.id })}
               error={jobErrors[focus.id]}
@@ -549,11 +556,20 @@ export default function DriverDay({ user, onLogout }) {
           )
         ) : null}
 
+        {!locked && jobs.filter((j) => j.status !== "done").length > 1 ? (
+          <div className="order-bar"><button type="button" className="btn secondary" onClick={() => setOrdering(true)}>Stop order · Suggest order</button></div>
+        ) : null}
+        {ordering ? (
+          <StopOrder stops={jobs.filter((j) => j.status !== "done")} date={shownDay} write={write} tz={tz}
+            onSaved={(msg) => setSyncNote(msg)} onClose={() => setOrdering(false)} />
+        ) : null}
+
         {!locked && upcoming.length ? (
           <section className="stop-list" aria-label={notToday ? "Later this day" : "Later today"}>
             <h3>{focus && focus.status !== "done" ? (notToday ? "Later this day" : "Later today") : "Open stops"}</h3>
             {upcoming.map((job) => (
-              <button key={job.id} type="button" className={`stop-row${job.issue ? " flagged" : ""}`} onClick={() => { setFocusId(job.id); setTicketFor(null); setFlash(null); window.scrollTo({ top: 0, behavior: "smooth" }); }}>
+              <div key={job.id} className="stop-row-wrap">
+              <button type="button" className={`stop-row${job.issue ? " flagged" : ""}`} onClick={() => { setFocusId(job.id); setTicketFor(null); setFlash(null); window.scrollTo({ top: 0, behavior: "smooth" }); }}>
                 <span className="stop-row-no">{stopNo(job)}</span>
                 <span className="stop-row-main">
                   <strong>{job.customerName}</strong>
@@ -562,6 +578,8 @@ export default function DriverDay({ user, onLogout }) {
                 </span>
                 <span className={`chip ${job.status}`}>{job.status === "en_route" ? "en route" : job.status}</span>
               </button>
+              <a className="btn secondary tiny stop-dir" href={navUrl("apple", { address: job.address, lat: job.lat, lng: job.lng })} target="_blank" rel="noreferrer" aria-label={`Directions to ${job.customerName}`}>Directions</a>
+            </div>
             ))}
           </section>
         ) : null}
@@ -579,7 +597,7 @@ export default function DriverDay({ user, onLogout }) {
       {focus && !(flash && !flash.ticket) ? (
         <ActionBar
           job={focus} busy={busy} error={jobErrors[focus.id]}
-          mode={ticketJob && ticketJob.id === focus.id ? (ticketDraft?.jobId === focus.id ? "ticket_save" : "ticket_photo") : stepFor(focus, { proof: proofs[focus.id] })}
+          mode={ticketJob && ticketJob.id === focus.id ? (ticketDraft?.jobId === focus.id ? "ticket_save" : "ticket_photo") : stepFor(focus, { proof: proofs[focus.id], requirePhotos })}
           cleared={clearedFor(focus)} cans={canState(focus)}
           onStart={() => startDriving(focus)} onArrived={() => arrived(focus)} onPhoto={() => openCamera({ kind: "proof", jobId: focus.id })}
           onFinish={() => finish(focus)} onDifferent={() => setCan(focus, { editing: true, full: focus.jobType === "swap" ? canState(focus).full : "" })}
@@ -652,7 +670,7 @@ function pruneEmpty(obj = {}) {
 }
 
 // ----- Next stop: one big card -----
-function NextStop({ job, index, total, tz, data, cleared, step, proof, cans, setCan, onNavigate, onRetake, error }) {
+function NextStop({ job, index, total, tz, data, cleared, step, proof, cans, setCan, onNavigate, onRetake, error, requirePhotos = true }) {
   const swap = job.jobType === "swap";
   const confirmRef = useRef(null);
   // Once the proof photo is in, bring the can check up above the big button.
@@ -699,12 +717,16 @@ function NextStop({ job, index, total, tz, data, cleared, step, proof, cans, set
       {cleared && step !== "start" && job.jobType !== "hourly" ? (
         <ol className="step-track" aria-label="Steps">
           <li className={step === "arrive" ? "on" : "ok"}>Arrived</li>
-          <li className={step === "photo" || step === "arrive" ? (step === "photo" ? "on" : "") : "ok"}>Proof photo</li>
+          <li className={step === "photo" || step === "arrive" ? (step === "photo" ? "on" : "") : "ok"}>{requirePhotos || proof ? "Proof photo" : "Photo (optional)"}</li>
           <li className={step === "confirm" ? "on" : ""}>{swap ? "Both cans" : "Confirm can"}</li>
           {TICKET_TYPES.has(job.jobType) ? <li>Dump ticket</li> : null}
         </ol>
       ) : null}
 
+      <p className="stop-directions"><a className="btn secondary tiny" href={navUrl("apple", { address: job.address, lat: job.lat, lng: job.lng })} target="_blank" rel="noreferrer">Directions (Apple Maps)</a></p>
+      {!proof && !requirePhotos && job.arrivedAt && step === "confirm" ? (
+        <p className="stop-directions"><button type="button" className="btn secondary tiny" onClick={onRetake}>Add photo (optional)</button></p>
+      ) : null}
       {proof ? (
         <div className="proof-row" ref={confirmRef}>
           <img src={proof.file} alt="Proof photo" />
@@ -783,8 +805,8 @@ function HourlyClock({ job }) {
 }
 
 // ----- the one big button, in thumb reach -----
-function ActionBar({ job, mode, cleared, cans, busy, error, onStart, onArrived, onPhoto, onFinish, onDifferent, onHourly, onFinishHourly, onTicketPhoto, onTicketSave, onTicketLater, onIssue, onMore }) {
-  const label = mainLabel(job, mode, { full: cans.fullNumber || cans.full, empty: cans.emptyNumber || cans.empty, editing: cans.editing });
+function ActionBar({ requirePhotos = true, job, mode, cleared, cans, busy, error, onStart, onArrived, onPhoto, onFinish, onDifferent, onHourly, onFinishHourly, onTicketPhoto, onTicketSave, onTicketLater, onIssue, onMore }) {
+  const label = mainLabel(job, mode, { full: cans.fullNumber || cans.full, empty: cans.emptyNumber || cans.empty, editing: cans.editing, requirePhotos });
   const ticket = mode === "ticket_photo" || mode === "ticket_save";
   let main = null;
   let side = null;

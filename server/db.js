@@ -664,3 +664,48 @@ if (!db.prepare("SELECT value FROM settings WHERE key = 'sites_po_backfill_v1'")
     throw err;
   }
 }
+
+// Feature batch (map pins, stop order, photo toggle, truck log, booking requests). Additive only; safe on every boot.
+db.exec(`CREATE TABLE IF NOT EXISTS truck_log (
+  id TEXT PRIMARY KEY,
+  truck_id TEXT,
+  log_date TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  miles REAL,
+  gallons REAL,
+  cost REAL,
+  category TEXT NOT NULL DEFAULT '',
+  notes TEXT NOT NULL DEFAULT '',
+  created_by TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+)`);
+db.exec("CREATE INDEX IF NOT EXISTS idx_truck_log_date ON truck_log(log_date)");
+db.exec(`CREATE TABLE IF NOT EXISTS booking_requests (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  phone TEXT NOT NULL DEFAULT '',
+  email TEXT NOT NULL DEFAULT '',
+  address TEXT NOT NULL DEFAULT '',
+  size_yards REAL,
+  desired_date TEXT,
+  notes TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'new',
+  job_id TEXT,
+  decided_at TEXT,
+  decided_by TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+)`);
+db.exec("CREATE INDEX IF NOT EXISTS idx_booking_requests_status ON booking_requests(status)");
+// Manual map pin for a can: set by hand on the map and kept until the can moves.
+ensureColumn("dumpsters", "pin_manual", "INTEGER NOT NULL DEFAULT 0");
+// Stop order source for a driver's day: 'manual' (owner/driver moved stops) or 'suggested'. Only informational.
+ensureColumn("jobs", "route_order_source", "TEXT NOT NULL DEFAULT ''");
+// A manual map pin is dropped once the can moves somewhere else (its address or place changes).
+db.exec(`CREATE TRIGGER IF NOT EXISTS dumpsters_clear_manual_pin
+AFTER UPDATE OF status, address, yard_id, facility_id ON dumpsters
+WHEN NEW.pin_manual = 1 AND (NEW.status IS NOT OLD.status OR NEW.address IS NOT OLD.address OR NEW.yard_id IS NOT OLD.yard_id OR NEW.facility_id IS NOT OLD.facility_id)
+BEGIN
+  UPDATE dumpsters SET pin_manual = 0 WHERE id = NEW.id;
+END;
+`);

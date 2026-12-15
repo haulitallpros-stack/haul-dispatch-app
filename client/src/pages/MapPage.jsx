@@ -16,6 +16,35 @@ export default function MapPage() {
   const fitted = useRef(false);
   const [focus, setFocus] = useState("");
   const [locating, setLocating] = useState(null);
+  const [pinning, setPinning] = useState(null); // can whose pin is being moved by hand
+  const [pinNote, setPinNote] = useState("");
+  const pinningRef = useRef(null);
+  pinningRef.current = pinning;
+  // Tap the map while fixing a pin to place it there.
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return undefined;
+    const onMapClick = async (e) => {
+      const can = pinningRef.current;
+      if (!can) return;
+      try {
+        await api(`/api/dumpsters/${can.id}/pin`, { method: "POST", body: { lat: e.latlng.lat, lng: e.latlng.lng } });
+        setPinning(null);
+        setPinNote(`Pin for can ${can.number} moved.`);
+        reload();
+      } catch (err) { setPinNote(err.message); }
+    };
+    map.on("click", onMapClick);
+    return () => { map.off("click", onMapClick); };
+  }, [Boolean(data)]);
+  async function geocodeMissing() {
+    setPinNote("Looking up addresses…");
+    try {
+      const r = await api("/api/map/geocode-missing", { method: "POST", body: {} });
+      setPinNote(r.stillMissing ? `Found ${r.filled}. ${r.stillMissing} can${r.stillMissing === 1 ? "" : "s"} still without a location; fix those by hand.` : `Found ${r.filled}. Every can has a location.`);
+      reload();
+    } catch (err) { setPinNote(err.message); }
+  }
   useEffect(() => {
     if (!el.current || mapRef.current || !data) return;
     const map = L.map(el.current);
@@ -49,7 +78,7 @@ export default function MapPage() {
     const placed = spread(data.dumpsters.filter((c) => !c.retired && c.lat != null && c.lng != null));
     for (const can of placed) {
       const marker = L.circleMarker([can.lat, can.lng], { radius: 9, color: "#231f20", weight: 1, fillColor: COLORS[can.status], fillOpacity: 0.95 });
-      marker.bindPopup(`<strong>${escapeHtml(can.number)}</strong> · ${escapeHtml(can.sizeLabel)}<br>${escapeHtml(statusLabel(can.status))}${can.yardName && ["in_yard", "needs_repair"].includes(can.status) ? ` · ${escapeHtml(can.yardName)}` : ""}<br>${escapeHtml(can.address || "")}<br>${escapeHtml(sitLabel(can))}<br><button type="button" class="btn tiny map-loc-btn" data-loc-id="${escapeHtml(can.id)}">Update location</button>`);
+      marker.bindPopup(`<strong>${escapeHtml(can.number)}</strong> · ${escapeHtml(can.sizeLabel)}<br>${escapeHtml(statusLabel(can.status))}${can.yardName && ["in_yard", "needs_repair"].includes(can.status) ? ` · ${escapeHtml(can.yardName)}` : ""}<br>${escapeHtml(can.address || "")}${can.status === "on_site" && can.customerName ? `<br>Customer: <strong>${escapeHtml(can.customerName)}</strong>` : ""}${can.status === "on_site" && can.siteLabel ? `<br>Site: ${escapeHtml(can.siteLabel)}` : ""}${can.status === "on_site" ? `<br>Dropped: ${escapeHtml(dropDate(can))}` : ""}${can.pinManual ? "<br><em>Pin placed by hand</em>" : ""}<br>${escapeHtml(sitLabel(can))}<br><button type="button" class="btn tiny map-loc-btn" data-loc-id="${escapeHtml(can.id)}">Update location</button> <button type="button" class="btn tiny secondary map-loc-btn" data-pin-id="${escapeHtml(can.id)}">Fix pin</button>`);
       marker.on("click", () => setFocus(can.id));
       layer.addLayer(marker);
       points.push([can.lat, can.lng]);
@@ -65,6 +94,12 @@ export default function MapPage() {
     const node = el.current;
     if (!node) return undefined;
     const onClick = (event) => {
+      const pinBtn = event.target.closest?.("[data-pin-id]");
+      if (pinBtn) {
+        const c = data?.dumpsters.find((x) => x.id === pinBtn.getAttribute("data-pin-id"));
+        if (c) { setPinning(c); setPinNote(""); mapRef.current?.closePopup(); }
+        return;
+      }
       const button = event.target.closest?.("[data-loc-id]");
       if (!button) return;
       const can = data?.dumpsters.find((c) => c.id === button.getAttribute("data-loc-id"));
@@ -78,6 +113,17 @@ export default function MapPage() {
     <div className="map-layout">
       <div className="list" style={{ maxHeight: "70vh", overflow: "auto" }}>
         <h1 style={{ fontFamily: "var(--display)", margin: 0 }}>Where the cans are</h1>
+        {(() => { const missing = data.dumpsters.filter((c) => !c.retired && (c.lat == null || c.lng == null)); return missing.length ? <p className="banner">{missing.length} can{missing.length === 1 ? " has" : "s have"} no map location: {missing.map((c) => c.number).join(", ")}.</p> : null; })()}
+        <div className="row-actions"><button className="btn secondary tiny" type="button" onClick={geocodeMissing}>Find missing locations</button></div>
+        {pinning ? (
+          <div className="panel pin-fix">
+            <strong>Fix pin for can {pinning.number}</strong>
+            <p className="muted">Tap the map where the can really is, or type coordinates.</p>
+            <PinCoords can={pinning} onSaved={(msg) => { setPinning(null); setPinNote(msg); reload(); }} />
+            <button className="btn secondary tiny" type="button" onClick={() => setPinning(null)}>Cancel</button>
+          </div>
+        ) : null}
+        {pinNote ? <p className="muted" role="status">{pinNote}</p> : null}
         {data.dumpsters.filter((c) => !c.retired).slice().sort(byNumber).map((c) => (
           <div key={c.id} className="map-list-row">
             <button className="btn secondary" type="button" onClick={() => setFocus(c.id)}>{c.number} · {statusLabel(c.status)}{c.yardName && c.status === "in_yard" && (data.yards || []).filter((y) => y.active).length > 1 ? ` · ${c.yardName}` : ""}</button>
@@ -98,6 +144,35 @@ export default function MapPage() {
         />
       ) : null}
     </div>
+  );
+}
+
+function dropDate(can) {
+  const iso = can.droppedAt || can.locationSince;
+  if (!iso) return "not recorded";
+  const d = new Date(String(iso).length === 10 ? `${iso}T12:00:00Z` : iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  return d.toLocaleDateString("en-US", { timeZone: String(iso).length === 10 ? "UTC" : "America/Los_Angeles", month: "short", day: "numeric", year: "numeric" });
+}
+
+function PinCoords({ can, onSaved }) {
+  const [value, setValue] = useState(can.lat != null ? `${Number(can.lat).toFixed(5)}, ${Number(can.lng).toFixed(5)}` : "");
+  const [err, setErr] = useState("");
+  async function save(e) {
+    e.preventDefault();
+    const m = value.split(/[,\s]+/).filter(Boolean).map(Number);
+    if (m.length !== 2 || m.some((n) => !Number.isFinite(n))) return setErr("Type latitude, longitude, e.g. 47.16320, -122.02680");
+    try {
+      await api(`/api/dumpsters/${can.id}/pin`, { method: "POST", body: { lat: m[0], lng: m[1] } });
+      onSaved(`Pin for can ${can.number} moved.`);
+    } catch (e2) { setErr(e2.message); }
+  }
+  return (
+    <form onSubmit={save} className="pin-coords">
+      <label className="field">Coordinates<input value={value} onChange={(e) => setValue(e.target.value)} placeholder="47.16320, -122.02680" /></label>
+      {err ? <p className="error">{err}</p> : null}
+      <button className="btn tiny" type="submit">Save pin</button>
+    </form>
   );
 }
 

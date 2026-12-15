@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { db } from "./db.js";
+import { appSettings, requirePhotos } from "./features.js";
 import { geocode, reverseGeocode } from "./geocode.js";
 import { removeUpload, saveDataUrl } from "./files.js";
 import { listCustomers, mapSite } from "./customers.js";
@@ -28,7 +29,7 @@ let notify = () => {};
 export function onChange(fn) {
   notify = fn;
 }
-function changed() {
+export function changed() {
   notify();
 }
 
@@ -243,7 +244,7 @@ const JOB_SELECT = `
 SELECT
   j.id, j.customer_name, j.customer_phone, j.address, j.lat, j.lng, j.job_type, j.size_id,
   j.scheduled_date, j.notes, j.driver_notes, j.driver_id, j.truck_id, j.dumpster_id, j.facility_id,
-  j.status, j.route_order, j.effect_applied, j.completed_at, j.request_token,
+  j.status, j.route_order, j.route_order_source, j.effect_applied, j.completed_at, j.request_token,
   j.hourly_rate, j.timer_status, j.empty_dumpster_id, j.customer_id, j.return_yard_id,
   ry.name AS return_yard_name, t.yard_id AS truck_yard_id, ty.name AS truck_yard_name,
   j.sample, j.created_at, j.updated_at,
@@ -350,6 +351,8 @@ function mapDumpster(r) {
     facilityName: r.facility_name || null,
     customerId: r.customer_id || null,
     siteId: r.status === "on_site" ? r.site_id || null : null,
+    siteLabel: r.status === "on_site" ? r.site_label_now || "" : "",
+    pinManual: !!r.pin_manual,
     yardId: r.yard_id || null,
     yardName: r.yard_name || null,
     locationSince: r.location_since,
@@ -404,6 +407,7 @@ function mapJob(r) {
     facilityHours: r.facility_hours || null,
     status: r.status,
     routeOrder: r.route_order,
+    routeOrderSource: r.route_order_source || "",
     effectApplied: !!r.effect_applied,
     completedAt: r.completed_at,
     requestToken: r.request_token || null,
@@ -468,11 +472,12 @@ function mapAttachment(r) {
 }
 
 const DUMPSTER_SELECT = `
-SELECT du.*, s.yards AS size_yards, s.label AS size_label, f.name AS facility_name, y.name AS yard_name
+SELECT du.*, s.yards AS size_yards, s.label AS size_label, f.name AS facility_name, y.name AS yard_name, ds.label AS site_label_now, ds.address AS site_address
 FROM dumpsters du
 JOIN sizes s ON s.id = du.size_id
 LEFT JOIN facilities f ON f.id = du.facility_id
 LEFT JOIN yards y ON y.id = du.yard_id
+LEFT JOIN customer_sites ds ON ds.id = du.site_id
 `;
 
 const ATTACHMENT_SELECT = `
@@ -1096,8 +1101,9 @@ export async function updateJob(id, input, user) {
   // A replayed "done" from the offline queue must not save the proof photo twice.
   if (input.proof && !(existing.effect_applied && nextStatus === "done")) saveProof(id, input.proof, user);
   if (becomingDone && user.role === "driver" && merged.jobType !== "hourly") {
+    // Settings → "Require photos" can turn this off (default on, as before).
     const photos = db.prepare("SELECT COUNT(*) AS n FROM attachments WHERE job_id = ? AND kind = 'photo'").get(id).n;
-    if (!photos) throw httpError(400, "Take a proof photo before completing this stop.");
+    if (!photos && requirePhotos()) throw httpError(400, "Take a proof photo before completing this stop.");
   }
   if (becomingDone && merged.jobType === "hourly") closeOpenSegment(id, nowIso());
   if (becomingDone) {
@@ -2213,6 +2219,7 @@ export function state(date) {
   return {
     today,
     date: day,
+    settings: { requirePhotos: requirePhotos() },
     company: companyInfo(),
     yards: listYards(),
     yardStock: yardStock(),
@@ -2311,6 +2318,7 @@ export function driverRoute(driverId, date) {
   return {
     today,
     date: day,
+    settings: { requirePhotos: requirePhotos() },
     company: companyInfo(),
     yards: listYards().filter((y) => y.active).map(driverYard),
     driver,

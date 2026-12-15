@@ -28,7 +28,7 @@ const empty = (date) => ({
   facilityId: "", scheduledDate: date, driverId: "", truckId: "", notes: "", status: "scheduled", customerId: "", siteId: "", poNumber: "",
 });
 
-export default function JobDrawer({ job, defaultDate, onClose }) {
+export default function JobDrawer({ job, defaultDate, onClose, prefill = null, onSaved = null }) {
   const { data, reload, notify } = useYard();
   // Draft: the unsaved form is kept on this device as it is typed, so closing the drawer never loses it.
   const baseline = useRef(job ? { ...job } : empty(defaultDate)).current;
@@ -37,6 +37,9 @@ export default function JobDrawer({ job, defaultDate, onClose }) {
   const [askDiscard, setAskDiscard] = useState(false);
   const [form, setForm] = useState(() => {
     const start = job ? { ...job } : empty(defaultDate);
+    if (!job && prefill) {
+      for (const k of ["customerName", "customerPhone", "address", "notes", "scheduledDate", "sizeId"]) if (prefill[k]) start[k] = prefill[k];
+    }
     return start;
   });
   const [siteQuery, setSiteQuery] = useState("");
@@ -155,6 +158,7 @@ export default function JobDrawer({ job, defaultDate, onClose }) {
       if (result.effect) notify(result.effect);
       if (result.warning) notify(result.warning);
       writeDraft(key, null); // saved: the draft is no longer needed
+      if (onSaved && !result?.queued) onSaved(result);
       await reload().catch(() => {});
       onClose();
     } catch (err) {

@@ -929,3 +929,34 @@ th { font-weight: 600; color: var(--muted); font-size: 14px; }
 .draft-note .link-btn, .link-btn { background: none; border: 0; padding: 0 2px; color: var(--charcoal); font: inherit; font-weight: 700; text-decoration: underline; cursor: pointer; }
 .job-save-row { display: flex; gap: 10px; flex-wrap: wrap; }
 .job-save-row .btn { flex: 1 1 140px; }
+
+/* ----- Feature batch ----- */
+.booking { max-width: 560px; margin: 0 auto; padding: 20px 16px 40px; }
+.booking-head { text-align: center; margin-bottom: 16px; }
+.booking-head h1 { font-family: var(--display); margin: 10px 0 4px; }
+.booking-form { display: grid; gap: 12px; }
+.booking-form .btn { min-height: 52px; font-size: 18px; }
+.hp { position: absolute; left: -10000px; width: 1px; height: 1px; overflow: hidden; }
+.booking-notes { white-space: pre-wrap; margin: 6px 0; }
+.toggle-row { display: flex; gap: 12px; align-items: flex-start; cursor: pointer; }
+.toggle-row input { width: 26px; height: 26px; margin-top: 2px; flex: none; }
+.log-form { display: grid; gap: 10px; margin: 12px 0; }
+.log-filter { flex-wrap: wrap; }
+.export-links { display: inline-flex; gap: 6px; }
+.insights-title { margin-top: 22px; }
+.order-bar { margin: 10px 0; }
+.order-bar .btn { width: 100%; }
+.stop-row-wrap { display: flex; align-items: stretch; gap: 6px; }
+.stop-row-wrap .stop-row { flex: 1; min-width: 0; }
+.stop-dir { align-self: center; white-space: nowrap; }
+.stop-directions { margin: 8px 0 0; }
+.order-list { list-style: none; padding: 0; margin: 10px 0; display: grid; gap: 6px; }
+.order-row { display: flex; align-items: center; gap: 8px; padding: 8px; border: 1px solid var(--line-strong); border-radius: 12px; background: var(--card); }
+.order-handle { font-size: 26px; line-height: 1; padding: 6px 8px; touch-action: none; cursor: grab; user-select: none; }
+.order-main { flex: 1; min-width: 0; display: grid; }
+.order-main .muted { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.order-arrows { display: grid; gap: 4px; }
+.suggested-chip { display: inline-block; }
+.pin-fix { display: grid; gap: 8px; }
+.hist-net { font-weight: 600; }
+.load-insights .report-table { min-width: 0; width: 100%; }

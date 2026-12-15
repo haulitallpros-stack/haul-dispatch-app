@@ -96,7 +96,8 @@ export default function CustomerHistory({ customer, onClose, onOpenJob }) {
                   <strong>{job.scheduledDate}</strong>
                   <div>{job.address}</div>
                   <SiteTag job={job} />
-                  <div className="can-no">{job.dumpsterNumber ? `Can ${job.dumpsterNumber}` : "No can"}{job.driverName ? ` · ${job.driverName}` : " · Unassigned"}</div>
+                  <div className="can-no">{job.sizeLabel ? `${job.sizeLabel} · ` : ""}{job.dumpsterNumber ? `Can ${job.dumpsterNumber}` : "No can"}{job.driverName ? ` · ${job.driverName}` : " · Unassigned"}</div>
+                  {(() => { const net = tickets.reduce((sum, t) => sum + (toTons(t.netTons, t.netLb) || 0), 0); return tickets.length ? <div className="hist-net">Net {tonsText(Math.round(net * 100) / 100)} this job</div> : null; })()}
                   {tickets.length ? (
                     <div className="hist-tickets">
                       <div className="hist-sub">Weight tickets</div>

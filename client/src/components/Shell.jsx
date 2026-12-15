@@ -13,8 +13,10 @@ const LINKS = [
   ["/yards", "Yards"],
   ["/inspections", "Inspections"],
   ["/trucks", "Trucks"],
+  ["/truck-log", "Truck log"],
   ["/drivers", "Drivers"],
   ["/customers", "Customers"],
+  ["/requests", "Requests"],
   ["/reports", "Reports"],
 ];
 

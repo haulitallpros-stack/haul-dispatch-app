@@ -10,7 +10,10 @@ import * as store from "./store.js";
 import * as customers from "./customers.js";
 import { reverseGeocode, searchAddresses } from "./geocode.js";
 import { verifySecret } from "./util.js";
-import { monthlyReport, periodReport } from "./reports.js";
+import { monthlyReport, periodReport, periodWithInsights } from "./reports.js";
+import * as features from "./features.js";
+import { geocode } from "./geocode.js";
+import { buildPdf } from "./pdf.js";
 import fs from "node:fs";
 import { validateArchive, PENDING_RESTORE } from "./restore.js";
 import { dataDir } from "./db.js";
@@ -140,7 +143,7 @@ app.get("/api/reports/period", requireAdmin, (req, res, next) => {
   try {
     const q = {};
     for (const k of ["period", "date", "month", "year", "from", "to"]) if (req.query[k] != null && req.query[k] !== "") q[k] = String(req.query[k]);
-    res.json({ report: periodReport(q) });
+    res.json({ report: periodWithInsights(q) });
   } catch (err) {
     next(err);
   }
@@ -511,6 +514,125 @@ app.get("/api/files/:id", requireUser, (req, res) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.sendFile(full);
 });
+
+
+// ----- Feature batch -----
+const reportQuery = (req) => {
+  const q = {};
+  for (const k of ["period", "date", "month", "year", "from", "to"]) if (req.query[k] != null && req.query[k] !== "") q[k] = String(req.query[k]);
+  return q;
+};
+function reportKey(r) {
+  if (r.period === "day") return r.selection.date;
+  if (r.period === "month") return r.selection.month;
+  if (r.period === "ytd") return `ytd-${r.selection.year}`;
+  return `${r.selection.from}-to-${r.selection.to}`;
+}
+const csvCell = (v) => { const s = String(v ?? ""); return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+const f2 = (n) => (n == null ? "" : Number(n).toFixed(2));
+
+// Whole selected report as one CSV (totals, facilities, customers, sites, insights).
+app.get("/api/reports/export.csv", requireAdmin, (req, res, next) => {
+  try {
+    const r = periodWithInsights(reportQuery(req));
+    const t = r.totals;
+    const rows = [["Report", r.label], [],
+      ["Totals"], ["Jobs completed", t.jobs], ["Tons hauled", f2(t.tons)], ["Dumps", t.dumps], ["Hourly trucking hours", f2(t.hourlyHours)],
+      ["Avg days on site", t.avgDaysOnSite == null ? "" : t.avgDaysOnSite], ["Ticket fees paid", f2(t.ticketFees)], [],
+      ["Tons and ticket fees by facility"], ["Facility", "Tickets", "Dumps", "Tons", "Ticket fees"],
+      ...r.facilities.map((x) => [x.name, x.tickets, x.dumps, f2(x.tons), f2(x.fees)]), [],
+      ["Jobs by customer"], ["Customer", "Jobs", ...r.typeOrder, "Tons"],
+      ...r.customers.map((c) => [c.name, c.jobs, ...r.typeOrder.map((k) => c.types[k] || 0), f2(c.tons)]), [],
+      ["Jobs by site and PO #"], ["Customer", "Site", "PO #", "Jobs", "Tons"],
+      ...r.customers.flatMap((c) => (c.sites || []).map((x) => [c.name, x.label || "", x.poNumber || "", x.jobs, f2(x.tons)])), [],
+      ["Average net tons by can size"], ["Can size", "Loads", "Tons", "Avg net tons"],
+      ...r.insights.bySize.map((x) => [x.label, x.loads, f2(x.tons), f2(x.avgTons)]), [],
+      ["Heaviest sites"], ["Customer", "Site", "Loads", "Tons"],
+      ...r.insights.heaviestSites.map((x) => [x.customerName, x.site, x.loads, f2(x.tons)]), [],
+      ["Tons by landfill"], ["Landfill / dump", "Dumps", "Tons"],
+      ...r.insights.byLandfill.map((x) => [x.name, x.dumps, f2(x.tons)])];
+    const body = rows.map((row) => row.map(csvCell).join(",")).join("\r\n");
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="haul-report-${reportKey(r)}.csv"`);
+    res.setHeader("Cache-Control", "no-store");
+    res.send(`\ufeff${body}\r\n`);
+  } catch (err) { next(err); }
+});
+
+app.get("/api/reports/export.pdf", requireAdmin, (req, res, next) => {
+  try {
+    const r = periodWithInsights(reportQuery(req));
+    const t = r.totals;
+    const pdf = buildPdf({
+      title: `Haul It All Pros - ${r.label}`,
+      subtitle: `Net tons. Report days use Pacific time. Generated ${new Date().toLocaleString("en-US", { timeZone: r.timezone, dateStyle: "medium", timeStyle: "short" })}`,
+      sections: [
+        { heading: "Totals", columns: ["Item", "Value"], rows: [["Jobs completed", t.jobs], ["Tons hauled (net)", f2(t.tons)], ["Dumps", t.dumps], ["Hourly trucking hours", f2(t.hourlyHours)], ["Avg days on site", t.avgDaysOnSite == null ? "No data" : t.avgDaysOnSite.toFixed(1)], ["Ticket fees paid", `$${f2(t.ticketFees)}`]] },
+        { heading: "Tons and ticket fees by facility", columns: ["Facility", "Tickets", "Dumps", "Tons", "Fees"], rows: r.facilities.map((x) => [x.name, x.tickets, x.dumps, f2(x.tons), `$${f2(x.fees)}`]) },
+        { heading: "Jobs by customer", columns: ["Customer", "Jobs", "Tons"], rows: r.customers.map((c) => [c.name, c.jobs, f2(c.tons)]) },
+        { heading: "Jobs by site and PO #", columns: ["Customer - site - PO #", "Jobs", "Tons"], rows: r.customers.flatMap((c) => (c.sites || []).map((x) => [`${c.name} - ${x.label || "(no site)"}${x.poNumber ? ` - PO ${x.poNumber}` : ""}`, x.jobs, f2(x.tons)])) },
+        { heading: "Average net tons by can size", columns: ["Can size", "Loads", "Tons", "Avg net tons"], rows: r.insights.bySize.map((x) => [x.label, x.loads, f2(x.tons), f2(x.avgTons)]) },
+        { heading: "Heaviest sites", columns: ["Customer - site", "Loads", "Tons"], rows: r.insights.heaviestSites.map((x) => [`${x.customerName} - ${x.site}`, x.loads, f2(x.tons)]) },
+        { heading: "Tons by landfill", columns: ["Landfill / dump", "Dumps", "Tons"], rows: r.insights.byLandfill.map((x) => [x.name, x.dumps, f2(x.tons)]) },
+      ],
+    });
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `attachment; filename="haul-report-${reportKey(r)}.pdf"`);
+    res.setHeader("Cache-Control", "no-store");
+    res.send(pdf);
+  } catch (err) { next(err); }
+});
+
+// Settings: photo requirement toggle and route start.
+app.get("/api/settings", requireAdmin, (_req, res) => res.json({ settings: features.appSettings() }));
+app.patch("/api/settings", requireAdmin, (req, res) => { res.json({ settings: features.updateSettings(req.body || {}) }); });
+
+// Map: fill missing pins (geocoded, cached) and manual pin fixes.
+app.post("/api/map/geocode-missing", requireAdmin, asyncRoute(async (_req, res) => { const out = await features.fillMissingPins(geocode); store.changed(); res.json(out); }));
+app.post("/api/dumpsters/:id/pin", requireAdmin, (req, res) => { const out = features.setManualPin(req.params.id, req.body || {}); store.changed(); res.json(out); });
+
+// Driver stop order: suggestion is computed only; it is saved only when the driver/office applies it.
+function myDriverId(req, res) {
+  if (req.user.role === "driver" && req.user.driverId) return req.user.driverId;
+  if (req.user.role === "admin" && req.query.driverId) return String(req.query.driverId);
+  res.status(403).json({ error: "Driver routes are for drivers." });
+  return null;
+}
+app.get("/api/my/route/suggest", requireUser, (req, res) => {
+  const id = myDriverId(req, res);
+  if (id) res.json(features.suggestDriverOrder(id, req.query.date ? String(req.query.date) : ""));
+});
+app.post("/api/my/route/order", requireUser, (req, res) => {
+  const id = myDriverId(req, res);
+  if (!id) return;
+  const out = features.saveDriverOrder(id, req.body?.date, req.body?.jobIds, req.body?.source);
+  store.changed();
+ 
+  res.json(out);
+});
+
+// Truck log.
+app.get("/api/truck-log", requireAdmin, (req, res) => {
+  res.json({ ...features.listTruckLog({ from: String(req.query.from || ""), to: String(req.query.to || ""), truckId: String(req.query.truckId || "") }), trucks: features.trucksForLog() });
+});
+app.post("/api/truck-log", requireAdmin, (req, res) => { const entry = features.saveTruckLog(req.body || {}, req.user); store.changed(); res.status(201).json({ entry }); });
+app.patch("/api/truck-log/:id", requireAdmin, (req, res) => { const entry = features.saveTruckLog(req.body || {}, req.user, req.params.id); store.changed(); res.json({ entry }); });
+app.delete("/api/truck-log/:id", requireAdmin, (req, res) => { const out = features.deleteTruckLog(req.params.id); store.changed(); res.json(out); });
+
+// Booking requests: public submit (honeypot + rate limit, returns nothing but ok), office inbox.
+function clientIp(req) {
+  const fwd = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
+  return fwd || req.socket.remoteAddress || "unknown";
+}
+app.post("/api/public/booking-requests", (req, res) => {
+  if (!features.bookingRateOk(clientIp(req))) return res.status(429).json({ error: "Too many requests. Please try again later or call us." });
+  const out = features.createBookingRequest(req.body || {}); store.changed(); res.status(201).json(out);
+});
+app.get("/api/booking-requests", requireAdmin, (_req, res) => { res.json(features.listBookingRequests()); });
+app.get("/api/booking-requests/count", requireAdmin, (_req, res) => { res.json({ newCount: features.bookingRequestCount() }); });
+app.post("/api/booking-requests/:id/accept", requireAdmin, (req, res) => { { const out = features.decideBookingRequest(req.params.id, "accepted", req.user); store.changed(); res.json(out); } });
+app.post("/api/booking-requests/:id/decline", requireAdmin, (req, res) => { { const out = features.decideBookingRequest(req.params.id, "declined", req.user); store.changed(); res.json(out); } });
+app.post("/api/booking-requests/:id/job", requireAdmin, (req, res) => { features.linkBookingJob(req.params.id, String(req.body?.jobId || "")); res.json({ ok: true }); });
 
 app.use("/api", (_req, res) => {
   res.status(404).json({ error: "Not found." });

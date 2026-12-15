@@ -8,6 +8,72 @@ function csvCell(value) {
   return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 }
 
+// Download the whole selected period as one CSV or one PDF (both need the office login).
+function ExportLinks({ query }) {
+  return (
+    <span className="export-links no-print">
+      <a className="btn secondary" href={`/api/reports/export.csv?${query}`} download>CSV</a>
+      <a className="btn secondary" href={`/api/reports/export.pdf?${query}`} download>PDF</a>
+    </span>
+  );
+}
+
+const tons2 = (n) => (n == null ? "—" : `${Number(n).toFixed(2)} t`);
+
+function LoadInsights({ insights, label, fileKey }) {
+  const { bySize, heaviestSites, byLandfill } = insights;
+  const topSite = Math.max(0.01, ...heaviestSites.map((x) => x.tons));
+  return (
+    <section className="load-insights" aria-label="Load insights">
+      <h2 className="report-title insights-title">Load insights · {label}</h2>
+      <section className="report-card">
+        <div className="report-card-head">
+          <h2>Average net tons by can size</h2>
+          <button className="btn secondary tiny no-print" type="button" disabled={!bySize.length} onClick={() => downloadCsv(`haul-avg-tons-by-size-${fileKey}.csv`, ["Can size", "Loads", "Tons", "Avg net tons"], bySize.map((x) => [x.label, x.loads, x.tons.toFixed(2), x.avgTons == null ? "" : x.avgTons.toFixed(2)]))}>Export CSV</button>
+        </div>
+        {bySize.length ? (
+          <div className="table-wrap">
+            <table className="report-table">
+              <thead><tr><th scope="col">Can size</th><th scope="col" className="num">Loads</th><th scope="col" className="num">Tons</th><th scope="col" className="num">Avg net tons</th></tr></thead>
+              <tbody>{bySize.map((x) => <tr key={x.sizeId || "none"}><th scope="row">{x.label}</th><td className="num">{x.loads}</td><td className="num">{tons2(x.tons)}</td><td className="num"><strong>{tons2(x.avgTons)}</strong></td></tr>)}</tbody>
+            </table>
+          </div>
+        ) : <p className="muted">No loads with tons in this period.</p>}
+      </section>
+      <section className="report-card">
+        <div className="report-card-head">
+          <h2>Heaviest sites</h2>
+          <button className="btn secondary tiny no-print" type="button" disabled={!heaviestSites.length} onClick={() => downloadCsv(`haul-heaviest-sites-${fileKey}.csv`, ["Customer", "Site", "Loads", "Tons"], heaviestSites.map((x) => [x.customerName, x.site, x.loads, x.tons.toFixed(2)]))}>Export CSV</button>
+        </div>
+        {heaviestSites.length ? (
+          <div className="table-wrap">
+            <table className="report-table">
+              <thead><tr><th scope="col">Customer · site</th><th scope="col" className="num">Loads</th><th scope="col" className="num">Tons</th></tr></thead>
+              <tbody>{heaviestSites.map((x) => (
+                <tr key={`${x.customerName}|${x.site}`}><th scope="row">{x.customerName}<div className="muted">{x.site}</div><div className="bar" aria-hidden="true"><i style={{ width: `${Math.max(2, (x.tons / topSite) * 100)}%` }} /></div></th><td className="num">{x.loads}</td><td className="num">{tons2(x.tons)}</td></tr>
+              ))}</tbody>
+            </table>
+          </div>
+        ) : <p className="muted">No site loads with tons in this period.</p>}
+      </section>
+      <section className="report-card">
+        <div className="report-card-head">
+          <h2>Tons by landfill</h2>
+          <button className="btn secondary tiny no-print" type="button" disabled={!byLandfill.length} onClick={() => downloadCsv(`haul-tons-by-landfill-${fileKey}.csv`, ["Landfill / dump", "Dumps", "Tons"], byLandfill.map((x) => [x.name, x.dumps, x.tons.toFixed(2)]))}>Export CSV</button>
+        </div>
+        {byLandfill.length ? (
+          <div className="table-wrap">
+            <table className="report-table">
+              <thead><tr><th scope="col">Landfill / dump</th><th scope="col" className="num">Dumps</th><th scope="col" className="num">Tons</th></tr></thead>
+              <tbody>{byLandfill.map((x) => <tr key={x.name}><th scope="row">{x.name}</th><td className="num">{x.dumps}</td><td className="num">{tons2(x.tons)}</td></tr>)}</tbody>
+            </table>
+          </div>
+        ) : <p className="muted">No dumps in this period.</p>}
+      </section>
+    </section>
+  );
+}
+
 function downloadCsv(filename, header, rows) {
   const body = [header, ...rows].map((row) => row.map(csvCell).join(",")).join("\r\n");
   const blob = new Blob([`\ufeff${body}\r\n`], { type: "text/csv;charset=utf-8" });
@@ -56,6 +122,13 @@ function MonthlyReport() {
   const [month, setMonth] = useState(""); // "" = the current month in company time, chosen by the server
   const [report, setReport] = useState(null);
   const [error, setError] = useState("");
+  const [insights, setInsights] = useState(null);
+  useEffect(() => {
+    let alive = true;
+    setInsights(null);
+    api(`/api/reports/period?period=month${month ? `&month=${month}` : ""}`).then((d) => { if (alive) setInsights(d.report.insights); }).catch(() => {});
+    return () => { alive = false; };
+  }, [month]);
   useEffect(() => {
     let alive = true;
     setError("");
@@ -82,6 +155,7 @@ function MonthlyReport() {
           <input className="month-input" type="month" aria-label="Report month" value={report.month} onChange={(e) => e.target.value && setMonth(e.target.value)} />
           <button className="btn secondary" type="button" aria-label="Next month" onClick={() => setMonth(shiftMonth(report.month, 1))}>›</button>
           <button className="btn" type="button" onClick={() => window.print()}>Print</button>
+          <ExportLinks query={`period=month&month=${report.month}`} />
         </div>
       </div>
       <div className="print-only report-print-head">
@@ -181,6 +255,7 @@ function MonthlyReport() {
           </div>
         ) : <p className="muted">No completed jobs in {report.label}.</p>}
       </section>
+      {insights ? <LoadInsights insights={insights} label={report.label} fileKey={report.month} /> : null}
       <p className="muted report-note">Report days use Pacific time. Generated {new Date(report.generatedAt).toLocaleString("en-US", { timeZone: report.timezone, dateStyle: "medium", timeStyle: "short" })}.</p>
     </div>
   );
@@ -229,6 +304,7 @@ function PeriodReport({ period }) {
         <div className="page-actions report-controls period-controls">
           <PeriodNav period={period} report={report} setSel={setSel} />
           <button className="btn" type="button" onClick={() => window.print()}>Print</button>
+          <ExportLinks query={periodQuery(period, sel)} />
         </div>
       </div>
       <div className="print-only report-print-head">
@@ -331,6 +407,7 @@ function PeriodReport({ period }) {
       </section>
 
       <PeriodExtras report={report} byType={byType} chart={chart} cansOut={cansOut} fileKey={fileKey} />
+      {report.insights ? <LoadInsights insights={report.insights} label={report.label} fileKey={fileKey} /> : null}
       <p className="muted report-note">Report days use Pacific time. Generated {new Date(report.generatedAt).toLocaleString("en-US", { timeZone: report.timezone, dateStyle: "medium", timeStyle: "short" })}.</p>
     </div>
   );

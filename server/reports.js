@@ -171,7 +171,7 @@ export function rangeReport(start, next, label) {
     },
     facilities,
     customers: customerRows,
-    events: monthEvents.map((e) => ({ date: e.date, tons: e.tons })),
+    events: monthEvents.map((e) => ({ date: e.date, tons: e.tons, jobId: e.jobId || null, tripId: e.key.startsWith('trip:') ? e.key.slice(5) : null, facilityId: e.facilityId || null })),
   };
 }
 
@@ -324,4 +324,49 @@ export function periodReport(query = {}) {
     chart: { unit, buckets: chart, note: chartNote },
     cansOut: { count: cans.length, cans },
   };
+}
+
+// ----- Load insights: average net tons by can size, heaviest sites, tons by landfill. Read-only. -----
+function loadInsights(events) {
+  const jobs = new Map(db.prepare("SELECT id, customer_id, customer_name, address, site_id, site_label, size_id, dumpster_id, released_dumpster_id FROM jobs").all().map((j) => [j.id, j]));
+  const cans = new Map(db.prepare("SELECT id, size_id FROM dumpsters").all().map((d) => [d.id, d.size_id]));
+  const trips = new Map(db.prepare("SELECT id, dumpster_id FROM dump_trips").all().map((t) => [t.id, t.dumpster_id]));
+  const sizes = db.prepare("SELECT id, label, yards FROM sizes").all();
+  const sizeById = new Map(sizes.map((s) => [s.id, s]));
+  const siteLabel = new Map(db.prepare("SELECT id, label, address FROM customer_sites").all().map((x) => [x.id, x.label || x.address]));
+  const bySize = new Map();
+  const bySite = new Map();
+  for (const ev of events) {
+    const job = ev.jobId ? jobs.get(ev.jobId) : null;
+    let sizeId = null;
+    if (ev.tripId) sizeId = cans.get(trips.get(ev.tripId)) || null;
+    if (!sizeId && job) sizeId = cans.get(job.dumpster_id) || cans.get(job.released_dumpster_id) || job.size_id || null;
+    const sk = sizeId || "";
+    const sr = bySize.get(sk) || { sizeId: sizeId || null, label: sizeId ? sizeById.get(sizeId)?.label || "Unknown size" : "Size not recorded", yards: sizeId ? sizeById.get(sizeId)?.yards ?? null : null, loads: 0, tons: 0 };
+    sr.loads += 1;
+    sr.tons += ev.tons;
+    bySize.set(sk, sr);
+    if (job) {
+      const key = `${job.customer_id || String(job.customer_name || "").toLowerCase()}|${job.site_id || String(job.address || "").trim().toLowerCase()}`;
+      const site = bySite.get(key) || { customerName: job.customer_name || "(no name)", site: job.site_label || siteLabel.get(job.site_id) || job.address || "", loads: 0, tons: 0 };
+      site.loads += 1;
+      site.tons += ev.tons;
+      bySite.set(key, site);
+    }
+  }
+  return {
+    bySize: [...bySize.values()].map((r) => ({ ...r, tons: round2(r.tons), avgTons: r.loads ? round2(r.tons / r.loads) : null }))
+      .sort((a, b) => (a.yards ?? 1e9) - (b.yards ?? 1e9) || a.label.localeCompare(b.label)),
+    heaviestSites: [...bySite.values()].map((r) => ({ ...r, tons: round2(r.tons) }))
+      .sort((a, b) => b.tons - a.tons || b.loads - a.loads).slice(0, 10),
+  };
+}
+
+// The selected period (day/month/ytd/custom) with its insights, for the Reports page and exports.
+export function periodWithInsights(query = {}) {
+  const b = periodBounds(query, companyToday());
+  const report = periodReport(query);
+  const { events } = rangeReport(b.start, b.next, b.label);
+  const ins = loadInsights(events);
+  return { ...report, insights: { ...ins, byLandfill: report.facilities.map((f) => ({ name: f.name, dumps: f.dumps, tons: f.tons })) } };
 }

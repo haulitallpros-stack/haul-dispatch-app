@@ -17,7 +17,12 @@ import Settings from "./pages/Settings.jsx";
 import DriverDay from "./pages/DriverDay.jsx";
 import CustomerRequest from "./pages/CustomerRequest.jsx";
 import DvirPrint from "./pages/DvirPrint.jsx";
+import BookingRequest from "./pages/BookingRequest.jsx";
+import Requests from "./pages/Requests.jsx";
+import TruckLog from "./pages/TruckLog.jsx";
+import JobDrawer from "./components/JobDrawer.jsx";
 import Shell from "./components/Shell.jsx";
+import { useYard } from "./yard.jsx";
 
 function useRoute() {
   const [path, setPath] = useState(window.location.pathname);
@@ -36,7 +41,8 @@ function useRoute() {
 export default function App() {
   const [user, setUser] = useState(undefined);
   const [path, navigate] = useRoute();
-  const [focus, setFocus] = useState(null); // { jobId } | { customerId } opened from search / notifications
+  const [focus, setFocus] = useState(null);
+  const [bookingDraft, setBookingDraft] = useState(null); // accepted online request -> prefilled new job draft // { jobId } | { customerId } opened from search / notifications
   useEffect(() => {
     const out = () => setUser(null);
     window.addEventListener("haul:unauthorized", out);
@@ -49,6 +55,8 @@ export default function App() {
     navigate("/");
   }
   if (path.startsWith("/r/")) return <CustomerRequest token={path.split("/")[2]} />;
+  // Public booking request page. Never loads app data.
+  if (path === "/request" || path === "/request/") return <BookingRequest />;
   if (user === undefined) return <div className="boot">Loading the yard…</div>;
   if (!user) return <Login onLogin={setUser} />;
   if (path.startsWith("/dvir/")) return <DvirPrint id={path.split("/")[2]} />;
@@ -63,6 +71,8 @@ export default function App() {
     : path.startsWith("/drivers") ? <Drivers />
     : path.startsWith("/reports") ? <Reports />
     : path.startsWith("/settings") ? <Settings />
+    : path.startsWith("/requests") ? <Requests onDraftJob={(draft) => setBookingDraft(draft)} />
+    : path.startsWith("/truck-log") ? <TruckLog />
     : path.startsWith("/customers") ? <Customers focusCustomerId={focus?.customerId || ""} onFocusDone={() => setFocus(null)} onOpenJob={({ jobId }) => { setFocus({ jobId }); navigate("/jobs"); }} />
     : <Dispatch navigate={navigate} onOpenJob={({ jobId }) => { setFocus({ jobId }); navigate("/jobs"); }} onOpenTrip={(tripId) => { setFocus({ tripId }); navigate("/facilities"); }} />;
   return (
@@ -76,6 +86,18 @@ export default function App() {
         onOpenTrip={(tripId) => { setFocus({ tripId }); navigate("/facilities"); }}
         onOpenCustomer={(customerId) => { setFocus({ customerId }); navigate("/customers"); }}
       >{page}</Shell>
+      {bookingDraft ? <BookingDraft draft={bookingDraft} onClose={() => setBookingDraft(null)} /> : null}
     </YardProvider>
+  );
+}
+
+function BookingDraft({ draft, onClose }) {
+  const { data } = useYard();
+  if (!data) return null;
+  const size = draft.sizeYards ? (data.sizes || []).find((s) => Number(s.yards) === Number(draft.sizeYards)) : null;
+  const prefill = { ...draft, sizeId: size?.id || "" };
+  return (
+    <JobDrawer job={null} defaultDate={data.today || data.date} prefill={prefill} onClose={onClose}
+      onSaved={(result) => { if (result?.job?.id) api(`/api/booking-requests/${draft.bookingRequestId}/job`, { method: "POST", body: { jobId: result.job.id } }).catch(() => {}); }} />
   );
 }
