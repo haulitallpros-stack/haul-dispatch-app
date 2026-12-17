@@ -10,6 +10,7 @@ import LocationSheet from "../components/LocationSheet.jsx";
 import { CancelDialog } from "../components/CancelDelete.jsx";
 import StopOrder from "../components/StopOrder.jsx";
 import CanFix, { canChangeText } from "../components/CanFix.jsx";
+import MaterialPick, { MATERIAL_TYPES } from "../components/MaterialPick.jsx";
 import { navUrl } from "../model.js";
 import { SiteTag } from "../components/Sites.jsx";
 import { byNumber, statusLabel } from "../model.js";
@@ -66,6 +67,15 @@ export default function DriverDay({ user, onLogout }) {
   const [ticketDraft, setTicketDraft] = useState(null); // { jobId, file, takenAt, fields, reading }
   const [flash, setFlash] = useState(null); // { jobId, title, text }
   const [cans, setCans] = useState({}); // jobId -> { full, empty, editing, facilityId }
+  // Material picked per stop, kept on the phone so a reload or a lost signal doesn't lose the choice.
+  const [materials, setMaterials] = useState(() => { try { return JSON.parse(localStorage.getItem("hiap-driver-materials") || "{}"); } catch { return {}; } });
+  const setMaterial = (jobId, id) => setMaterials((cur) => {
+    const next = { ...cur };
+    if (id) next[jobId] = id; else delete next[jobId];
+    try { localStorage.setItem("hiap-driver-materials", JSON.stringify(next)); } catch { /* private mode */ }
+    return next;
+  });
+  const materialFor = (job) => materials[job.id] || job.materialId || "";
   const [busy, setBusy] = useState("");
   const [sheet, setSheet] = useState(null); // { type: "issue" | "more", jobId }
   const [issueDraft, setIssueDraft] = useState({ reason: "", note: "", photo: null });
@@ -360,15 +370,19 @@ export default function DriverDay({ user, onLogout }) {
       if (empty.id === full.id) return jobError(job.id, "The empty can has to be a different number than the full one.");
     }
     if (NEEDS_DUMP_SITE.has(job.jobType) && !job.facilityId && !c.facilityId) return jobError(job.id, "Pick the dump site for this load.");
+    const materialId = materialFor(job);
+    if (MATERIAL_TYPES.has(job.jobType) && !materialId) return jobError(job.id, "Pick the material being hauled away.");
     const body = { status: "done", dumpsterNumber: full.number, proof: proofs[job.id] };
+    if (MATERIAL_TYPES.has(job.jobType) && materialId) body.materialId = materialId;
     if (job.jobType === "swap") body.emptyDumpsterNumber = empty.number;
     if (NEEDS_DUMP_SITE.has(job.jobType) && !job.facilityId) body.facilityId = c.facilityId;
     setBusy("Finishing…");
     jobError(job.id, "");
     try {
-      const result = await write(`/api/jobs/${job.id}`, "PATCH", body, patchJob(job.id, { status: "done", pendingDone: true, dumpsterNumber: full.number, emptyDumpsterNumber: empty?.number || job.emptyDumpsterNumber, issue: null }));
+      const result = await write(`/api/jobs/${job.id}`, "PATCH", body, patchJob(job.id, { status: "done", pendingDone: true, ...(MATERIAL_TYPES.has(job.jobType) && materialId ? { materialId, materialName: (data.materials || []).find((m) => m.id === materialId)?.name || "" } : {}), dumpsterNumber: full.number, emptyDumpsterNumber: empty?.number || job.emptyDumpsterNumber, issue: null }));
       setProofs((p) => { const next = { ...p }; delete next[job.id]; return next; });
       setCans((cur) => { const next = { ...cur }; delete next[job.id]; return next; });
+      setMaterial(job.id, "");
       const text = result?.queued ? "Saved on this phone. It syncs when the signal comes back." : doneMessage({ ...job, dumpsterNumber: full.number }, result?.effect);
       afterDone(job, text);
     } catch (err) {
@@ -422,6 +436,8 @@ export default function DriverDay({ user, onLogout }) {
     const f = d.fields || {};
     const netLb = netLbFromEntry(f.netValue, f.netUnit);
     if (netLb == null) return jobError(job.id, "Enter the net weight from the ticket (e.g. 3.45 tons, or 6900 lbs).");
+    const ticketMaterial = materialFor(job);
+    if (MATERIAL_TYPES.has(job.jobType) && !ticketMaterial) return jobError(job.id, "Pick the material being hauled away.");
     if (Number.isNaN(netLb)) return jobError(job.id, "Enter the net weight as a number, like 3.45 tons or 6900 lbs.");
     const clientId = d.clientId || newId();
     setTicketDraft({ ...d, clientId });
@@ -430,6 +446,7 @@ export default function DriverDay({ user, onLogout }) {
       kind: "weight_ticket", jobId: job.id, file: d.file, clientId, takenAt: d.takenAt,
       ticketNumber: f.ticketNumber || "", facilityId: f.facilityId || job.facilityId || null,
       netLb, ticketFee: f.ticketFee || "",
+      ...(MATERIAL_TYPES.has(job.jobType) && ticketMaterial ? { materialId: ticketMaterial } : {}),
     };
     setBusy("Saving ticket…");
     jobError(job.id, "");
@@ -546,11 +563,12 @@ export default function DriverDay({ user, onLogout }) {
         {focus && !(flash && !flash.ticket) ? (
           ticketJob && ticketJob.id === focus.id ? (
             <TicketCard job={focus} flash={flash?.jobId === focus.id ? flash : null} draft={ticketDraft?.jobId === focus.id ? ticketDraft : null}
-              setDraft={setTicketDraft} facilities={data.facilities || []} error={jobErrors[focus.id]} busy={busy} />
+              setDraft={setTicketDraft} facilities={data.facilities || []} error={jobErrors[focus.id]} busy={busy}
+              materials={data.materials || []} material={materialFor(focus)} onMaterial={(id) => setMaterial(focus.id, id)} />
           ) : (
             <NextStop
               job={focus} index={stopNo(focus)} total={jobs.length} tz={tz} data={data}
-              onFixCan={() => setFixing(focus)} requirePhotos={requirePhotos} cleared={clearedFor(focus)} step={stepFor(focus, { proof: proofs[focus.id], requirePhotos })} proof={proofs[focus.id]}
+              onFixCan={() => setFixing(focus)} material={materialFor(focus)} onMaterial={(id) => setMaterial(focus.id, id)} requirePhotos={requirePhotos} cleared={clearedFor(focus)} step={stepFor(focus, { proof: proofs[focus.id], requirePhotos })} proof={proofs[focus.id]}
               cans={canState(focus)} setCan={(change) => setCan(focus, change)}
               onNavigate={() => startDriving(focus)} onRetake={() => openCamera({ kind: "proof", jobId: focus.id })}
               error={jobErrors[focus.id]}
@@ -693,7 +711,7 @@ function pruneEmpty(obj = {}) {
 }
 
 // ----- Next stop: one big card -----
-function NextStop({ job, index, total, tz, data, cleared, step, proof, cans, setCan, onNavigate, onRetake, error, requirePhotos = true, onFixCan }) {
+function NextStop({ job, index, total, tz, data, cleared, step, proof, cans, setCan, onNavigate, onRetake, error, requirePhotos = true, onFixCan, material, onMaterial }) {
   const swap = job.jobType === "swap";
   const confirmRef = useRef(null);
   // Once the proof photo is in, bring the can check up above the big button.
@@ -783,6 +801,7 @@ function NextStop({ job, index, total, tz, data, cleared, step, proof, cans, set
               </select>
             </label>
           ) : null}
+          {MATERIAL_TYPES.has(job.jobType) ? <MaterialPick materials={data.materials || []} value={material} saved={job.materialId} onChange={onMaterial} /> : null}
         </div>
       ) : null}
       {error ? <p className="error job-error" role="alert">{error}</p> : null}
@@ -868,7 +887,7 @@ function ActionBar({ requirePhotos = true, job, mode, cleared, cans, busy, error
 }
 
 // ----- dump ticket: last step of swaps and pickups -----
-function TicketCard({ job, flash, draft, setDraft, facilities, error, busy }) {
+function TicketCard({ job, flash, draft, setDraft, facilities, error, busy, materials = [], material = "", onMaterial }) {
   const f = draft?.fields || {};
   const set = (key) => (e) => setDraft((d) => ({ ...d, fields: { ...(d?.fields || {}), [key]: e.target.value } }));
   const facilityId = f.facilityId ?? job.facilityId ?? "";
@@ -894,6 +913,7 @@ function TicketCard({ job, flash, draft, setDraft, facilities, error, busy }) {
               {facilities.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
             </select>
           </label>
+          {MATERIAL_TYPES.has(job.jobType) ? <MaterialPick materials={materials} value={material} saved={job.materialId} onChange={onMaterial} /> : null}
           <div className="two-col">
             <label className="field"><span>Ticket #</span><input value={f.ticketNumber ?? ""} onChange={set("ticketNumber")} /></label>
             <label className="field"><span>Fee printed</span><input inputMode="decimal" value={f.ticketFee ?? ""} onChange={set("ticketFee")} /></label>

@@ -20,6 +20,33 @@ function ExportLinks({ query }) {
 
 const tons2 = (n) => (n == null ? "—" : `${Number(n).toFixed(2)} t`);
 
+// Net tons and loads hauled away by material, for the selected period.
+function ByMaterial({ rows, label, fileKey }) {
+  const top = Math.max(0.01, ...rows.map((x) => x.tons));
+  return (
+    <section className="report-card by-material" aria-label="By material">
+      <div className="report-card-head">
+        <h2>By material</h2>
+        <button className="btn secondary tiny no-print" type="button" disabled={!rows.length} onClick={() => downloadCsv(`haul-by-material-${fileKey}.csv`, ["Material", "Loads", "Tons", "Avg net tons"], rows.map((x) => [x.name, x.loads, x.tons.toFixed(2), x.avgTons == null ? "" : x.avgTons.toFixed(2)]))}>Export CSV</button>
+      </div>
+      <p className="muted">Net tons hauled away, by the material the driver picked for each load · {label}</p>
+      {rows.length ? (
+        <div className="table-wrap">
+          <table className="report-table">
+            <thead><tr><th scope="col">Material</th><th scope="col" className="num">Loads</th><th scope="col" className="num">Tons</th><th scope="col" className="num">Avg net tons</th></tr></thead>
+            <tbody>{rows.map((x) => (
+              <tr key={x.materialId || "none"} className={x.materialId ? "" : "not-recorded"}>
+                <th scope="row">{x.name}{x.hidden ? <span className="muted"> (hidden)</span> : null}<div className="bar" aria-hidden="true"><i style={{ width: `${Math.max(2, (x.tons / top) * 100)}%` }} /></div></th>
+                <td className="num">{x.loads}</td><td className="num">{tons2(x.tons)}</td><td className="num"><strong>{tons2(x.avgTons)}</strong></td>
+              </tr>
+            ))}</tbody>
+          </table>
+        </div>
+      ) : <p className="muted">No loads with tons in this period.</p>}
+    </section>
+  );
+}
+
 function LoadInsights({ insights, label, fileKey }) {
   const { bySize, heaviestSites, byLandfill } = insights;
   const topSite = Math.max(0.01, ...heaviestSites.map((x) => x.tons));
@@ -123,10 +150,12 @@ function MonthlyReport() {
   const [report, setReport] = useState(null);
   const [error, setError] = useState("");
   const [insights, setInsights] = useState(null);
+  const [byMaterial, setByMaterial] = useState(null);
   useEffect(() => {
     let alive = true;
     setInsights(null);
-    api(`/api/reports/period?period=month${month ? `&month=${month}` : ""}`).then((d) => { if (alive) setInsights(d.report.insights); }).catch(() => {});
+    setByMaterial(null);
+    api(`/api/reports/period?period=month${month ? `&month=${month}` : ""}`).then((d) => { if (alive) { setInsights(d.report.insights); setByMaterial(d.report.byMaterial || []); } }).catch(() => {});
     return () => { alive = false; };
   }, [month]);
   useEffect(() => {
@@ -255,6 +284,7 @@ function MonthlyReport() {
           </div>
         ) : <p className="muted">No completed jobs in {report.label}.</p>}
       </section>
+      {byMaterial ? <ByMaterial rows={byMaterial} label={report.label} fileKey={report.month || "month"} /> : null}
       {insights ? <LoadInsights insights={insights} label={report.label} fileKey={report.month} /> : null}
       <p className="muted report-note">Report days use Pacific time. Generated {new Date(report.generatedAt).toLocaleString("en-US", { timeZone: report.timezone, dateStyle: "medium", timeStyle: "short" })}.</p>
     </div>
@@ -407,6 +437,7 @@ function PeriodReport({ period }) {
       </section>
 
       <PeriodExtras report={report} byType={byType} chart={chart} cansOut={cansOut} fileKey={fileKey} />
+      {report.byMaterial ? <ByMaterial rows={report.byMaterial} label={report.label} fileKey={fileKey} /> : null}
       {report.insights ? <LoadInsights insights={report.insights} label={report.label} fileKey={fileKey} /> : null}
       <p className="muted report-note">Report days use Pacific time. Generated {new Date(report.generatedAt).toLocaleString("en-US", { timeZone: report.timezone, dateStyle: "medium", timeStyle: "short" })}.</p>
     </div>

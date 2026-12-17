@@ -15,6 +15,7 @@ import * as features from "./features.js";
 import { geocode } from "./geocode.js";
 import { buildPdf } from "./pdf.js";
 import { correctCan } from "./canfix.js";
+import * as materials from "./materials.js";
 import fs from "node:fs";
 import { validateArchive, PENDING_RESTORE } from "./restore.js";
 import { dataDir } from "./db.js";
@@ -553,6 +554,8 @@ app.get("/api/reports/export.csv", requireAdmin, (req, res, next) => {
       ...r.customers.map((c) => [c.name, c.jobs, ...r.typeOrder.map((k) => c.types[k] || 0), f2(c.tons)]), [],
       ["Jobs by site and PO #"], ["Customer", "Site", "PO #", "Jobs", "Tons"],
       ...r.customers.flatMap((c) => (c.sites || []).map((x) => [c.name, x.label || "", x.poNumber || "", x.jobs, f2(x.tons)])), [],
+      ["By material (net tons)"], ["Material", "Loads", "Tons", "Avg net tons"],
+      ...(r.byMaterial || []).map((x) => [x.name, x.loads, f2(x.tons), f2(x.avgTons)]), [],
       ["Average net tons by can size"], ["Can size", "Loads", "Tons", "Avg net tons"],
       ...r.insights.bySize.map((x) => [x.label, x.loads, f2(x.tons), f2(x.avgTons)]), [],
       ["Heaviest sites"], ["Customer", "Site", "Loads", "Tons"],
@@ -579,6 +582,7 @@ app.get("/api/reports/export.pdf", requireAdmin, (req, res, next) => {
         { heading: "Tons and ticket fees by facility", columns: ["Facility", "Tickets", "Dumps", "Tons", "Fees"], rows: r.facilities.map((x) => [x.name, x.tickets, x.dumps, f2(x.tons), `$${f2(x.fees)}`]) },
         { heading: "Jobs by customer", columns: ["Customer", "Jobs", "Tons"], rows: r.customers.map((c) => [c.name, c.jobs, f2(c.tons)]) },
         { heading: "Jobs by site and PO #", columns: ["Customer - site - PO #", "Jobs", "Tons"], rows: r.customers.flatMap((c) => (c.sites || []).map((x) => [`${c.name} - ${x.label || "(no site)"}${x.poNumber ? ` - PO ${x.poNumber}` : ""}`, x.jobs, f2(x.tons)])) },
+        { heading: "By material (net tons)", columns: ["Material", "Loads", "Tons", "Avg net tons"], rows: (r.byMaterial || []).map((x) => [x.name, x.loads, f2(x.tons), f2(x.avgTons)]) },
         { heading: "Average net tons by can size", columns: ["Can size", "Loads", "Tons", "Avg net tons"], rows: r.insights.bySize.map((x) => [x.label, x.loads, f2(x.tons), f2(x.avgTons)]) },
         { heading: "Heaviest sites", columns: ["Customer - site", "Loads", "Tons"], rows: r.insights.heaviestSites.map((x) => [`${x.customerName} - ${x.site}`, x.loads, f2(x.tons)]) },
         { heading: "Tons by landfill", columns: ["Landfill / dump", "Dumps", "Tons"], rows: r.insights.byLandfill.map((x) => [x.name, x.dumps, f2(x.tons)]) },
@@ -592,6 +596,16 @@ app.get("/api/reports/export.pdf", requireAdmin, (req, res, next) => {
 });
 
 // Settings: photo requirement toggle and route start.
+// Materials hauled away. The list (with hidden ones) is office only; drivers get the visible list in their route.
+app.get("/api/materials", requireAdmin, (_req, res) => res.json({ materials: materials.listMaterials() }));
+app.post("/api/materials", requireAdmin, (req, res) => { const m = materials.createMaterial(req.body || {}); store.changed(); res.status(201).json({ material: m }); });
+app.patch("/api/materials/:id", requireAdmin, (req, res) => { const m = materials.updateMaterial(req.params.id, req.body || {}); store.changed(); res.json({ material: m }); });
+// Office sets or clears the material on a finished or open load.
+app.patch("/api/jobs/:id/material", requireAdmin, (req, res) => {
+  const out = store.setJobMaterial(req.params.id, req.body?.materialId ?? null);
+  res.json(out);
+});
+
 app.get("/api/settings", requireAdmin, (_req, res) => res.json({ settings: features.appSettings() }));
 app.patch("/api/settings", requireAdmin, (req, res) => { res.json({ settings: features.updateSettings(req.body || {}) }); });
 

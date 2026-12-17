@@ -39,12 +39,12 @@ export function rangeReport(start, next, label) {
 
   // ----- dump events: one per dump trip, or per ticketed job, merged so nothing is counted twice -----
   const events = new Map();
-  const trips = db.prepare("SELECT id, trip_date, facility_id, job_id, tonnage FROM dump_trips").all();
+  const trips = db.prepare("SELECT id, trip_date, facility_id, job_id, tonnage, material_id FROM dump_trips").all();
   const tripKey = new Map();
   for (const t of trips) {
     const key = t.job_id ? `job:${t.job_id}` : `trip:${t.id}`;
     tripKey.set(t.id, key);
-    events.set(key, { key, date: t.trip_date, facilityId: t.facility_id, jobId: t.job_id, tripTons: Number(t.tonnage) || 0, ticketLb: 0, hasLb: false, fee: 0, tickets: 0 });
+    events.set(key, { key, date: t.trip_date, facilityId: t.facility_id, jobId: t.job_id, tripTons: Number(t.tonnage) || 0, ticketLb: 0, hasLb: false, fee: 0, tickets: 0, tripMaterialId: t.material_id || null });
   }
   const tickets = db.prepare(
     `SELECT id, job_id, dump_trip_id, facility_id, net_lb, ticket_fee, created_at
@@ -171,7 +171,7 @@ export function rangeReport(start, next, label) {
     },
     facilities,
     customers: customerRows,
-    events: monthEvents.map((e) => ({ date: e.date, tons: e.tons, jobId: e.jobId || null, tripId: e.key.startsWith('trip:') ? e.key.slice(5) : null, facilityId: e.facilityId || null })),
+    events: monthEvents.map((e) => ({ date: e.date, tons: e.tons, jobId: e.jobId || null, tripId: e.key.startsWith('trip:') ? e.key.slice(5) : null, facilityId: e.facilityId || null, tripMaterialId: e.tripMaterialId || null })),
   };
 }
 
@@ -368,5 +368,26 @@ export function periodWithInsights(query = {}) {
   const report = periodReport(query);
   const { events } = rangeReport(b.start, b.next, b.label);
   const ins = loadInsights(events);
-  return { ...report, insights: { ...ins, byLandfill: report.facilities.map((f) => ({ name: f.name, dumps: f.dumps, tons: f.tons })) } };
+  return { ...report, byMaterial: byMaterial(events), insights: { ...ins, byLandfill: report.facilities.map((f) => ({ name: f.name, dumps: f.dumps, tons: f.tons })) } };
+}
+
+// ----- By material: net tons and loads per material hauled away. Loads with no material show as "Not recorded". -----
+export function byMaterial(events) {
+  const jobMaterial = new Map(db.prepare("SELECT id, material_id FROM jobs").all().map((j) => [j.id, j.material_id || null]));
+  const names = new Map(db.prepare("SELECT id, name, sort_order, hidden FROM materials").all().map((m) => [m.id, m]));
+  const rows = new Map();
+  for (const ev of events) {
+    const id = (ev.jobId && jobMaterial.get(ev.jobId)) || ev.tripMaterialId || "";
+    const m = id ? names.get(id) : null;
+    const key = m ? m.id : "";
+    const row = rows.get(key) || { materialId: m ? m.id : null, name: m ? m.name : "Not recorded", hidden: m ? !!m.hidden : false, order: m ? m.sort_order : 1e9, loads: 0, tons: 0 };
+    row.loads += 1;
+    row.tons += ev.tons;
+    rows.set(key, row);
+  }
+  const total = [...rows.values()].reduce((s, r) => s + r.tons, 0);
+  return [...rows.values()]
+    .map(({ order, ...r }) => ({ ...r, tons: round2(r.tons), avgTons: r.loads ? round2(r.tons / r.loads) : null, share: total ? Math.round((r.tons / total) * 1000) / 10 : null, order }))
+    .sort((a, b) => (a.materialId ? 0 : 1) - (b.materialId ? 0 : 1) || b.tons - a.tons || a.order - b.order)
+    .map(({ order, ...r }) => r);
 }

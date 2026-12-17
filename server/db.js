@@ -738,3 +738,22 @@ db.exec(`CREATE TABLE IF NOT EXISTS job_can_snapshots (
   taken_at TEXT NOT NULL,
   PRIMARY KEY (job_id, dumpster_id)
 )`);
+
+// Materials hauled away (Commingled, Clean Wood, Drywall, Metal, ...). Additive only.
+db.exec(`CREATE TABLE IF NOT EXISTS materials (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  hidden INTEGER NOT NULL DEFAULT 0,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+)`);
+for (const [i, name] of ["Commingled", "Clean Wood", "Drywall", "Metal"].entries()) {
+  const exists = db.prepare("SELECT id FROM materials WHERE lower(name) = lower(?)").get(name);
+  if (!exists && !db.prepare("SELECT value FROM settings WHERE key = 'materials_seeded'").get()) {
+    db.prepare("INSERT INTO materials (id, name, hidden, sort_order, created_at) VALUES (?, ?, 0, ?, ?)").run(`material-${name.toLowerCase().replace(/\s+/g, "-")}`, name, i, new Date().toISOString());
+  }
+}
+db.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES ('materials_seeded', '1')").run();
+// The material on a load lives on the job (one material per load). Dump trips not tied to a job keep their own.
+ensureColumn("jobs", "material_id", "TEXT");
+ensureColumn("dump_trips", "material_id", "TEXT");

@@ -13,7 +13,7 @@ import { SiteDialog, SiteTag, activeSites } from "./Sites.jsx";
 import { canChangeText } from "./CanFix.jsx";
 
 // Fields kept in a draft. Photos are never part of this form, so nothing binary is stored.
-const DRAFT_FIELDS = ["customerName", "customerPhone", "address", "jobType", "sizeId", "dumpsterId", "emptyDumpsterId", "facilityId", "returnYardId", "scheduledDate", "driverId", "truckId", "notes", "status", "customerId", "siteId", "poNumber"];
+const DRAFT_FIELDS = ["customerName", "customerPhone", "address", "jobType", "sizeId", "dumpsterId", "emptyDumpsterId", "facilityId", "returnYardId", "scheduledDate", "driverId", "truckId", "notes", "status", "customerId", "siteId", "poNumber", "materialId"];
 const pickFields = (f) => Object.fromEntries(DRAFT_FIELDS.filter((k) => f[k] !== undefined).map((k) => [k, f[k] ?? ""]));
 const sameFields = (a, b) => JSON.stringify(pickFields(a)) === JSON.stringify(pickFields(b));
 const draftKey = (userId, job) => `hiap-job-draft:${userId || "office"}:${job ? `edit:${job.id}` : "new"}`;
@@ -271,6 +271,14 @@ export default function JobDrawer({ job, defaultDate, onClose, prefill = null, o
             </select>
           </Field>
         ) : null}
+        {["swap", "pickup_return", "straight_pickup"].includes(form.jobType) ? (
+          <Field label="Material hauled away" hint="The driver picks this when finishing the stop. Change it here if it's wrong.">
+            <select value={form.materialId || ""} onChange={set("materialId")}>
+              <option value="">Not recorded</option>
+              {(data.materials || []).filter((m) => !m.hidden || m.id === form.materialId).map((m) => <option key={m.id} value={m.id}>{m.name}{m.hidden ? " (hidden)" : ""}</option>)}
+            </select>
+          </Field>
+        ) : null}
         <Field label="Date"><input type="date" value={form.scheduledDate} onChange={set("scheduledDate")} required /></Field>
         <Field label="Driver"><select value={form.driverId || ""} onChange={(e) => { const driver = data.drivers.find((d) => d.id === e.target.value); setForm((f) => ({ ...f, driverId: e.target.value, truckId: driver?.truckId || f.truckId })); }}><option value="">Unassigned</option>{data.drivers.filter((d) => d.active).map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}</select></Field>
         <Field label="Truck"><select value={form.truckId || ""} onChange={set("truckId")}><option value="">No truck</option>{data.trucks.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}</select></Field>
@@ -295,7 +303,7 @@ export default function JobDrawer({ job, defaultDate, onClose, prefill = null, o
           <h3>Photos and tickets</h3>
           <Gallery attachments={files} />
           <Uploader kind="photo" jobId={job.id} dumpsterId={job.dumpsterId} facilities={data.facilities} onDone={() => api(`/api/attachments?jobId=${job.id}`).then((d) => setFiles(d.attachments))} />
-          {job.jobType !== "dropoff" ? <Uploader kind="weight_ticket" jobId={job.id} dumpTripId={data.dumpTrips.find((t) => t.jobId === job.id)?.id} facilities={data.facilities} onDone={() => api(`/api/attachments?jobId=${job.id}`).then((d) => setFiles(d.attachments))} /> : null}
+          {job.jobType !== "dropoff" ? <Uploader kind="weight_ticket" jobId={job.id} dumpTripId={data.dumpTrips.find((t) => t.jobId === job.id)?.id} facilities={data.facilities} materials={["swap", "pickup_return", "straight_pickup"].includes(job.jobType) ? data.materials || [] : null} materialId={job.materialId || ""} onDone={() => api(`/api/attachments?jobId=${job.id}`).then((d) => setFiles(d.attachments))} /> : null}
         </>
       ) : null}
       {askDiscard ? (

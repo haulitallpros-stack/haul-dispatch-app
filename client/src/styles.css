@@ -972,3 +972,18 @@ th { font-weight: 600; color: var(--muted); font-size: 14px; }
 .done-row { flex-wrap: wrap; }
 .done-row .stop-row-main { flex: 1 1 140px; }
 .done-row > .btn { margin-left: auto; }
+/* Materials hauled away */
+.material-pick { display: grid; gap: 6px; margin-top: 12px; }
+.material-pick .k { font-weight: 700; }
+.material-pick .req { color: var(--red, #b3261e); font-weight: 600; }
+.material-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.material-btn { min-height: 56px; padding: 10px; border: 2px solid var(--line-strong); border-radius: 14px; background: var(--card); font: inherit; font-weight: 700; font-size: 17px; color: inherit; }
+.material-btn.on { border-color: var(--green); background: var(--green); color: #fff; }
+.materials-list { list-style: none; padding: 0; margin: 10px 0; display: grid; gap: 6px; }
+.materials-list li { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid var(--line-strong); border-radius: 12px; }
+.materials-list li.is-hidden { opacity: 0.65; }
+.material-actions { margin-left: auto; display: flex; gap: 6px; }
+.material-add, .material-edit { display: flex; gap: 6px; flex: 1; }
+.material-add input, .material-edit input { flex: 1; min-width: 0; }
+.by-material .bar { margin-top: 4px; }
+.by-material .report-table { min-width: 0; width: 100%; }

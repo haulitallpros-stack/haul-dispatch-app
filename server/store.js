@@ -1,6 +1,9 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { db } from "./db.js";
 import { appSettings, requirePhotos } from "./features.js";
+import { listMaterials, checkMaterial } from "./materials.js";
+// Loads that haul material away: pickups and swaps. Drops leave an empty can; hourly jobs haul nothing.
+const MATERIAL_TYPES = new Set(["swap", "pickup_return", "straight_pickup"]);
 import { snapshotBeforeEffect, clearSnapshots, listCanChanges, logCompletionCanChange } from "./canfix.js";
 import { geocode, reverseGeocode } from "./geocode.js";
 import { removeUpload, saveDataUrl } from "./files.js";
@@ -251,6 +254,7 @@ SELECT
   j.sample, j.created_at, j.updated_at,
   j.cancelled_at, j.cancel_reason, j.cancelled_by, j.status_before_cancel, j.released_dumpster_id, j.released_empty_dumpster_id,
   j.site_id, j.site_label, j.po_number, cs.label AS site_current_label, cs.status AS site_status,
+  j.material_id,
   j.arrived_at, j.issue_reason, j.issue_note, j.issue_at, j.issue_by, j.issue_photo_id,
   s.yards AS size_yards, s.label AS size_label,
   d.name AS driver_name,
@@ -410,6 +414,8 @@ function mapJob(r) {
     routeOrder: r.route_order,
     routeOrderSource: r.route_order_source || "",
     canChanges: listCanChanges(r.id),
+    materialId: r.material_id || null,
+    materialName: r.material_id ? (db.prepare("SELECT name FROM materials WHERE id = ?").get(r.material_id)?.name || "") : "",
     effectApplied: !!r.effect_applied,
     completedAt: r.completed_at,
     requestToken: r.request_token || null,
@@ -1012,9 +1018,9 @@ export async function updateJob(id, input, user) {
   if (existing.status === "cancelled" && user.role === "driver") throw httpError(409, "This stop was canceled by the office.");
   if (user.role === "driver") {
     if (existing.driver_id !== user.driverId) throw httpError(403, "That stop is on someone else's route.");
-    const allowed = new Set(["status", "driverNotes", "facilityId", "dumpsterNumber", "emptyDumpsterNumber", "proof", "arrived"]);
+    const allowed = new Set(["status", "driverNotes", "facilityId", "dumpsterNumber", "emptyDumpsterNumber", "proof", "arrived", "materialId"]);
     for (const key of Object.keys(input)) {
-      if (!allowed.has(key)) throw httpError(403, "Drivers can update the stop status, notes, cans, dump facility, and proof photo.");
+      if (!allowed.has(key)) throw httpError(403, "Drivers can update the stop status, notes, cans, dump facility, material, and proof photo.");
     }
     if (input.status && !["scheduled", "en_route", "done"].includes(input.status)) {
       throw httpError(400, "Drivers can mark a stop scheduled, en route, or done.");
@@ -1128,6 +1134,8 @@ export async function updateJob(id, input, user) {
   }
   const driverChanged = (existing.driver_id || null) !== fields.driverId;
   const routeOrder = driverChanged ? nextRouteOrder(fields.scheduledDate, fields.driverId) : existing.route_order;
+  let nextMaterial = existing.material_id || null;
+  if (input.materialId !== undefined) nextMaterial = checkMaterial(input.materialId, { current: existing.material_id || null });
   db.exec("BEGIN");
   try {
     db.prepare(
@@ -1143,6 +1151,9 @@ export async function updateJob(id, input, user) {
       fields.emptyDumpsterId, fields.facilityId, fields.hourlyRate, fields.customerId, fields.returnYardId, nextStatus, routeOrder, effectApplied, completedAt, nowIso(),
       fields.siteId, fields.siteLabel, fields.poNumber, id,
     );
+    // The material is required in the driver app before finishing. The server doesn't refuse a finish without
+    // one, so completions queued offline by the previous app version (before this feature) still sync; such
+    // loads show as "Not recorded" in reports.
     if (becomingDone && fields.jobType !== "hourly") {
       snapshotBeforeEffect(id, fields);
       recordDaysOnSite(id, fields, completedAt);
@@ -1153,6 +1164,7 @@ export async function updateJob(id, input, user) {
         if (fields.jobType === "swap") logCompletionCanChange(id, "empty", existing.empty_dumpster_id, fields.emptyDumpsterId, user, "done");
       }
     }
+    if (nextMaterial !== (existing.material_id || null)) db.prepare("UPDATE jobs SET material_id = ? WHERE id = ?").run(nextMaterial, id);
     if (nextStatus !== "done" && existing.status === "done") clearSnapshots(id);
     if (nextStatus !== "done" && existing.status === "done") db.prepare("UPDATE jobs SET pickup_days_on_site = NULL WHERE id = ?").run(id);
     for (const [col, value] of cancelMeta) db.prepare(`UPDATE jobs SET ${col} = ? WHERE id = ?`).run(value, id);
@@ -1441,6 +1453,7 @@ export function createDumpTrip(input, user) {
     if (user.role === "driver" && job.driver_id !== user.driverId) throw httpError(403, "That stop is on someone else's route.");
   }
   const tonnage = optionalNumber(input.tonnage, "Tonnage");
+  const tripMaterial = input.materialId ? checkMaterial(input.materialId) : null;
   const notes = text(input.notes, 2000, { label: "Notes" });
   const placeCan = input.placeCan !== false && !!dumpsterId;
   const id = randomUUID();
@@ -1450,6 +1463,10 @@ export function createDumpTrip(input, user) {
       `INSERT INTO dump_trips (id, trip_date, facility_id, dumpster_id, job_id, tonnage, notes, created_by, sample, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
     ).run(id, tripDate, facility.id, dumpsterId, jobId, tonnage, notes, user.id, nowIso());
+    if (tripMaterial) {
+      db.prepare("UPDATE dump_trips SET material_id = ? WHERE id = ?").run(tripMaterial, id);
+      if (jobId) db.prepare("UPDATE jobs SET material_id = ? WHERE id = ?").run(tripMaterial, jobId);
+    }
     if (placeCan) {
       db.prepare(
         `UPDATE dumpsters SET status='at_dump', yard_id=NULL, customer_name='', address=?, lat=?, lng=?, facility_id=?, location_since=?, updated_at=?, site_id=NULL WHERE id=?`,
@@ -2177,6 +2194,16 @@ export function createAttachment(input, user) {
     ticketNumber, facilityId, gross, tare, net, ticketFee, saved.filename, saved.mime, saved.byteSize,
     user.id, nowIso(), clientId, takenAt, Number.isFinite(gpsLat) ? gpsLat : null, Number.isFinite(gpsLng) ? gpsLng : null,
   );
+  // A ticket can carry the material hauled away; it sets the load's material (the job, or a dump trip with no job).
+  if (kind === "weight_ticket" && input.materialId !== undefined && input.materialId !== null && input.materialId !== "") {
+    if (jobId) {
+      const cur = db.prepare("SELECT material_id FROM jobs WHERE id = ?").get(jobId)?.material_id || null;
+      db.prepare("UPDATE jobs SET material_id = ?, updated_at = ? WHERE id = ?").run(checkMaterial(input.materialId, { current: cur }), nowIso(), jobId);
+    } else if (dumpTripId) {
+      const cur = db.prepare("SELECT material_id FROM dump_trips WHERE id = ?").get(dumpTripId)?.material_id || null;
+      db.prepare("UPDATE dump_trips SET material_id = ? WHERE id = ?").run(checkMaterial(input.materialId, { current: cur }), dumpTripId);
+    }
+  }
   // A ticket added after the stop was finished ("Add later") fills in that stop's dump notification.
   if (kind === "weight_ticket" && jobId) {
     const fac = facilityId ? db.prepare("SELECT name FROM facilities WHERE id = ?").get(facilityId) : null;
@@ -2228,6 +2255,7 @@ export function state(date) {
   return {
     today,
     date: day,
+    materials: listMaterials(),
     settings: { requirePhotos: requirePhotos() },
     company: companyInfo(),
     yards: listYards(),
@@ -2330,6 +2358,7 @@ export function driverRoute(driverId, date) {
     today,
     date: day,
     settings: { requirePhotos: requirePhotos() },
+    materials: listMaterials(),
     company: companyInfo(),
     yards: listYards().filter((y) => y.active).map(driverYard),
     driver,
@@ -3246,4 +3275,13 @@ export function deleteJob(id, input, user) {
   }
   changed();
   return { deleted: true, keptRecords: records };
+}
+
+export function setJobMaterial(id, materialId) {
+  const job = db.prepare("SELECT id, material_id FROM jobs WHERE id = ?").get(id);
+  if (!job) throw httpError(404, "Job not found.");
+  const next = checkMaterial(materialId, { current: job.material_id || null });
+  db.prepare("UPDATE jobs SET material_id = ?, updated_at = ? WHERE id = ?").run(next, nowIso(), id);
+  changed();
+  return { job: jobById(id) };
 }

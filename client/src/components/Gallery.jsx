@@ -38,7 +38,7 @@ export function Gallery({ attachments = [], onOpen }) {
   );
 }
 
-export function Uploader({ kind = "photo", jobId, dumpsterId, inspectionId, dumpTripId, facilities = [], onDone, camera = false }) {
+export function Uploader({ kind = "photo", jobId, dumpsterId, inspectionId, dumpTripId, facilities = [], materials = null, materialId: initialMaterial = "", onDone, camera = false }) {
   const [caption, setCaption] = useState("");
   const [photoLabel, setPhotoLabel] = useState("before");
   const [ticketNumber, setTicketNumber] = useState("");
@@ -46,6 +46,7 @@ export function Uploader({ kind = "photo", jobId, dumpsterId, inspectionId, dump
   const [netValue, setNetValue] = useState("");
   const [netUnit, setNetUnit] = useState("ton");
   const [ticketFee, setFee] = useState("");
+  const [materialId, setMaterialId] = useState(initialMaterial || "");
   const [file, setFile] = useState("");
   const [reading, setReading] = useState("");
   const [error, setError] = useState("");
@@ -105,6 +106,7 @@ export function Uploader({ kind = "photo", jobId, dumpsterId, inspectionId, dump
         body: {
           kind, jobId, dumpsterId, inspectionId, dumpTripId, file, caption, photoLabel,
           ticketNumber, facilityId: facilityId || null, netLb, ticketFee,
+          ...(kind === "weight_ticket" && materials && materialId ? { materialId } : {}),
         },
       });
       setFile("");
@@ -133,6 +135,14 @@ export function Uploader({ kind = "photo", jobId, dumpsterId, inspectionId, dump
       {kind === "weight_ticket" ? (
         <>
           <label className="field">Ticket #<input value={ticketNumber} onChange={(e) => setTicketNumber(e.target.value)} /></label>
+          {materials ? (
+            <label className="field">Material hauled away
+              <select value={materialId} onChange={(e) => setMaterialId(e.target.value)}>
+                <option value="">Not recorded</option>
+                {materials.filter((m) => !m.hidden || m.id === materialId).map((m) => <option key={m.id} value={m.id}>{m.name}{m.hidden ? " (hidden)" : ""}</option>)}
+              </select>
+            </label>
+          ) : null}
           <label className="field">Facility
             <select value={facilityId} onChange={(e) => setFacilityId(e.target.value)}>
               <option value="">Unknown</option>
