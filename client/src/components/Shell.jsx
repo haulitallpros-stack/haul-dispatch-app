@@ -20,7 +20,7 @@ const LINKS = [
   ["/reports", "Reports"],
 ];
 
-export default function Shell({ user, path, navigate, onLogout, onOpenJob, onOpenCustomer, onOpenTrip, children }) {
+export default function Shell({ user, path, navigate, onLogout, onSwitchView, onOpenJob, onOpenCustomer, onOpenTrip, children }) {
   const { live } = useYard();
   const notif = useNotifications(user.role === "admin");
   const [panel, setPanel] = useState(false);
@@ -51,6 +51,7 @@ export default function Shell({ user, path, navigate, onLogout, onOpenJob, onOpe
           <span className={live ? "live on" : "live"}><i />{live ? "Live" : "Reconnecting"}</span>
           <a className="settings-link" href="/settings" aria-current={path.startsWith("/settings") ? "page" : undefined} onClick={(e) => { if (e.metaKey || e.ctrlKey || e.button !== 0) return; e.preventDefault(); navigate("/settings"); }}>Settings</a>
           <span>{user.name}</span>
+          {onSwitchView ? <button className="btn tiny view-switch" type="button" onClick={onSwitchView}>Driver view</button> : null}
           <button className="btn tiny secondary" type="button" onClick={onLogout}>Sign out</button>
         </div>
       </header>

@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { seedIfEmpty } from "./seed.js";
+import { migrateOwnerDualAccess } from "./access.js";
 import { COMPANY, normAddress } from "./util.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -757,3 +758,13 @@ db.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES ('materials_seede
 // The material on a load lives on the job (one material per load). Dump trips not tied to a job keep their own.
 ensureColumn("jobs", "material_id", "TEXT");
 ensureColumn("dump_trips", "material_id", "TEXT");
+
+// Dual access: one person can use both Dispatch (office) and Driver views. Additive only.
+// office_access: a driver login (PIN) that may also open Dispatch. driver_access + linked_driver_id: an office
+// login (password) that may also open the Driver view as that driver profile.
+ensureColumn("users", "office_access", "INTEGER NOT NULL DEFAULT 0");
+ensureColumn("users", "driver_access", "INTEGER NOT NULL DEFAULT 0");
+ensureColumn("users", "linked_driver_id", "TEXT");
+ensureColumn("sessions", "view", "TEXT NOT NULL DEFAULT ''");
+// Link the owner (one driver named "Harrison Anderson") once; see access.js.
+migrateOwnerDualAccess();

@@ -60,7 +60,16 @@ export default function App() {
   if (user === undefined) return <div className="boot">Loading the yard…</div>;
   if (!user) return <Login onLogin={setUser} />;
   if (path.startsWith("/dvir/")) return <DvirPrint id={path.split("/")[2]} />;
-  if (user.role === "driver") return <DriverDay user={user} onLogout={logout} />;
+  const switchView = async (view) => {
+    try {
+      const d = await api("/api/auth/view", { method: "POST", body: { view } });
+      if (d.user) { setUser(d.user); navigate("/"); window.scrollTo({ top: 0 }); }
+    } catch (err) {
+      window.alert(err.offline ? "You're offline. Switching views needs a signal." : err.message);
+      api("/api/auth/me").then((d) => setUser(d.user)).catch(() => {});
+    }
+  };
+  if (user.view ? user.view === "driver" : user.role === "driver") return <DriverDay user={user} onLogout={logout} onSwitchView={user.dual ? () => switchView("office") : null} />;
   const page = path.startsWith("/jobs") ? <Jobs focusJobId={focus?.jobId || ""} onFocusDone={() => setFocus(null)} />
     : path.startsWith("/dumpsters") ? <Dumpsters />
     : path.startsWith("/map") ? <MapPage />
@@ -85,6 +94,7 @@ export default function App() {
         onOpenJob={({ jobId }) => { setFocus({ jobId }); navigate("/jobs"); }}
         onOpenTrip={(tripId) => { setFocus({ tripId }); navigate("/facilities"); }}
         onOpenCustomer={(customerId) => { setFocus({ customerId }); navigate("/customers"); }}
+        onSwitchView={user.dual ? () => switchView("driver") : null}
       >{page}</Shell>
       {bookingDraft ? <BookingDraft draft={bookingDraft} onClose={() => setBookingDraft(null)} /> : null}
     </YardProvider>

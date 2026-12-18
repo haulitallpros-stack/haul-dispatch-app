@@ -47,7 +47,7 @@ function currentCoords() {
   });
 }
 
-export default function DriverDay({ user, onLogout }) {
+export default function DriverDay({ user, onLogout, onSwitchView = null }) {
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
   const [offline, setOffline] = useState(!navigator.onLine);
@@ -520,6 +520,7 @@ export default function DriverDay({ user, onLogout }) {
       <header className="topbar">
         <div className="brand"><img src="/brand/hiap-logo.png" alt="Haul It All Pros" width="104" height="36" /><span>{user.name}</span></div>
         <button className="btn tiny secondary sun-toggle" type="button" aria-pressed={sun} onClick={() => setSun((v) => !v)} style={{ marginLeft: "auto" }}>{sun ? "Normal" : "☀ Sun"}</button>
+        {onSwitchView ? <button className="btn tiny view-switch" type="button" onClick={onSwitchView}>Dispatch</button> : null}
         <button className="btn tiny secondary" type="button" onClick={onLogout}>Sign out</button>
       </header>
       <main className={`page${focus ? " has-action-bar" : ""}`}>

@@ -15,6 +15,7 @@ import * as features from "./features.js";
 import { geocode } from "./geocode.js";
 import { buildPdf } from "./pdf.js";
 import { correctCan } from "./canfix.js";
+import * as access from "./access.js";
 import * as materials from "./materials.js";
 import fs from "node:fs";
 import { validateArchive, PENDING_RESTORE } from "./restore.js";
@@ -85,7 +86,12 @@ function loadUser(req) {
     db.prepare("DELETE FROM sessions WHERE token = ?").run(token);
     return null;
   }
-  return { id: row.id, role: row.role, name: row.name, username: row.username, driverId: row.driver_id };
+  const base = { id: row.id, role: row.role, name: row.name, username: row.username, driverId: row.driver_id };
+  return access.applyView({ sessionToken: token }, base);
+}
+
+function sessionTokenOf(req) {
+  return cookies(req).sid || "";
 }
 
 function requireUser(req, res, next) {
@@ -107,8 +113,34 @@ function asyncRoute(fn) {
 }
 
 function publicUser(user) {
-  return { id: user.id, role: user.role, name: user.name, username: user.username || null, driverId: user.driverId || null };
+  return {
+    id: user.id, role: user.role, name: user.name, username: user.username || null, driverId: user.driverId || null,
+    accountRole: user.accountRole || user.role, view: user.view || (user.role === "admin" ? "office" : "driver"),
+    canOffice: user.canOffice ?? user.role === "admin", canDriver: user.canDriver ?? user.role === "driver",
+    dual: !!(user.canOffice && user.canDriver),
+  };
 }
+
+// One-tap switch between Dispatch and Driver view. Same session: no password or PIN again.
+app.post("/api/auth/view", requireUser, (req, res) => {
+  const token = sessionTokenOf(req);
+  access.switchView({ sessionToken: token }, { id: req.user.id, role: req.user.accountRole, driverId: req.user.accountRole === "driver" ? req.user.driverId : null }, req.body?.view);
+  const user = loadUser(req);
+  res.json({ user: user ? publicUser(user) : null });
+});
+
+// Office: who may use both Dispatch and Driver view.
+app.get("/api/access", requireAdmin, (_req, res) => res.json(access.listAccess()));
+app.patch("/api/access/admins/:id", requireAdmin, (req, res) => {
+  const out = access.setAdminDriverAccess(req.params.id, { enabled: !!req.body?.enabled, driverId: req.body?.driverId || null });
+  store.changed();
+  res.json(out);
+});
+app.patch("/api/access/drivers/:id", requireAdmin, (req, res) => {
+  const out = access.setDriverOfficeAccess(req.params.id, !!req.body?.enabled);
+  store.changed();
+  res.json(out);
+});
 
 app.get("/api/public/jobs/:token", (req, res) => {
   const job = store.publicJob(req.params.token);
@@ -232,8 +264,8 @@ app.post("/api/auth/login", (req, res) => {
   const expires = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString();
   db.prepare("INSERT INTO sessions (token, user_id, expires_at) VALUES (?, ?, ?)").run(token, row.id, expires);
   setSessionCookie(res, token);
-  const user = userById(row.id);
-  res.json({ user: publicUser({ ...user, driverId: user.driver_id }) });
+  const user = loadUser({ headers: { cookie: `sid=${token}` } });
+  res.json({ user: user ? publicUser(user) : null });
 });
 
 app.post("/api/auth/logout", (req, res) => {

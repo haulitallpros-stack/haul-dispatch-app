@@ -987,3 +987,9 @@ th { font-weight: 600; color: var(--muted); font-size: 14px; }
 .material-add input, .material-edit input { flex: 1; min-width: 0; }
 .by-material .bar { margin-top: 4px; }
 .by-material .report-table { min-width: 0; width: 100%; }
+/* Dual Dispatch + Driver access */
+.btn.view-switch { background: #ffb000; border-color: #ffb000; color: #1b1b1b; font-weight: 700; white-space: nowrap; }
+.access-list { list-style: none; padding: 0; margin: 10px 0; display: grid; gap: 8px; }
+.access-list li { display: grid; gap: 6px; padding: 10px; border: 1px solid var(--line-strong); border-radius: 12px; }
+.access-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.access-row .btn { margin-left: auto; }
