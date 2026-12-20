@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { api } from "../api.js";
 import { jobLabel } from "../model.js";
 
-export default function TicketSearch({ onPick }) {
+export default function TicketSearch({ onPick, autoFocus = false, onEscape }) {
   const [q, setQ] = useState("");
   const [results, setResults] = useState(null);
   const [open, setOpen] = useState(false);
@@ -31,6 +31,8 @@ export default function TicketSearch({ onPick }) {
         value={q}
         onFocus={() => setOpen(true)}
         onChange={(e) => { setQ(e.target.value); setOpen(true); }}
+        autoFocus={autoFocus}
+        onKeyDown={(e) => { if (e.key === "Escape" && onEscape) { e.stopPropagation(); onEscape(); } }}
       />
       {open && q.trim() ? (
         <div className="ticket-results" role="listbox">
