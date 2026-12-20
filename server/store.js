@@ -322,7 +322,7 @@ function mapSize(r) {
   };
 }
 
-function mapFacility(r) {
+function mapFacility(r, materialRates = {}) {
   return {
     id: r.id,
     name: r.name,
@@ -333,6 +333,9 @@ function mapFacility(r) {
     notes: r.notes,
     lat: r.lat,
     lng: r.lng,
+    defaultRatePerTon: r.default_rate_per_ton != null ? Number(r.default_rate_per_ton) : null,
+    defaultMinFee: r.default_min_fee != null ? Number(r.default_min_fee) : null,
+    materialRates,
     active: !!r.active,
     sample: !!r.sample,
     updatedAt: r.updated_at,
@@ -517,8 +520,22 @@ export function listSizes() {
   return db.prepare("SELECT * FROM sizes ORDER BY sort_order, yards").all().map(mapSize);
 }
 
+function facilityRatesByFacility() {
+  const byFac = new Map();
+  for (const r of db.prepare("SELECT facility_id, material_id, rate_per_ton, min_fee, not_accepted FROM facility_material_rates").all()) {
+    if (!byFac.has(r.facility_id)) byFac.set(r.facility_id, {});
+    byFac.get(r.facility_id)[r.material_id] = {
+      ratePerTon: r.rate_per_ton != null ? Number(r.rate_per_ton) : null,
+      minFee: r.min_fee != null ? Number(r.min_fee) : null,
+      notAccepted: !!r.not_accepted,
+    };
+  }
+  return byFac;
+}
+
 export function listFacilities() {
-  return db.prepare("SELECT * FROM facilities ORDER BY active DESC, name").all().map(mapFacility);
+  const byFac = facilityRatesByFacility();
+  return db.prepare("SELECT * FROM facilities ORDER BY active DESC, name").all().map((r) => mapFacility(r, byFac.get(r.id) || {}));
 }
 
 export function listDumpsters() {
@@ -759,6 +776,38 @@ async function placeFromFacility(facilityId) {
   };
 }
 
+function parseMoney(value, label) {
+  if (value === undefined || value === null || value === "") return null;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0 || n > 100000) throw httpError(400, `${label} must be 0 or more.`);
+  return Math.round(n * 100) / 100;
+}
+
+function saveFacilityMaterialRates(facilityId, materialRates) {
+  if (materialRates === undefined) return;
+  if (materialRates === null || typeof materialRates !== "object") throw httpError(400, "Invalid material rates.");
+  const validIds = new Set(db.prepare("SELECT id FROM materials").all().map((m) => m.id));
+  const stamp = nowIso();
+  const upsert = db.prepare(
+    `INSERT INTO facility_material_rates (facility_id, material_id, rate_per_ton, min_fee, not_accepted, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(facility_id, material_id) DO UPDATE SET
+       rate_per_ton = excluded.rate_per_ton,
+       min_fee = excluded.min_fee,
+       not_accepted = excluded.not_accepted,
+       updated_at = excluded.updated_at`,
+  );
+  const del = db.prepare("DELETE FROM facility_material_rates WHERE facility_id = ? AND material_id = ?");
+  for (const [materialId, entry] of Object.entries(materialRates)) {
+    if (!validIds.has(materialId)) continue;
+    const notAccepted = !!entry?.notAccepted;
+    const ratePerTon = notAccepted ? null : parseMoney(entry?.ratePerTon, "Material $/ton");
+    const minFee = notAccepted ? null : parseMoney(entry?.minFee, "Material min fee");
+    if (!notAccepted && ratePerTon == null && minFee == null) del.run(facilityId, materialId);
+    else upsert.run(facilityId, materialId, ratePerTon, minFee, notAccepted ? 1 : 0, stamp);
+  }
+}
+
 export async function createFacility(input) {
   const name = text(input.name, 80, { required: true, label: "Name" });
   const address = text(input.address, 240, { required: true, label: "Address" });
@@ -766,12 +815,16 @@ export async function createFacility(input) {
   const hours = text(input.hours, 200, { label: "Hours" });
   const materials = text(input.materials, 500, { label: "Materials" });
   const notes = text(input.notes, 2000, { label: "Notes" });
-  const pin = await geocode(address);
+  const defaultRatePerTon = parseMoney(input.defaultRatePerTon, "Default $/ton");
+  const defaultMinFee = parseMoney(input.defaultMinFee, "Default min fee");
+  const hasExplicitCoords = input.lat != null && input.lng != null && Number.isFinite(Number(input.lat)) && Number.isFinite(Number(input.lng));
+  const pin = hasExplicitCoords ? { lat: Number(input.lat), lng: Number(input.lng) } : await geocode(address);
   const id = randomUUID();
   db.prepare(
-    `INSERT INTO facilities (id, name, address, phone, hours, materials, notes, lat, lng, active, sample, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?)`,
-  ).run(id, name, address, phone, hours, materials, notes, pin?.lat ?? null, pin?.lng ?? null, nowIso());
+    `INSERT INTO facilities (id, name, address, phone, hours, materials, notes, lat, lng, default_rate_per_ton, default_min_fee, active, sample, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?)`,
+  ).run(id, name, address, phone, hours, materials, notes, pin?.lat ?? null, pin?.lng ?? null, defaultRatePerTon, defaultMinFee, nowIso());
+  saveFacilityMaterialRates(id, input.materialRates);
   changed();
   return listFacilities().find((f) => f.id === id);
 }
@@ -785,17 +838,23 @@ export async function updateFacility(id, input) {
   const hours = input.hours !== undefined ? text(input.hours, 200, { label: "Hours" }) : existing.hours;
   const materials = input.materials !== undefined ? text(input.materials, 500, { label: "Materials" }) : existing.materials;
   const notes = input.notes !== undefined ? text(input.notes, 2000, { label: "Notes" }) : existing.notes;
+  const defaultRatePerTon = input.defaultRatePerTon !== undefined ? parseMoney(input.defaultRatePerTon, "Default $/ton") : existing.default_rate_per_ton;
+  const defaultMinFee = input.defaultMinFee !== undefined ? parseMoney(input.defaultMinFee, "Default min fee") : existing.default_min_fee;
   const active = input.active !== undefined ? (input.active ? 1 : 0) : existing.active;
   let lat = existing.lat;
   let lng = existing.lng;
-  if (address !== existing.address) {
+  if (input.lat !== undefined && input.lng !== undefined && Number.isFinite(Number(input.lat)) && Number.isFinite(Number(input.lng))) {
+    lat = Number(input.lat);
+    lng = Number(input.lng);
+  } else if (address !== existing.address) {
     const pin = await geocode(address);
     lat = pin?.lat ?? null;
     lng = pin?.lng ?? null;
   }
   db.prepare(
-    `UPDATE facilities SET name=?, address=?, phone=?, hours=?, materials=?, notes=?, lat=?, lng=?, active=?, updated_at=? WHERE id=?`,
-  ).run(name, address, phone, hours, materials, notes, lat, lng, active, nowIso(), id);
+    `UPDATE facilities SET name=?, address=?, phone=?, hours=?, materials=?, notes=?, lat=?, lng=?, default_rate_per_ton=?, default_min_fee=?, active=?, updated_at=? WHERE id=?`,
+  ).run(name, address, phone, hours, materials, notes, lat, lng, defaultRatePerTon, defaultMinFee, active, nowIso(), id);
+  saveFacilityMaterialRates(id, input.materialRates);
   changed();
   return listFacilities().find((f) => f.id === id);
 }
@@ -2279,6 +2338,53 @@ export function state(date) {
   };
 }
 
+// Average net tons from past dump trips & scale tickets, keyed by "materialId:sizeYards" and ":sizeYards".
+export function tonnageAverages() {
+  const sums = new Map();
+  const add = (key, tons) => {
+    if (!Number.isFinite(tons) || tons <= 0 || tons > 50) return;
+    const cur = sums.get(key) || { sum: 0, n: 0 };
+    cur.sum += tons;
+    cur.n += 1;
+    sums.set(key, cur);
+  };
+  const tripRows = db.prepare(`
+    SELECT COALESCE(t.material_id, j.material_id) AS material_id,
+           COALESCE(sz_j.yards, sz_d.yards) AS yards,
+           t.tonnage AS tons
+    FROM dump_trips t
+    LEFT JOIN jobs j ON j.id = t.job_id
+    LEFT JOIN sizes sz_j ON sz_j.id = j.size_id
+    LEFT JOIN dumpsters d ON d.id = COALESCE(t.dumpster_id, j.dumpster_id)
+    LEFT JOIN sizes sz_d ON sz_d.id = d.size_id
+    WHERE t.tonnage IS NOT NULL AND t.tonnage > 0
+  `).all();
+  for (const r of tripRows) {
+    if (r.yards) {
+      if (r.material_id) add(`${r.material_id}:${r.yards}`, Number(r.tons));
+      add(`:${r.yards}`, Number(r.tons));
+    }
+  }
+  const ticketRows = db.prepare(`
+    SELECT j.material_id AS material_id, sz.yards AS yards, a.net_lb AS net_lb
+    FROM attachments a
+    JOIN jobs j ON j.id = a.job_id
+    LEFT JOIN sizes sz ON sz.id = j.size_id
+    WHERE a.kind = 'weight_ticket' AND a.net_lb IS NOT NULL AND a.net_lb > 0
+      AND NOT EXISTS (SELECT 1 FROM dump_trips t WHERE t.job_id = a.job_id AND t.tonnage IS NOT NULL AND t.tonnage > 0)
+  `).all();
+  for (const r of ticketRows) {
+    const tons = Number(r.net_lb) / 2000;
+    if (r.yards) {
+      if (r.material_id) add(`${r.material_id}:${r.yards}`, tons);
+      add(`:${r.yards}`, tons);
+    }
+  }
+  const out = {};
+  for (const [k, v] of sums.entries()) out[k] = Math.round((v.sum / v.n) * 10) / 10;
+  return out;
+}
+
 export function driverRoute(driverId, date) {
   const today = companyToday();
   const day = date ? assertDate(date, "Date") : today;
@@ -2354,10 +2460,17 @@ export function driverRoute(driverId, date) {
       openDefects: listDefects("open").filter((defect) => pretrip.trucks.some((truck) => truck.truckId === defect.truckId)),
     };
   }
+  const st = appSettings();
   return {
     today,
     date: day,
-    settings: { requirePhotos: requirePhotos() },
+    settings: {
+      requirePhotos: st.requirePhotos,
+      drivingCostPerHour: st.drivingCostPerHour,
+      avgRoadMph: st.avgRoadMph,
+      routeStart: st.routeStart,
+    },
+    tonnageAverages: tonnageAverages(),
     materials: listMaterials(),
     company: companyInfo(),
     yards: listYards().filter((y) => y.active).map(driverYard),
@@ -2398,6 +2511,9 @@ export function driverRoute(driverId, date) {
       address: facility.address,
       lat: facility.lat,
       lng: facility.lng,
+      defaultRatePerTon: facility.defaultRatePerTon,
+      defaultMinFee: facility.defaultMinFee,
+      materialRates: facility.materialRates,
     })),
     customers: listCustomers().map((customer) => ({
       id: customer.id,

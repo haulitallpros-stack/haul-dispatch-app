@@ -768,3 +768,35 @@ ensureColumn("users", "linked_driver_id", "TEXT");
 ensureColumn("sessions", "view", "TEXT NOT NULL DEFAULT ''");
 // Link the owner (one driver named "Harrison Anderson") once; see access.js.
 migrateOwnerDualAccess();
+
+// Dump facility pricing: default $/ton + min fee, plus optional per-material overrides or "not accepted". Additive only.
+ensureColumn("facilities", "default_rate_per_ton", "REAL");
+ensureColumn("facilities", "default_min_fee", "REAL");
+db.exec(`CREATE TABLE IF NOT EXISTS facility_material_rates (
+  facility_id TEXT NOT NULL,
+  material_id TEXT NOT NULL,
+  rate_per_ton REAL,
+  min_fee REAL,
+  not_accepted INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (facility_id, material_id),
+  FOREIGN KEY (facility_id) REFERENCES facilities(id) ON DELETE CASCADE,
+  FOREIGN KEY (material_id) REFERENCES materials(id) ON DELETE CASCADE
+)`);
+// Sample pricing ONLY when sample facilities exist (dev/demo/test databases). Live databases stay blank until entered.
+if (
+  !db.prepare("SELECT value FROM settings WHERE key = 'sample_dump_pricing_seeded'").get() &&
+  db.prepare("SELECT 1 FROM facilities WHERE sample = 1 LIMIT 1").get()
+) {
+  const stamp = new Date().toISOString();
+  db.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES ('driving_cost_per_hour', '120')").run();
+  db.prepare("UPDATE facilities SET default_rate_per_ton = 58, default_min_fee = 25 WHERE id = 'fac-east' AND sample = 1 AND default_rate_per_ton IS NULL").run();
+  db.prepare("UPDATE facilities SET default_rate_per_ton = 82, default_min_fee = 40 WHERE id = 'fac-north' AND sample = 1 AND default_rate_per_ton IS NULL").run();
+  const wood = db.prepare("SELECT id FROM materials WHERE lower(name) = 'clean wood'").get();
+  if (wood) {
+    db.prepare("INSERT OR IGNORE INTO facility_material_rates (facility_id, material_id, rate_per_ton, min_fee, not_accepted, updated_at) VALUES ('fac-east', ?, 38, 20, 0, ?)").run(wood.id, stamp);
+    db.prepare("INSERT OR IGNORE INTO facility_material_rates (facility_id, material_id, rate_per_ton, min_fee, not_accepted, updated_at) VALUES ('fac-north', ?, NULL, NULL, 1, ?)").run(wood.id, stamp);
+  }
+  db.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES ('sample_dump_pricing_seeded', '1')").run();
+}
+

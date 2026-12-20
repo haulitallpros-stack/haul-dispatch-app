@@ -6,6 +6,7 @@ import { Drawer, Field } from "../components/Shell.jsx";
 import { Gallery, Uploader } from "../components/Gallery.jsx";
 import NetWeightField from "../components/NetWeight.jsx";
 import { netLbFromEntry } from "../tons.js";
+import { fmtRate } from "../dumpSuggest.js";
 
 export default function Facilities({ focusTripId = "", onFocusDone }) {
   const { data, reload, notify } = useYard();
@@ -30,6 +31,7 @@ export default function Facilities({ focusTripId = "", onFocusDone }) {
             <div>{f.address}</div>
             <div className="muted">{f.hours}</div>
             <div>{f.materials}</div>
+            <FacilityPriceSummary facility={f} materials={data.materials || []} />
             <div className="muted">{f.notes}</div>
             <button className="btn tiny" type="button" onClick={() => setEditing(f)}>Edit</button>
           </article>
@@ -52,15 +54,73 @@ export default function Facilities({ focusTripId = "", onFocusDone }) {
   );
 }
 
+function FacilityPriceSummary({ facility, materials }) {
+  const matById = new Map(materials.map((m) => [m.id, m.name]));
+  const overrides = Object.entries(facility.materialRates || {}).filter(([id, r]) => matById.has(id) && (r.notAccepted || r.ratePerTon != null || r.minFee != null));
+  if (facility.defaultRatePerTon == null && !overrides.length) return <div className="muted fac-price-line">No dump rate entered yet</div>;
+  return (
+    <div className="fac-price-summary">
+      {facility.defaultRatePerTon != null ? (
+        <span className="chip fac-rate-chip">
+          Default: {fmtRate(facility.defaultRatePerTon)}/ton{facility.defaultMinFee ? ` · ${fmtRate(facility.defaultMinFee)} min` : ""}
+        </span>
+      ) : null}
+      {overrides.map(([id, r]) => (
+        <span key={id} className={`chip ${r.notAccepted ? "fac-no-chip" : "fac-mat-chip"}`}>
+          {matById.get(id)}: {r.notAccepted ? "Not accepted" : `${r.ratePerTon != null ? `${fmtRate(r.ratePerTon)}/ton` : "Default rate"}${r.minFee ? ` · ${fmtRate(r.minFee)} min` : ""}`}
+        </span>
+      ))}
+    </div>
+  );
+}
+
 function FacilityForm({ facility, onClose }) {
-  const { reload, notify } = useYard();
-  const [form, setForm] = useState(facility || { name: "", address: "", phone: "", hours: "", materials: "", notes: "", active: true });
+  const { data, reload, notify } = useYard();
+  const activeMaterials = (data?.materials || []).filter((m) => !m.hidden);
+  const [form, setForm] = useState(() => ({
+    name: facility?.name || "",
+    address: facility?.address || "",
+    phone: facility?.phone || "",
+    hours: facility?.hours || "",
+    materials: facility?.materials || "",
+    notes: facility?.notes || "",
+    active: facility ? facility.active : true,
+    defaultRatePerTon: facility?.defaultRatePerTon != null ? String(facility.defaultRatePerTon) : "",
+    defaultMinFee: facility?.defaultMinFee != null ? String(facility.defaultMinFee) : "",
+  }));
+  const [matRates, setMatRates] = useState(() => {
+    const out = {};
+    for (const m of activeMaterials) {
+      const existing = facility?.materialRates?.[m.id];
+      out[m.id] = {
+        ratePerTon: existing?.ratePerTon != null ? String(existing.ratePerTon) : "",
+        minFee: existing?.minFee != null ? String(existing.minFee) : "",
+        notAccepted: !!existing?.notAccepted,
+      };
+    }
+    return out;
+  });
   const set = (key) => (e) => setForm((f) => ({ ...f, [key]: e.target.value }));
+  const setMat = (id, patch) => setMatRates((cur) => ({ ...cur, [id]: { ...(cur[id] || { ratePerTon: "", minFee: "", notAccepted: false }), ...patch } }));
   async function save(e) {
     e.preventDefault();
     try {
-      if (facility) await api(`/api/facilities/${facility.id}`, { method: "PATCH", body: form });
-      else await api("/api/facilities", { method: "POST", body: form });
+      const materialRates = {};
+      for (const [id, r] of Object.entries(matRates)) {
+        materialRates[id] = {
+          notAccepted: !!r.notAccepted,
+          ratePerTon: r.notAccepted || r.ratePerTon.trim() === "" ? null : Number(r.ratePerTon),
+          minFee: r.notAccepted || r.minFee.trim() === "" ? null : Number(r.minFee),
+        };
+      }
+      const body = {
+        ...form,
+        defaultRatePerTon: form.defaultRatePerTon.trim() === "" ? null : Number(form.defaultRatePerTon),
+        defaultMinFee: form.defaultMinFee.trim() === "" ? null : Number(form.defaultMinFee),
+        materialRates,
+      };
+      if (facility) await api(`/api/facilities/${facility.id}`, { method: "PATCH", body });
+      else await api("/api/facilities", { method: "POST", body });
       notify("Facility saved");
       reload();
       onClose();
@@ -70,6 +130,37 @@ function FacilityForm({ facility, onClose }) {
     <Drawer title={facility ? facility.name : "New facility"} onClose={onClose}>
       <form onSubmit={save}>
         {["name", "address", "phone", "hours", "materials"].map((key) => <Field key={key} label={key}><input value={form[key] || ""} onChange={set(key)} required={key === "name" || key === "address"} /></Field>)}
+        <div className="fac-pricing-box">
+          <h3>Dump pricing (for driver suggestions)</h3>
+          <p className="muted">Enter your gate rate per ton. Leave a material blank to use this facility's default rate, or check "Not accepted" so it won't be suggested for that material.</p>
+          <div className="two-col">
+            <Field label="Default rate ($/ton)">
+              <input type="number" step="any" min="0" inputMode="decimal" placeholder="e.g. 58" value={form.defaultRatePerTon} onChange={set("defaultRatePerTon")} />
+            </Field>
+            <Field label="Default min fee ($)">
+              <input type="number" step="any" min="0" inputMode="decimal" placeholder="0" value={form.defaultMinFee} onChange={set("defaultMinFee")} />
+            </Field>
+          </div>
+          {activeMaterials.length ? (
+            <div className="fac-mat-rates" role="group" aria-label="Per-material dump rates">
+              <div className="fac-mat-head"><span>Material</span><span>$/ton</span><span>Min ($)</span><span>Status</span></div>
+              {activeMaterials.map((m) => {
+                const r = matRates[m.id] || { ratePerTon: "", minFee: "", notAccepted: false };
+                return (
+                  <div key={m.id} className={`fac-mat-row${r.notAccepted ? " is-blocked" : ""}`}>
+                    <strong>{m.name}</strong>
+                    <input type="number" step="any" min="0" inputMode="decimal" placeholder="Default" aria-label={`${m.name} rate per ton`} disabled={r.notAccepted} value={r.ratePerTon} onChange={(e) => setMat(m.id, { ratePerTon: e.target.value })} />
+                    <input type="number" step="any" min="0" inputMode="decimal" placeholder="Default" aria-label={`${m.name} minimum fee`} disabled={r.notAccepted} value={r.minFee} onChange={(e) => setMat(m.id, { minFee: e.target.value })} />
+                    <label className="fac-na-toggle">
+                      <input type="checkbox" checked={r.notAccepted} onChange={(e) => setMat(m.id, { notAccepted: e.target.checked })} />
+                      <span>Not accepted</span>
+                    </label>
+                  </div>
+                );
+              })}
+            </div>
+          ) : null}
+        </div>
         <Field label="Notes"><textarea value={form.notes || ""} onChange={set("notes")} /></Field>
         <button className="btn" type="submit">Save</button>
       </form>

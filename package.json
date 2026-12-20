@@ -2,7 +2,7 @@
   "name": "haul-it-all-pros",
   "version": "1.0.0",
   "private": true,
-  "description": "Daily dispatch for Haul It All Pros — roll-off dumpsters and junk hauls.",
+  "description": "Daily dispatch for Haul It All Pros \u2014 roll-off dumpsters and junk hauls.",
   "type": "module",
   "engines": {
     "node": ">=22.5.0"
@@ -11,7 +11,7 @@
     "dev": "node scripts/dev.mjs",
     "build": "vite build",
     "start": "node server/start.js",
-    "test": "node scripts/selfcheck.mjs && node scripts/features-check.mjs && node scripts/canfix-check.mjs && node scripts/materials-check.mjs && node scripts/dual-access-check.mjs"
+    "test": "node scripts/selfcheck.mjs && node scripts/features-check.mjs && node scripts/canfix-check.mjs && node scripts/materials-check.mjs && node scripts/dual-access-check.mjs && node scripts/dump-suggest-check.mjs"
   },
   "dependencies": {
     "express": "^4.21.2",

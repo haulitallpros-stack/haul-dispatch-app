@@ -6,15 +6,20 @@ export default function Settings() {
   const [error, setError] = useState("");
   const [note, setNote] = useState("");
   const [start, setStart] = useState({ label: "", lat: "", lng: "" });
+  const [driveCost, setDriveCost] = useState({ hourly: "", mph: "" });
+  function syncForm(st) {
+    setSettings(st);
+    setStart({ label: st.routeStart.label, lat: st.routeStart.lat, lng: st.routeStart.lng });
+    setDriveCost({ hourly: st.drivingCostPerHour != null ? String(st.drivingCostPerHour) : "", mph: st.avgRoadMph != null ? String(st.avgRoadMph) : "35" });
+  }
   useEffect(() => {
-    api("/api/settings").then((d) => { setSettings(d.settings); setStart({ label: d.settings.routeStart.label, lat: d.settings.routeStart.lat, lng: d.settings.routeStart.lng }); }).catch((e) => setError(e.message));
+    api("/api/settings").then((d) => syncForm(d.settings)).catch((e) => setError(e.message));
   }, []);
   async function save(body, msg) {
     setError("");
     try {
       const d = await api("/api/settings", { method: "PATCH", body });
-      setSettings(d.settings);
-      setStart({ label: d.settings.routeStart.label, lat: d.settings.routeStart.lat, lng: d.settings.routeStart.lng });
+      syncForm(d.settings);
       setNote(msg);
     } catch (e) { setError(e.message); }
   }
@@ -37,6 +42,18 @@ export default function Settings() {
         </label>
       </section>
       <MaterialsList onError={setError} onNote={setNote} />
+      <section className="report-card dump-cost-settings" aria-label="Dump suggestion cost">
+        <h2>Driving cost per hour</h2>
+        <p className="muted">Used on the driver screen when no dump is pre-selected, to see if driving farther to a cheaper facility beats paying more per ton nearby. Leave blank to suggest the closest dump by drive time only.</p>
+        <form className="log-form" onSubmit={(e) => { e.preventDefault(); save({ drivingCostPerHour: driveCost.hourly.trim() === "" ? null : Number(driveCost.hourly), avgRoadMph: driveCost.mph.trim() === "" ? null : Number(driveCost.mph) }, driveCost.hourly.trim() === "" ? "Driving cost cleared. Drivers will see the closest dump by drive time." : `Driving cost saved ($${driveCost.hourly.trim()}/hr).`); }}>
+          <label className="field">Driving cost ($/hr)<input type="number" step="any" min="1" inputMode="decimal" placeholder="e.g. 120" value={driveCost.hourly} onChange={(e) => setDriveCost((c) => ({ ...c, hourly: e.target.value }))} /></label>
+          <label className="field">Average road speed (mph)<input type="number" step="any" min="5" max="80" inputMode="decimal" placeholder="35" value={driveCost.mph} onChange={(e) => setDriveCost((c) => ({ ...c, mph: e.target.value }))} /><small>Default 35 mph</small></label>
+          <div className="row-actions">
+            <button className="btn" type="submit">Save driving cost</button>
+            {settings?.drivingCostPerHour != null ? <button className="btn secondary" type="button" onClick={() => save({ drivingCostPerHour: null }, "Driving cost cleared.")}>Clear $/hr</button> : null}
+          </div>
+        </form>
+      </section>
       <DualAccess onError={setError} onNote={setNote} />
       <section className="report-card">
         <h2>Route start for suggested stop order</h2>

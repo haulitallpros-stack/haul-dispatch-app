@@ -17,12 +17,29 @@ export function requirePhotos() {
   const v = setting("require_photos");
   return v == null ? true : v === "1";
 }
+export function drivingCostPerHour() {
+  const raw = setting("driving_cost_per_hour");
+  if (raw == null || raw === "") return null;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+export function avgRoadMph() {
+  const raw = setting("avg_road_mph");
+  if (raw == null || raw === "") return 35;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 5 && n <= 80 ? n : 35;
+}
 export function appSettings() {
   const yard = setting("route_start");
   let start = null;
   try { start = yard ? JSON.parse(yard) : null; } catch { start = null; }
   if (!start) start = defaultStart();
-  return { requirePhotos: requirePhotos(), routeStart: start };
+  return {
+    requirePhotos: requirePhotos(),
+    routeStart: start,
+    drivingCostPerHour: drivingCostPerHour(),
+    avgRoadMph: avgRoadMph(),
+  };
 }
 function defaultStart() {
   const y = db.prepare("SELECT name, address, lat, lng FROM yards WHERE is_default = 1 LIMIT 1").get();
@@ -38,6 +55,24 @@ export function updateSettings(input = {}) {
       const lng = Number(s.lng);
       if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) throw httpError(400, "Enter valid start coordinates.");
       setSetting("route_start", JSON.stringify({ label: text(s.label, 200, { label: "Start" }) || "Route start", lat, lng, source: "custom" }));
+    }
+  }
+  if (input.drivingCostPerHour !== undefined) {
+    const raw = input.drivingCostPerHour;
+    if (raw === null || raw === "") db.prepare("DELETE FROM settings WHERE key = 'driving_cost_per_hour'").run();
+    else {
+      const n = Number(raw);
+      if (!Number.isFinite(n) || n <= 0 || n > 10000) throw httpError(400, "Enter a driving cost per hour greater than 0.");
+      setSetting("driving_cost_per_hour", Math.round(n * 100) / 100);
+    }
+  }
+  if (input.avgRoadMph !== undefined) {
+    const raw = input.avgRoadMph;
+    if (raw === null || raw === "") db.prepare("DELETE FROM settings WHERE key = 'avg_road_mph'").run();
+    else {
+      const n = Number(raw);
+      if (!Number.isFinite(n) || n < 5 || n > 80) throw httpError(400, "Enter an average road speed between 5 and 80 mph.");
+      setSetting("avg_road_mph", Math.round(n * 10) / 10);
     }
   }
   return appSettings();

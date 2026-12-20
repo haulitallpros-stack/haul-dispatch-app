@@ -18,6 +18,7 @@ import { tonsText } from "../tons.js";
 import NetWeightField from "../components/NetWeight.jsx";
 import { netFromOcr, netLbFromEntry, tonsFromLb } from "../tons.js";
 import { ISSUE_CHOICES, NEEDS_DUMP_SITE, TICKET_TYPES, doneMessage, jobWord, mainLabel, nextAfter, pickFocus, stepFor, ticketMissing } from "../driverFlow.js";
+import { WEIGHT_CHOICES, fmtDollars, fmtRate, suggestDump } from "../dumpSuggest.js";
 
 const newId = () => (crypto.randomUUID ? crypto.randomUUID() : `id-${Date.now()}-${Math.random().toString(16).slice(2)}`);
 // The day the driver picked stays picked across a refresh (sessionStorage), but a fresh app open starts on today.
@@ -67,6 +68,7 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
   const [ticketDraft, setTicketDraft] = useState(null); // { jobId, file, takenAt, fields, reading }
   const [flash, setFlash] = useState(null); // { jobId, title, text }
   const [cans, setCans] = useState({}); // jobId -> { full, empty, editing, facilityId }
+  const [estWeights, setEstWeights] = useState({}); // jobId -> chosen estimated tons (1..5)
   // Material picked per stop, kept on the phone so a reload or a lost signal doesn't lose the choice.
   const [materials, setMaterials] = useState(() => { try { return JSON.parse(localStorage.getItem("hiap-driver-materials") || "{}"); } catch { return {}; } });
   const setMaterial = (jobId, id) => setMaterials((cur) => {
@@ -270,7 +272,7 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
       const f = result.fields || {};
       const fields = result.ok && f.found ? {
         ticketNumber: f.ticketNumber || "",
-        facilityId: f.facilityId || "",
+        facilityId: f.facilityId || cans[jobId]?.facilityId || "",
         ...netFromOcr(f),
         ticketFee: f.ticketFee != null ? String(f.ticketFee) : "",
       } : {};
@@ -444,7 +446,7 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
     // Saved in pounds (tons × 2000), the same way every ticket is stored.
     const body = {
       kind: "weight_ticket", jobId: job.id, file: d.file, clientId, takenAt: d.takenAt,
-      ticketNumber: f.ticketNumber || "", facilityId: f.facilityId || job.facilityId || null,
+      ticketNumber: f.ticketNumber || "", facilityId: f.facilityId || cans[job.id]?.facilityId || job.facilityId || null,
       netLb, ticketFee: f.ticketFee || "",
       ...(MATERIAL_TYPES.has(job.jobType) && ticketMaterial ? { materialId: ticketMaterial } : {}),
     };
@@ -565,12 +567,15 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
           ticketJob && ticketJob.id === focus.id ? (
             <TicketCard job={focus} flash={flash?.jobId === focus.id ? flash : null} draft={ticketDraft?.jobId === focus.id ? ticketDraft : null}
               setDraft={setTicketDraft} facilities={data.facilities || []} error={jobErrors[focus.id]} busy={busy}
-              materials={data.materials || []} material={materialFor(focus)} onMaterial={(id) => setMaterial(focus.id, id)} />
+              materials={data.materials || []} material={materialFor(focus)} onMaterial={(id) => setMaterial(focus.id, id)}
+              data={data} chosenFacilityId={canState(focus).facilityId} onPickFacility={(fid) => setCan(focus, { facilityId: fid })}
+              estTons={estWeights[focus.id] ?? null} onEstTons={(t) => setEstWeights((w) => ({ ...w, [focus.id]: t }))} />
           ) : (
             <NextStop
               job={focus} index={stopNo(focus)} total={jobs.length} tz={tz} data={data}
               onFixCan={() => setFixing(focus)} material={materialFor(focus)} onMaterial={(id) => setMaterial(focus.id, id)} requirePhotos={requirePhotos} cleared={clearedFor(focus)} step={stepFor(focus, { proof: proofs[focus.id], requirePhotos })} proof={proofs[focus.id]}
               cans={canState(focus)} setCan={(change) => setCan(focus, change)}
+              estTons={estWeights[focus.id] ?? null} onEstTons={(t) => setEstWeights((w) => ({ ...w, [focus.id]: t }))}
               onNavigate={() => startDriving(focus)} onRetake={() => openCamera({ kind: "proof", jobId: focus.id })}
               error={jobErrors[focus.id]}
             />
@@ -712,7 +717,7 @@ function pruneEmpty(obj = {}) {
 }
 
 // ----- Next stop: one big card -----
-function NextStop({ job, index, total, tz, data, cleared, step, proof, cans, setCan, onNavigate, onRetake, error, requirePhotos = true, onFixCan, material, onMaterial }) {
+function NextStop({ job, index, total, tz, data, cleared, step, proof, cans, setCan, estTons, onEstTons, onNavigate, onRetake, error, requirePhotos = true, onFixCan, material, onMaterial }) {
   const swap = job.jobType === "swap";
   const confirmRef = useRef(null);
   // Once the proof photo is in, bring the can check up above the big button.
@@ -751,6 +756,12 @@ function NextStop({ job, index, total, tz, data, cleared, step, proof, cans, set
       {job.notes ? <p className="next-notes"><span className="k">Office notes</span>{job.notes}</p> : null}
       <div className="next-nav"><NavigateButton address={job.address} lat={job.lat} lng={job.lng} className="nav-big" onGo={onNavigate} /></div>
       {facility && TICKET_TYPES.has(job.jobType) ? <p className="muted next-dump">Dump at <strong>{facility.name}</strong>{returnYard ? <> · back to <strong>{returnYard.name}</strong></> : null}</p> : null}
+      {!job.facilityId && TICKET_TYPES.has(job.jobType) ? (
+        <DumpSuggestCard
+          job={job} data={data} material={material} estTons={estTons} onEstTons={onEstTons}
+          selectedFacilityId={cans.facilityId} onSelect={(fid) => setCan({ facilityId: fid })}
+        />
+      ) : null}
 
       {!cleared ? <p className="error" role="alert">Pre-trip status for {job.truckName || "this truck"}: {pretripLabel(truckStatus)}. You can't start or finish this stop yet.</p> : null}
 
@@ -807,6 +818,103 @@ function NextStop({ job, index, total, tz, data, cleared, step, proof, cans, set
       ) : null}
       {error ? <p className="error job-error" role="alert">{error}</p> : null}
     </article>
+  );
+}
+
+// Suggested dump facility when dispatch did not pre-select one. Works 100% offline from the loaded route payload.
+function DumpSuggestCard({ job, data, material = "", estTons = null, onEstTons, selectedFacilityId = "", onSelect }) {
+  const [compareOpen, setCompareOpen] = useState(false);
+  const suggestion = suggestDump({
+    job,
+    jobs: data.jobs || [],
+    facilities: data.facilities || [],
+    yards: data.yards || [],
+    settings: data.settings || {},
+    materialId: material,
+    estTons,
+    tonnageAverages: data.tonnageAverages || {},
+  });
+  if (!suggestion) return null;
+  const { mode, best, options, savingsText, fallbackNote, legLabel } = suggestion;
+  const matName = (data.materials || []).find((m) => m.id === (material || job.materialId))?.name || "";
+  const isChosen = selectedFacilityId === best.facility.id;
+  return (
+    <section className="dump-suggest" aria-label="Suggested dump">
+      <div className="dump-suggest-head">
+        <span className="dump-suggest-kicker">{mode === "cost" ? "Suggested dump (cheapest)" : "Suggested dump (closest)"}</span>
+        {matName ? <span className="chip">{matName}</span> : null}
+      </div>
+      {mode === "cost" ? (
+        <div className="dump-weight-row" role="group" aria-label="Estimated load weight">
+          <span className="dump-weight-label">Est. weight ({suggestion.estTons}t):</span>
+          <div className="dump-weight-pills">
+            {WEIGHT_CHOICES.map((w) => {
+              const active = Math.abs(suggestion.estTons - w) < 0.01;
+              return (
+                <button key={w} type="button" className={active ? "weight-pill on" : "weight-pill"} aria-pressed={active} onClick={() => onEstTons?.(w)}>
+                  {w}t
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
+      <div className="dump-best">
+        <strong className="dump-best-name">{best.facility.name}</strong>
+        <div className="muted dump-best-addr">{best.facility.address}</div>
+        {mode === "cost" ? (
+          <div className="dump-cost-line">
+            <strong>Est. {fmtDollars(best.totalCost)} total</strong>{" "}
+            <span>({fmtDollars(best.dumpFee)} dump @ {fmtRate(best.ratePerTon)}/t + {fmtDollars(best.driveCost)} drive · {best.roundedMinutes} min {legLabel})</span>
+          </div>
+        ) : (
+          <div className="dump-cost-line">
+            <strong>~{best.roundedMinutes} min {legLabel}</strong> ({best.roadMiles} mi)
+          </div>
+        )}
+        {savingsText ? <p className="dump-savings">{savingsText}</p> : null}
+        {fallbackNote ? <p className="muted dump-fallback-note">{fallbackNote}</p> : null}
+      </div>
+      <div className="dump-suggest-actions">
+        <button type="button" className={isChosen ? "btn tiny green" : "btn tiny"} onClick={() => onSelect?.(best.facility.id)}>
+          {isChosen ? "Selected ✓" : "Use this dump"}
+        </button>
+        <a className="btn secondary tiny" href={navUrl("apple", { address: best.facility.address, lat: best.facility.lat, lng: best.facility.lng })} target="_blank" rel="noreferrer">
+          Navigate to dump
+        </a>
+      </div>
+      {options.length > 1 ? (
+        <div className="dump-compare">
+          <button type="button" className="dump-compare-toggle" aria-expanded={compareOpen} onClick={() => setCompareOpen((o) => !o)}>
+            {compareOpen ? "Hide comparison" : `Compare all facilities (${options.length})`}
+          </button>
+          {compareOpen ? (
+            <ul className="dump-compare-list">
+              {options.map((opt, idx) => {
+                const picked = selectedFacilityId === opt.facility.id;
+                return (
+                  <li key={opt.facility.id} className={idx === 0 ? "is-best" : ""}>
+                    <div className="dump-compare-info">
+                      <strong>{opt.facility.name}</strong>
+                      {opt.priced ? (
+                        <span className="muted">
+                          Est. {fmtDollars(opt.totalCost)} · {fmtDollars(opt.dumpFee)} dump ({fmtRate(opt.ratePerTon)}/t) + {fmtDollars(opt.driveCost)} drive ({opt.roundedMinutes} min)
+                        </span>
+                      ) : (
+                        <span className="muted">~{opt.roundedMinutes} min ({opt.roadMiles} mi) · rate not set</span>
+                      )}
+                    </div>
+                    <button type="button" className={picked ? "btn tiny green" : "btn secondary tiny"} onClick={() => onSelect?.(opt.facility.id)}>
+                      {picked ? "Selected ✓" : "Pick"}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          ) : null}
+        </div>
+      ) : null}
+    </section>
   );
 }
 
@@ -888,10 +996,11 @@ function ActionBar({ requirePhotos = true, job, mode, cleared, cans, busy, error
 }
 
 // ----- dump ticket: last step of swaps and pickups -----
-function TicketCard({ job, flash, draft, setDraft, facilities, error, busy, materials = [], material = "", onMaterial }) {
+function TicketCard({ job, flash, draft, setDraft, facilities, error, busy, materials = [], material = "", onMaterial, data, chosenFacilityId = "", onPickFacility, estTons = null, onEstTons }) {
   const f = draft?.fields || {};
   const set = (key) => (e) => setDraft((d) => ({ ...d, fields: { ...(d?.fields || {}), [key]: e.target.value } }));
-  const facilityId = f.facilityId ?? job.facilityId ?? "";
+  const facilityId = f.facilityId ?? chosenFacilityId ?? job.facilityId ?? "";
+  const suggestion = !job.facilityId ? suggestDump({ job, jobs: data?.jobs || [], facilities, yards: data?.yards || [], settings: data?.settings || {}, materialId: material, estTons, tonnageAverages: data?.tonnageAverages || {} }) : null;
   return (
     <article className="next-stop ticket-card" aria-label="Dump ticket" data-q={job.customerName}>
       {flash ? (
@@ -901,17 +1010,45 @@ function TicketCard({ job, flash, draft, setDraft, facilities, error, busy, mate
       <h2 className="next-name">{job.customerName}</h2>
       <SiteTag job={job} className="next-site" />
       {!draft ? (
-        <p className="muted">Snap the scale ticket. The app reads the tons; you check them and save. No ticket yet? Tap <strong>Add later</strong>; the stop shows "ticket missing" until it's added.</p>
+        <>
+          <p className="muted">Snap the scale ticket. The app reads the tons; you check them and save. No ticket yet? Tap <strong>Add later</strong>; the stop shows "ticket missing" until it's added.</p>
+          {!job.facilityId && data ? (
+            <DumpSuggestCard
+              job={job} data={data} material={material} estTons={estTons} onEstTons={onEstTons}
+              selectedFacilityId={chosenFacilityId} onSelect={(fid) => onPickFacility?.(fid)}
+            />
+          ) : null}
+        </>
       ) : (
         <div className="ticket-form">
           <img className="ticket-thumb" src={draft.file} alt="Ticket photo" />
           {draft.reading ? <p className="muted">{draft.reading}</p> : null}
           <NetWeightField big id="driver-net" value={f.netValue ?? ""} unit={f.netUnit || "ton"}
             onChange={({ value, unit }) => setDraft((d) => ({ ...d, fields: { ...(d?.fields || {}), netValue: value, netUnit: unit } }))} />
+          {suggestion && !facilityId ? (
+            <div className="ticket-suggest-bar" role="region" aria-label="Suggested dump">
+              <div>
+                <strong>Suggested: {suggestion.best.facility.name}</strong>
+                <div className="muted">
+                  {suggestion.mode === "cost"
+                    ? `Est. ${fmtDollars(suggestion.best.totalCost)} total (${fmtDollars(suggestion.best.dumpFee)} dump + ${fmtDollars(suggestion.best.driveCost)} drive · ${suggestion.best.roundedMinutes} min)`
+                    : `Closest · ~${suggestion.best.roundedMinutes} min ${suggestion.legLabel}`}
+                </div>
+              </div>
+              <button type="button" className="btn tiny" onClick={() => {
+                setDraft((d) => ({ ...d, fields: { ...(d?.fields || {}), facilityId: suggestion.best.facility.id } }));
+                onPickFacility?.(suggestion.best.facility.id);
+              }}>Use this dump</button>
+            </div>
+          ) : null}
           <label className="field"><span>Dump site</span>
             <select value={facilityId} onChange={set("facilityId")}>
               <option value="">Pick the dump site</option>
-              {facilities.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
+              {facilities.map((x) => {
+                const isBest = suggestion?.best?.facility?.id === x.id;
+                const tag = isBest ? (suggestion.mode === "cost" ? ` (Suggested · ~${fmtDollars(suggestion.best.totalCost)})` : " (Closest)") : "";
+                return <option key={x.id} value={x.id}>{x.name}{tag}</option>;
+              })}
             </select>
           </label>
           {MATERIAL_TYPES.has(job.jobType) ? <MaterialPick materials={materials} value={material} saved={job.materialId} onChange={onMaterial} /> : null}
