@@ -18,6 +18,7 @@ import { correctCan } from "./canfix.js";
 import * as access from "./access.js";
 import * as routing from "./routing.js";
 import * as leed from "./leed.js";
+import * as calendar from "./calendar.js";
 import * as materials from "./materials.js";
 import fs from "node:fs";
 import { validateArchive, PENDING_RESTORE } from "./restore.js";
@@ -614,6 +615,26 @@ app.get("/api/reports/export.csv", requireAdmin, (req, res, next) => {
     res.setHeader("Cache-Control", "no-store");
     res.send(`\ufeff${body}\r\n`);
   } catch (err) { next(err); }
+});
+
+// Dispatch calendar: jobs, pending booking requests, office meetings/notes, LEED cert expirations (office only).
+app.get("/api/calendar", requireAdmin, (req, res) => {
+  res.json(calendar.calendarRange(req.query || {}));
+});
+app.post("/api/calendar/items", requireAdmin, (req, res) => {
+  const item = calendar.createCalendarItem(req.body || {}, req.user);
+  store.changed();
+  res.status(201).json({ item });
+});
+app.patch("/api/calendar/items/:id", requireAdmin, (req, res) => {
+  const item = calendar.updateCalendarItem(req.params.id, req.body || {});
+  store.changed();
+  res.json({ item });
+});
+app.delete("/api/calendar/items/:id", requireAdmin, (req, res) => {
+  const out = calendar.deleteCalendarItem(req.params.id);
+  store.changed();
+  res.json(out);
 });
 
 // LEED Construction & Demolition Waste Management report, CSV, and GC-ready PDF (office only).

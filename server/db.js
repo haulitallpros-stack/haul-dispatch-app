@@ -835,3 +835,40 @@ if (
 }
 
 
+// Dispatch calendar: office notes and meetings. Additive only (new table, nothing existing is touched).
+db.exec(`CREATE TABLE IF NOT EXISTS calendar_items (
+  id TEXT PRIMARY KEY,
+  item_type TEXT NOT NULL CHECK(item_type IN ('meeting','note')),
+  title TEXT NOT NULL,
+  item_date TEXT NOT NULL,
+  start_time TEXT NOT NULL DEFAULT '',
+  end_time TEXT NOT NULL DEFAULT '',
+  location TEXT NOT NULL DEFAULT '',
+  notes TEXT NOT NULL DEFAULT '',
+  customer_id TEXT,
+  created_by TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+)`);
+db.exec("CREATE INDEX IF NOT EXISTS idx_calendar_items_date ON calendar_items(item_date)");
+
+// Sample calendar notes/meetings ONLY when sample data exists (dev/demo/test). Live databases stay empty.
+if (
+  !db.prepare("SELECT value FROM settings WHERE key = 'sample_calendar_seeded'").get() &&
+  db.prepare("SELECT 1 FROM facilities WHERE sample = 1 LIMIT 1").get()
+) {
+  const stamp = new Date().toISOString();
+  const today = new Intl.DateTimeFormat("en-CA", { timeZone: COMPANY.tz, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
+  const shift = (days) => {
+    const [y, m, d] = today.split("-").map(Number);
+    return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10);
+  };
+  const cust = db.prepare("SELECT id FROM customers WHERE sample = 1 AND lower(name) LIKE '%capitol%' LIMIT 1").get()
+    || db.prepare("SELECT id FROM customers WHERE sample = 1 ORDER BY name LIMIT 1").get();
+  const ins = db.prepare(`INSERT OR IGNORE INTO calendar_items (id, item_type, title, item_date, start_time, end_time, location, notes, customer_id, created_by, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Sample', ?, ?)`);
+  ins.run("cal-sample-walk", "meeting", "Site walkthrough", shift(1), "09:30", "10:30", "Sample job site", "Walk the site with the GC before the first drop.", cust?.id || null, stamp, stamp);
+  ins.run("cal-sample-permit", "note", "Permit pickup reminder", shift(0), "", "", "", "Pick up the street permit before the morning drops.", null, stamp, stamp);
+  ins.run("cal-sample-dispatch", "meeting", "Weekly dispatch check-in", shift(3), "15:00", "15:30", "Office", "Review next week's schedule with the drivers.", null, stamp, stamp);
+  db.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES ('sample_calendar_seeded', '1')").run();
+}

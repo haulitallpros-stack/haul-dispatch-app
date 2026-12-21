@@ -20,6 +20,7 @@ import DvirPrint from "./pages/DvirPrint.jsx";
 import BookingRequest from "./pages/BookingRequest.jsx";
 import Requests from "./pages/Requests.jsx";
 import TruckLog from "./pages/TruckLog.jsx";
+import Calendar from "./pages/Calendar.jsx";
 import JobDrawer from "./components/JobDrawer.jsx";
 import Shell from "./components/Shell.jsx";
 import { useYard } from "./yard.jsx";
@@ -82,6 +83,7 @@ export default function App() {
     : path.startsWith("/settings") ? <Settings />
     : path.startsWith("/requests") ? <Requests onDraftJob={(draft) => setBookingDraft(draft)} />
     : path.startsWith("/truck-log") ? <TruckLog />
+    : path.startsWith("/calendar") ? <Calendar navigate={navigate} onOpenJob={({ jobId }) => { setFocus({ jobId }); navigate("/jobs"); }} />
     : path.startsWith("/customers") ? <Customers focusCustomerId={focus?.customerId || ""} onFocusDone={() => setFocus(null)} onOpenJob={({ jobId }) => { setFocus({ jobId }); navigate("/jobs"); }} />
     : <Dispatch navigate={navigate} onOpenJob={({ jobId }) => { setFocus({ jobId }); navigate("/jobs"); }} onOpenTrip={(tripId) => { setFocus({ tripId }); navigate("/facilities"); }} />;
   return (

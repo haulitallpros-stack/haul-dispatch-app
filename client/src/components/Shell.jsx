@@ -6,6 +6,7 @@ import { Bell, NotificationPanel, NotificationToast, useNotifications } from "./
 
 const LINKS = [
   ["/ ", "Dispatch"],
+  ["/calendar", "Calendar"],
   ["/jobs", "Jobs"],
   ["/dumpsters", "Dumpsters"],
   ["/map", "Map"],
