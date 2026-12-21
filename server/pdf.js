@@ -14,7 +14,7 @@ function clip(s, maxW, size, bold) {
   return s.length > n ? `${s.slice(0, Math.max(1, n - 3))}...` : s;
 }
 
-export function buildPdf({ title, subtitle, sections }) {
+export function buildPdf({ title, subtitle, summaryLines = [], sections, footerNote = "" }) {
   const pages = [];
   let ops = [];
   let y = 0;
@@ -34,6 +34,17 @@ export function buildPdf({ title, subtitle, sections }) {
     ops.push(`BT /${bold ? "F2" : "F1"} ${size} Tf ${xx.toFixed(1)} ${(y - size).toFixed(1)} Td (${ascii(text)}) Tj ET`);
   };
   newPage();
+  if (summaryLines.length) {
+    for (const s of summaryLines) {
+      need(16);
+      if (typeof s === "string") line(s, { size: 10 });
+      else line(s.text, { size: s.size || 10, bold: !!s.bold });
+      y -= 14;
+    }
+    y -= 6;
+    ops.push(`0.3 w ${M} ${y + 4} m ${W - M} ${y + 4} l S`);
+    y -= 8;
+  }
   for (const sec of sections) {
     need(50);
     y -= 8;
@@ -57,6 +68,17 @@ export function buildPdf({ title, subtitle, sections }) {
     if (!sec.rows.length) { line(sec.empty || "No data for this period.", { size: 9 }); y -= 14; }
     for (const r of sec.rows) row(r, false);
     if (sec.footer) row(sec.footer, true);
+  }
+  if (footerNote) {
+    need(36);
+    y -= 14;
+    ops.push(`0.3 w ${M} ${y + 4} m ${W - M} ${y + 4} l S`);
+    y -= 10;
+    for (const ln of String(footerNote).split("\n")) {
+      need(15);
+      line(ln, { size: 9 });
+      y -= 13;
+    }
   }
   pages.push(ops);
   pages.forEach((p, i) => p.push(`BT /F1 8 Tf ${W - M - 60} ${M - 14} Td (Page ${i + 1} of ${pages.length}) Tj ET`));

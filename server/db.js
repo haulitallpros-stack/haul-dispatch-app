@@ -800,3 +800,38 @@ if (
   db.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES ('sample_dump_pricing_seeded', '1')").run();
 }
 
+// LEED & C&D waste diversion tracking on facilities, per-material overrides, and customer job sites. Additive only.
+ensureColumn("facilities", "leed_certified", "INTEGER NOT NULL DEFAULT 0");
+ensureColumn("facilities", "facility_type", "TEXT NOT NULL DEFAULT ''");
+ensureColumn("facilities", "default_diversion_pct", "REAL");
+ensureColumn("facilities", "cert_number", "TEXT NOT NULL DEFAULT ''");
+ensureColumn("facilities", "cert_expires", "TEXT NOT NULL DEFAULT ''");
+ensureColumn("facilities", "cert_filename", "TEXT NOT NULL DEFAULT ''");
+ensureColumn("facilities", "cert_original_name", "TEXT NOT NULL DEFAULT ''");
+ensureColumn("facilities", "cert_mime", "TEXT NOT NULL DEFAULT ''");
+ensureColumn("facility_material_rates", "diversion_pct", "REAL");
+ensureColumn("customer_sites", "leed_project", "INTEGER NOT NULL DEFAULT 0");
+ensureColumn("customer_sites", "leed_project_name", "TEXT NOT NULL DEFAULT ''");
+ensureColumn("customer_sites", "leed_project_number", "TEXT NOT NULL DEFAULT ''");
+ensureColumn("customer_sites", "leed_target_pct", "REAL");
+
+// Sample LEED diversion data ONLY when sample facilities exist (dev/demo/test). Live databases stay blank.
+if (
+  !db.prepare("SELECT value FROM settings WHERE key = 'sample_leed_seeded'").get() &&
+  db.prepare("SELECT 1 FROM facilities WHERE sample = 1 LIMIT 1").get()
+) {
+  const stamp = new Date().toISOString();
+  db.prepare("UPDATE facilities SET facility_type = 'landfill', leed_certified = 0, default_diversion_pct = 0, cert_number = 'CO-LF-1042' WHERE id = 'fac-east' AND sample = 1 AND default_diversion_pct IS NULL").run();
+  db.prepare("UPDATE facilities SET facility_type = 'mrf', leed_certified = 1, default_diversion_pct = 75, cert_number = 'RCI-MRF-2088', cert_expires = '2027-12-31' WHERE id = 'fac-north' AND sample = 1 AND default_diversion_pct IS NULL").run();
+  const wood = db.prepare("SELECT id FROM materials WHERE lower(name) = 'clean wood'").get();
+  if (wood) {
+    db.prepare("UPDATE facility_material_rates SET diversion_pct = 100 WHERE facility_id = 'fac-east' AND material_id = ? AND diversion_pct IS NULL").run(wood.id);
+  }
+  const site = db.prepare("SELECT id FROM customer_sites WHERE lower(label) LIKE '%capitol%' OR lower(address) LIKE '%400 e 11th%' LIMIT 1").get();
+  if (site) {
+    db.prepare("UPDATE customer_sites SET leed_project = 1, leed_project_name = 'Capitol Hill LEED Remodel', leed_project_number = 'USGBC-10042819', leed_target_pct = 75, updated_at = ? WHERE id = ?").run(stamp, site.id);
+  }
+  db.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES ('sample_leed_seeded', '1')").run();
+}
+
+

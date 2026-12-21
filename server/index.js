@@ -17,6 +17,7 @@ import { buildPdf } from "./pdf.js";
 import { correctCan } from "./canfix.js";
 import * as access from "./access.js";
 import * as routing from "./routing.js";
+import * as leed from "./leed.js";
 import * as materials from "./materials.js";
 import fs from "node:fs";
 import { validateArchive, PENDING_RESTORE } from "./restore.js";
@@ -379,6 +380,18 @@ app.post("/api/facilities", requireAdmin, asyncRoute(async (req, res) => {
 app.patch("/api/facilities/:id", requireAdmin, asyncRoute(async (req, res) => {
   res.json({ facility: await store.updateFacility(req.params.id, req.body || {}) });
 }));
+app.post("/api/facilities/:id/certificate", requireAdmin, (req, res) => {
+  res.json({ facility: store.saveFacilityCertificate(req.params.id, req.body || {}) });
+});
+app.get("/api/facilities/:id/certificate", requireAdmin, (req, res) => {
+  const cert = store.getFacilityCertificate(req.params.id);
+  res.setHeader("Content-Type", cert.mime);
+  res.setHeader("Content-Disposition", `inline; filename="${cert.originalName.replace(/"/g, "")}"`);
+  res.sendFile(cert.filePath);
+});
+app.delete("/api/facilities/:id/certificate", requireAdmin, (req, res) => {
+  res.json({ facility: store.deleteFacilityCertificate(req.params.id) });
+});
 
 app.get("/api/yards", requireUser, (req, res) => res.json({ yards: store.listYards() }));
 app.post("/api/yards", requireAdmin, asyncRoute(async (req, res) => {
@@ -601,6 +614,23 @@ app.get("/api/reports/export.csv", requireAdmin, (req, res, next) => {
     res.setHeader("Cache-Control", "no-store");
     res.send(`\ufeff${body}\r\n`);
   } catch (err) { next(err); }
+});
+
+// LEED Construction & Demolition Waste Management report, CSV, and GC-ready PDF (office only).
+app.get("/api/reports/leed", requireAdmin, (req, res) => {
+  res.json({ report: leed.leedReport(req.query || {}) });
+});
+app.get("/api/reports/leed.csv", requireAdmin, (req, res) => {
+  const r = leed.leedReport(req.query || {});
+  res.setHeader("Content-Type", "text/csv; charset=utf-8");
+  res.setHeader("Content-Disposition", `attachment; filename="haul-leed-diversion-${r.period.fileKey}.csv"`);
+  res.send(leed.leedCsv(r));
+});
+app.get("/api/reports/leed.pdf", requireAdmin, (req, res) => {
+  const r = leed.leedReport(req.query || {});
+  res.setHeader("Content-Type", "application/pdf");
+  res.setHeader("Content-Disposition", `attachment; filename="haul-leed-diversion-${r.period.fileKey}.pdf"`);
+  res.send(leed.leedPdf(r));
 });
 
 app.get("/api/reports/export.pdf", requireAdmin, (req, res, next) => {

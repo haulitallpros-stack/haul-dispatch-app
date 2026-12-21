@@ -31,6 +31,7 @@ export default function Facilities({ focusTripId = "", onFocusDone }) {
             <div>{f.address}</div>
             <div className="muted">{f.hours}</div>
             <div>{f.materials}</div>
+            <FacilityLeedBadges facility={f} />
             <FacilityPriceSummary facility={f} materials={data.materials || []} />
             <div className="muted">{f.notes}</div>
             <button className="btn tiny" type="button" onClick={() => setEditing(f)}>Edit</button>
@@ -51,6 +52,27 @@ export default function Facilities({ focusTripId = "", onFocusDone }) {
       {logging ? <TripForm onClose={() => setLogging(false)} /> : null}
       {trip ? <TripDetail trip={trip} onClose={() => setTrip(null)} /> : null}
     </>
+  );
+}
+
+const FAC_TYPE_LABEL = { landfill: "Landfill", mrf: "Mixed C&D MRF", recycler: "Source-Separated Recycler" };
+
+function FacilityLeedBadges({ facility }) {
+  const hasAny = facility.leedCertified || facility.facilityType || facility.defaultDiversionPct != null || facility.certNumber || facility.hasCertificate;
+  if (!hasAny) return null;
+  const typeLabel = FAC_TYPE_LABEL[facility.facilityType] || "";
+  return (
+    <div className="fac-leed-badges">
+      {facility.leedCertified ? <span className="chip leed-chip">LEED{facility.defaultDiversionPct != null ? ` · ${facility.defaultDiversionPct}% diversion` : ""}</span> : null}
+      {!facility.leedCertified && (typeLabel || facility.defaultDiversionPct != null) ? (
+        <span className="chip fac-type-chip">
+          {typeLabel || "Diversion"}{facility.defaultDiversionPct != null ? ` · ${facility.defaultDiversionPct}%` : ""}
+        </span>
+      ) : null}
+      {facility.leedCertified && typeLabel ? <span className="chip fac-type-chip">{typeLabel}</span> : null}
+      {facility.certNumber ? <span className="chip fac-cert-chip">Cert #{facility.certNumber}</span> : null}
+      {facility.hasCertificate ? <a className="chip leed-cert-link" href={`/api/facilities/${facility.id}/certificate`} target="_blank" rel="noreferrer">Cert on file ↗</a> : null}
+    </div>
   );
 }
 
@@ -87,7 +109,13 @@ function FacilityForm({ facility, onClose }) {
     active: facility ? facility.active : true,
     defaultRatePerTon: facility?.defaultRatePerTon != null ? String(facility.defaultRatePerTon) : "",
     defaultMinFee: facility?.defaultMinFee != null ? String(facility.defaultMinFee) : "",
+    leedCertified: !!facility?.leedCertified,
+    facilityType: facility?.facilityType || "",
+    defaultDiversionPct: facility?.defaultDiversionPct != null ? String(facility.defaultDiversionPct) : "",
+    certNumber: facility?.certNumber || "",
+    certExpires: facility?.certExpires || "",
   }));
+  const [certState, setCertState] = useState({ has: !!facility?.hasCertificate, name: facility?.certName || "", busy: false });
   const [matRates, setMatRates] = useState(() => {
     const out = {};
     for (const m of activeMaterials) {
@@ -95,6 +123,7 @@ function FacilityForm({ facility, onClose }) {
       out[m.id] = {
         ratePerTon: existing?.ratePerTon != null ? String(existing.ratePerTon) : "",
         minFee: existing?.minFee != null ? String(existing.minFee) : "",
+        diversionPct: existing?.diversionPct != null ? String(existing.diversionPct) : "",
         notAccepted: !!existing?.notAccepted,
       };
     }
@@ -111,12 +140,14 @@ function FacilityForm({ facility, onClose }) {
           notAccepted: !!r.notAccepted,
           ratePerTon: r.notAccepted || r.ratePerTon.trim() === "" ? null : Number(r.ratePerTon),
           minFee: r.notAccepted || r.minFee.trim() === "" ? null : Number(r.minFee),
+          diversionPct: r.notAccepted || r.diversionPct.trim() === "" ? null : Number(r.diversionPct),
         };
       }
       const body = {
         ...form,
         defaultRatePerTon: form.defaultRatePerTon.trim() === "" ? null : Number(form.defaultRatePerTon),
         defaultMinFee: form.defaultMinFee.trim() === "" ? null : Number(form.defaultMinFee),
+        defaultDiversionPct: form.defaultDiversionPct.trim() === "" ? null : Number(form.defaultDiversionPct),
         materialRates,
       };
       if (facility) await api(`/api/facilities/${facility.id}`, { method: "PATCH", body });
@@ -125,6 +156,40 @@ function FacilityForm({ facility, onClose }) {
       reload();
       onClose();
     } catch (err) { notify(err.message); }
+  }
+  async function uploadCert(e) {
+    const file = e.target.files?.[0];
+    if (!file || !facility) return;
+    setCertState((c) => ({ ...c, busy: true }));
+    try {
+      const dataUrl = await new Promise((resolve, reject) => {
+        const rd = new FileReader();
+        rd.onload = () => resolve(rd.result);
+        rd.onerror = () => reject(new Error("Could not read file."));
+        rd.readAsDataURL(file);
+      });
+      const res = await api(`/api/facilities/${facility.id}/certificate`, { method: "POST", body: { file: dataUrl, name: file.name } });
+      setCertState({ has: !!res.facility.hasCertificate, name: res.facility.certName || file.name, busy: false });
+      notify("Diversion certificate uploaded");
+      reload();
+    } catch (err) {
+      setCertState((c) => ({ ...c, busy: false }));
+      notify(err.message);
+    }
+    e.target.value = "";
+  }
+  async function removeCert() {
+    if (!facility) return;
+    setCertState((c) => ({ ...c, busy: true }));
+    try {
+      await api(`/api/facilities/${facility.id}/certificate`, { method: "DELETE" });
+      setCertState({ has: false, name: "", busy: false });
+      notify("Diversion certificate removed");
+      reload();
+    } catch (err) {
+      setCertState((c) => ({ ...c, busy: false }));
+      notify(err.message);
+    }
   }
   return (
     <Drawer title={facility ? facility.name : "New facility"} onClose={onClose}>
@@ -143,7 +208,7 @@ function FacilityForm({ facility, onClose }) {
           </div>
           {activeMaterials.length ? (
             <div className="fac-mat-rates" role="group" aria-label="Per-material dump rates">
-              <div className="fac-mat-head"><span>Material</span><span>$/ton</span><span>Min ($)</span><span>Status</span></div>
+              <div className="fac-mat-head"><span>Material</span><span>$/ton</span><span>Min ($)</span><span>Div %</span><span>Status</span></div>
               {activeMaterials.map((m) => {
                 const r = matRates[m.id] || { ratePerTon: "", minFee: "", notAccepted: false };
                 return (
@@ -151,6 +216,7 @@ function FacilityForm({ facility, onClose }) {
                     <strong>{m.name}</strong>
                     <input type="number" step="any" min="0" inputMode="decimal" placeholder="Default" aria-label={`${m.name} rate per ton`} disabled={r.notAccepted} value={r.ratePerTon} onChange={(e) => setMat(m.id, { ratePerTon: e.target.value })} />
                     <input type="number" step="any" min="0" inputMode="decimal" placeholder="Default" aria-label={`${m.name} minimum fee`} disabled={r.notAccepted} value={r.minFee} onChange={(e) => setMat(m.id, { minFee: e.target.value })} />
+                    <input type="number" step="any" min="0" max="100" inputMode="decimal" placeholder="Div %" aria-label={`${m.name} diversion percent`} disabled={r.notAccepted} value={r.diversionPct} onChange={(e) => setMat(m.id, { diversionPct: e.target.value })} />
                     <label className="fac-na-toggle">
                       <input type="checkbox" checked={r.notAccepted} onChange={(e) => setMat(m.id, { notAccepted: e.target.checked })} />
                       <span>Not accepted</span>
@@ -160,6 +226,50 @@ function FacilityForm({ facility, onClose }) {
               })}
             </div>
           ) : null}
+        </div>
+        <div className="fac-pricing-box fac-leed-box">
+          <h3>LEED &amp; Waste Diversion</h3>
+          <p className="muted">Track diversion rates and facility certification for GC LEED paperwork. Leave blank if unknown.</p>
+          <div className="two-col">
+            <Field label="Facility type">
+              <select value={form.facilityType} onChange={set("facilityType")}>
+                <option value="">Not specified</option>
+                <option value="landfill">Landfill</option>
+                <option value="mrf">Mixed C&amp;D MRF</option>
+                <option value="recycler">Source-Separated Recycler</option>
+              </select>
+            </Field>
+            <Field label="Default diversion %">
+              <input type="number" step="any" min="0" max="100" inputMode="decimal" placeholder="e.g. 75" value={form.defaultDiversionPct} onChange={set("defaultDiversionPct")} />
+            </Field>
+          </div>
+          <label className="check-row leed-check">
+            <input type="checkbox" checked={!!form.leedCertified} onChange={(e) => setForm((f) => ({ ...f, leedCertified: e.target.checked }))} />
+            <span>LEED-recognized / C&amp;D recycling facility</span>
+          </label>
+          <div className="two-col">
+            <Field label="Permit / Certification #">
+              <input value={form.certNumber} onChange={set("certNumber")} placeholder="e.g. RCI-MRF-2088" maxLength={120} />
+            </Field>
+            <Field label="Cert expires">
+              <input type="date" value={form.certExpires} onChange={set("certExpires")} />
+            </Field>
+          </div>
+          {facility ? (
+            <div className="fac-cert-upload">
+              <strong>Diversion certificate (PDF or photo)</strong>
+              {certState.has ? (
+                <div className="row-actions">
+                  <a className="btn secondary tiny" href={`/api/facilities/${facility.id}/certificate`} target="_blank" rel="noreferrer">View / Download ({certState.name || "Certificate"})</a>
+                  <button type="button" className="btn secondary tiny" disabled={certState.busy} onClick={removeCert}>Remove</button>
+                </div>
+              ) : <p className="muted">No certificate uploaded yet.</p>}
+              <label className="btn secondary tiny cert-file-btn">
+                {certState.busy ? "Uploading…" : certState.has ? "Replace certificate" : "Upload PDF or photo"}
+                <input type="file" accept="application/pdf,image/png,image/jpeg,image/webp" disabled={certState.busy} onChange={uploadCert} hidden />
+              </label>
+            </div>
+          ) : <p className="muted">Save this facility first to upload a diversion certificate PDF or photo.</p>}
         </div>
         <Field label="Notes"><textarea value={form.notes || ""} onChange={set("notes")} /></Field>
         <button className="btn" type="submit">Save</button>

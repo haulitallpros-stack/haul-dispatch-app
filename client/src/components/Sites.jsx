@@ -32,6 +32,10 @@ export function SiteDialog({ customer, site, onClose, onSaved, quick = false }) 
     contactPhone: site?.contactPhone || "",
     notes: site?.notes || "",
     status: site?.status || "active",
+    leedProject: !!site?.leedProject,
+    leedProjectName: site?.leedProjectName || "",
+    leedProjectNumber: site?.leedProjectNumber || "",
+    leedTargetPct: site?.leedTargetPct != null ? String(site.leedTargetPct) : "",
   });
   const [applyOpen, setApplyOpen] = useState(true);
   const [openLoads, setOpenLoads] = useState(null);
@@ -54,7 +58,7 @@ export function SiteDialog({ customer, site, onClose, onSaved, quick = false }) 
     setBusy(true);
     setError("");
     try {
-      const body = { ...form, label: form.label.trim() || form.address.trim().split(",")[0] };
+      const body = { ...form, label: form.label.trim() || form.address.trim().split(",")[0], leedTargetPct: form.leedTargetPct.trim() === "" ? null : Number(form.leedTargetPct) };
       let result;
       let saved;
       if (editing) {
@@ -82,6 +86,21 @@ export function SiteDialog({ customer, site, onClose, onSaved, quick = false }) 
         {poChanged && openLoads ? (
           <label className="check-row"><input type="checkbox" checked={applyOpen} onChange={(e) => setApplyOpen(e.target.checked)} /> Also update the PO on {openLoads} open {openLoads === 1 ? "load" : "loads"} (finished loads keep theirs)</label>
         ) : null}
+        <div className="site-leed-box">
+          <label className="check-row">
+            <input type="checkbox" checked={!!form.leedProject} onChange={(e) => setForm((f) => ({ ...f, leedProject: e.target.checked }))} />
+            <span><strong>LEED project</strong> (track waste diversion for GC paperwork)</span>
+          </label>
+          {form.leedProject ? (
+            <div className="site-leed-fields">
+              <label className="field"><span>LEED project name</span><input value={form.leedProjectName} onChange={set("leedProjectName")} placeholder="Optional — if different from site name" maxLength={120} /></label>
+              <div className="two-col">
+                <label className="field"><span>LEED / USGBC project #</span><input value={form.leedProjectNumber} onChange={set("leedProjectNumber")} placeholder="e.g. USGBC-10042819" maxLength={80} /></label>
+                <label className="field"><span>Target diversion %</span><input type="number" step="any" min="0" max="100" inputMode="decimal" placeholder="e.g. 75" value={form.leedTargetPct} onChange={set("leedTargetPct")} /></label>
+              </div>
+            </div>
+          ) : null}
+        </div>
         {!quick && !more && !editing ? <button type="button" className="link-btn" onClick={() => setMore(true)}>+ Site contact, notes</button> : null}
         {!quick && (more || editing) ? (
           <>

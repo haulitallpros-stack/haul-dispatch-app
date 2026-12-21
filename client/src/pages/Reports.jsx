@@ -128,12 +128,12 @@ export default function Reports() {
   return (
     <>
       <PeriodTabs period={period} onChange={setPeriod} />
-      {period === "month" ? <MonthlyReport /> : <PeriodReport period={period} />}
+      {period === "leed" ? <LeedReport /> : period === "month" ? <MonthlyReport /> : <PeriodReport period={period} />}
     </>
   );
 }
 
-const PERIODS = [["day", "Day"], ["month", "Month"], ["ytd", "YTD"], ["custom", "Custom range"]];
+const PERIODS = [["day", "Day"], ["month", "Month"], ["ytd", "YTD"], ["custom", "Custom range"], ["leed", "LEED Diversion"]];
 
 function PeriodTabs({ period, onChange }) {
   return (
@@ -548,5 +548,267 @@ function PeriodExtras({ report, byType, chart, cansOut, fileKey }) {
         ) : <p className="muted">No cans are out right now.</p>}
       </section>
     </>
+  );
+}
+
+// LEED Construction & Demolition Waste Diversion report + GC-ready CSV & PDF paperwork (net tons only, no billing).
+function LeedReport() {
+  const [customerId, setCustomerId] = useState("");
+  const [siteId, setSiteId] = useState("");
+  const [range, setRange] = useState("all");
+  const [date, setDate] = useState("");
+  const [month, setMonth] = useState("");
+  const [start, setStart] = useState("");
+  const [end, setEnd] = useState("");
+  const [report, setReport] = useState(null);
+  const [error, setError] = useState("");
+
+  const buildQuery = () => {
+    const q = new URLSearchParams();
+    q.set("period", range);
+    if (customerId) q.set("customerId", customerId);
+    if (siteId) q.set("siteId", siteId);
+    if (range === "day" && date) q.set("date", date);
+    if (range === "month" && month) q.set("month", month);
+    if (range === "custom" && start && end) { q.set("start", start); q.set("end", end); }
+    return q.toString();
+  };
+  const query = buildQuery();
+
+  useEffect(() => {
+    if (range === "custom" && (!start || !end)) return undefined;
+    let alive = true;
+    setError("");
+    api(`/api/reports/leed?${query}`)
+      .then((d) => { if (alive) setReport(d.report); })
+      .catch((e) => { if (alive) setError(e.message); });
+    return () => { alive = false; };
+  }, [query, range, start, end]);
+
+  const customers = report?.filters?.customers || [];
+  const allSites = report?.filters?.sites || [];
+  const filteredSites = customerId ? allSites.filter((s) => s.customerId === customerId) : allSites;
+  const leedSites = filteredSites.filter((s) => s.leedProject);
+  const otherSites = filteredSites.filter((s) => !s.leedProject);
+  const sum = report?.summary;
+  const proj = report?.project;
+
+  return (
+    <div className="report leed-report">
+      <div className="page-head no-print">
+        <div>
+          <h1>LEED Waste Diversion</h1>
+          <p>Construction &amp; Demolition waste diversion summary and GC-ready paperwork. Weights in net tons from scale tickets. No billing.</p>
+        </div>
+        <span className="export-links">
+          <a className="btn secondary" href={`/api/reports/leed.csv?${query}`} download>Export LEED CSV</a>
+          <a className="btn" href={`/api/reports/leed.pdf?${query}`} download>Export LEED PDF</a>
+        </span>
+      </div>
+
+      <section className="report-card leed-filters no-print" aria-label="LEED report filters">
+        <div className="leed-filter-grid">
+          <label className="field">
+            <span>Customer</span>
+            <select value={customerId} onChange={(e) => { setCustomerId(e.target.value); setSiteId(""); }}>
+              <option value="">All customers</option>
+              {customers.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+            </select>
+          </label>
+          <label className="field">
+            <span>Job site / LEED project</span>
+            <select value={siteId} onChange={(e) => {
+              const id = e.target.value;
+              setSiteId(id);
+              const found = allSites.find((x) => x.id === id);
+              if (found && !customerId) setCustomerId(found.customerId);
+            }}>
+              <option value="">All job sites</option>
+              {leedSites.length ? (
+                <optgroup label="LEED Projects">
+                  {leedSites.map((s) => <option key={s.id} value={s.id}>★ {s.leedProjectName || s.label} ({s.customerName}){s.leedTargetPct != null ? ` · ${s.leedTargetPct}% target` : ""}</option>)}
+                </optgroup>
+              ) : null}
+              {otherSites.length ? (
+                <optgroup label="Other Job Sites">
+                  {otherSites.map((s) => <option key={s.id} value={s.id}>{s.label} ({s.customerName})</option>)}
+                </optgroup>
+              ) : null}
+            </select>
+          </label>
+          <label className="field">
+            <span>Date range</span>
+            <select value={range} onChange={(e) => setRange(e.target.value)}>
+              <option value="all">All project dates</option>
+              <option value="month">Month</option>
+              <option value="ytd">Year to date (YTD)</option>
+              <option value="day">Single day</option>
+              <option value="custom">Custom range</option>
+            </select>
+          </label>
+          {range === "day" ? <label className="field"><span>Date</span><input type="date" value={date} onChange={(e) => setDate(e.target.value)} /></label> : null}
+          {range === "month" ? <label className="field"><span>Month</span><input type="month" value={month} onChange={(e) => setMonth(e.target.value)} /></label> : null}
+          {range === "custom" ? (
+            <>
+              <label className="field"><span>Start</span><input type="date" value={start} onChange={(e) => setStart(e.target.value)} /></label>
+              <label className="field"><span>End</span><input type="date" value={end} onChange={(e) => setEnd(e.target.value)} /></label>
+            </>
+          ) : null}
+        </div>
+      </section>
+
+      {error ? <p className="error">{error}</p> : null}
+      {!report ? <p className="loading">Loading LEED report…</p> : (
+        <>
+          {proj?.leedProject || proj?.siteId ? (
+            <section className="report-card leed-project-banner">
+              <div className="leed-proj-title">
+                <strong>{proj.leedProjectName || proj.siteLabel}</strong>
+                {proj.leedProject ? <span className="chip leed-chip">LEED Project</span> : null}
+                {proj.leedProjectNumber ? <span className="chip fac-cert-chip">#{proj.leedProjectNumber}</span> : null}
+              </div>
+              <div className="muted">{proj.customerName}{proj.siteAddress ? ` · ${proj.siteAddress}` : ""} · {report.period.label}</div>
+            </section>
+          ) : null}
+
+          <div className="leed-kpis" aria-label="LEED diversion summary">
+            <div className="kpi-card">
+              <span className="kpi-label">Total net tons</span>
+              <strong>{tons(sum.totalTons)} t</strong>
+              <span className="muted">{sum.loads} {sum.loads === 1 ? "load" : "loads"}</span>
+            </div>
+            <div className="kpi-card kpi-diverted">
+              <span className="kpi-label">Diverted (recycled)</span>
+              <strong>{tons(sum.divertedTons)} t</strong>
+              <span className="muted">Net tons kept out of landfill</span>
+            </div>
+            <div className="kpi-card">
+              <span className="kpi-label">Landfilled</span>
+              <strong>{tons(sum.landfilledTons)} t</strong>
+              <span className="muted">Net tons disposed</span>
+            </div>
+            <div className={`kpi-card ${sum.targetMet === true ? "kpi-pass" : sum.targetMet === false ? "kpi-miss" : ""}`}>
+              <span className="kpi-label">Overall diversion rate</span>
+              <strong>{Number(sum.diversionPct || 0).toFixed(1)}%</strong>
+              {sum.targetPct != null ? (
+                <span className={`chip ${sum.targetMet === true ? "leed-pass-chip" : sum.targetMet === false ? "leed-miss-chip" : ""}`}>
+                  {sum.targetMet === null ? `Target ${sum.targetPct}%` : sum.targetMet ? `Pass · Target ${sum.targetPct}%` : `Below target (${sum.targetPct}%)`}
+                </span>
+              ) : <span className="muted">{report.period.label}</span>}
+            </div>
+          </div>
+
+          {sum.unratedLoads > 0 ? (
+            <p className="banner leed-warn" role="status">
+              <strong>{sum.unratedLoads} {sum.unratedLoads === 1 ? "load" : "loads"}</strong> went to a facility with no diversion % set yet (counted as 0% diverted). Set diversion rates on the <strong>Facilities</strong> page to update this report.
+            </p>
+          ) : null}
+
+          <section className="report-card">
+            <h2>Breakdown by material</h2>
+            {report.byMaterial.length ? (
+              <div className="table-wrap">
+                <table className="report-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Material</th>
+                      <th scope="col" className="num">Loads</th>
+                      <th scope="col" className="num">Net tons</th>
+                      <th scope="col" className="num">Diverted (t)</th>
+                      <th scope="col" className="num">Landfilled (t)</th>
+                      <th scope="col" className="num">Diversion %</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {report.byMaterial.map((m) => (
+                      <tr key={m.materialId || "none"}>
+                        <th scope="row">{m.name}</th>
+                        <td className="num">{m.loads}</td>
+                        <td className="num">{tons(m.totalTons)}</td>
+                        <td className="num">{tons(m.divertedTons)}</td>
+                        <td className="num">{tons(m.landfilledTons)}</td>
+                        <td className="num"><strong>{m.diversionPct.toFixed(1)}%</strong></td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : <p className="muted">No loads with net tons match these filters.</p>}
+          </section>
+
+          <section className="report-card">
+            <h2>Receiving facilities &amp; certifications</h2>
+            {report.byFacility.length ? (
+              <div className="table-wrap">
+                <table className="report-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Facility</th>
+                      <th scope="col">Type</th>
+                      <th scope="col">Permit / Cert #</th>
+                      <th scope="col" className="num">Loads</th>
+                      <th scope="col" className="num">Net tons</th>
+                      <th scope="col" className="num">Diversion %</th>
+                      <th scope="col">Certificate</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {report.byFacility.map((f) => (
+                      <tr key={f.facilityId || "none"}>
+                        <th scope="row">{f.name}{f.leedCertified ? <> <span className="chip leed-chip">LEED</span></> : null}</th>
+                        <td>{f.facilityTypeLabel}</td>
+                        <td>{f.certNumber || "—"}</td>
+                        <td className="num">{f.loads}</td>
+                        <td className="num">{tons(f.totalTons)}</td>
+                        <td className="num">{f.rateMissing ? <span className="chip fac-no-chip">Rate not set</span> : <strong>{f.diversionPct.toFixed(1)}%</strong>}</td>
+                        <td>{f.hasCertificate && f.facilityId ? <a className="btn secondary tiny" href={`/api/facilities/${f.facilityId}/certificate`} target="_blank" rel="noreferrer">View cert</a> : <span className="muted">—</span>}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : <p className="muted">No facility dumps match these filters.</p>}
+          </section>
+
+          <section className="report-card">
+            <h2>Load-by-load waste ticket log</h2>
+            {report.loads.length ? (
+              <div className="table-wrap">
+                <table className="report-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Date</th>
+                      <th scope="col">Ticket #</th>
+                      <th scope="col">Size</th>
+                      <th scope="col">Material</th>
+                      <th scope="col">Facility</th>
+                      <th scope="col" className="num">Net tons</th>
+                      <th scope="col" className="num">Div %</th>
+                      <th scope="col" className="num">Diverted (t)</th>
+                      <th scope="col" className="num">Landfilled (t)</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {report.loads.map((l, i) => (
+                      <tr key={`${l.date}-${l.ticketNumber}-${i}`} className={l.rateMissing ? "leed-unrated-row" : ""}>
+                        <td>{l.date}</td>
+                        <td>{l.ticketNumber || "—"}</td>
+                        <td>{l.sizeLabel || "—"}</td>
+                        <td>{l.materialName}</td>
+                        <td>{l.facilityName}</td>
+                        <td className="num">{tons(l.netTons)}</td>
+                        <td className="num">{l.rateMissing ? <span className="chip fac-no-chip">Not set</span> : `${l.diversionPct.toFixed(1)}%`}</td>
+                        <td className="num">{tons(l.divertedTons)}</td>
+                        <td className="num">{tons(l.landfilledTons)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : <p className="muted">No scale tickets or dump trips with net tons in this selection.</p>}
+          </section>
+        </>
+      )}
+    </div>
   );
 }

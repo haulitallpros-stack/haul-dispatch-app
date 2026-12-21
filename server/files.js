@@ -40,3 +40,24 @@ export function removeUpload(filename) {
   const full = safeUploadPath(filename);
   if (full) fs.rmSync(full, { force: true });
 }
+
+const CERT_MIME_EXT = {
+  "application/pdf": "pdf",
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/webp": "webp",
+};
+
+export function saveCertificateDataUrl(dataUrl, originalName = "", prefix = "fac-cert") {
+  const match = /^data:(application\/pdf|image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=\s]+)$/.exec(String(dataUrl || ""));
+  if (!match) throw httpError(400, "Upload a PDF, PNG, JPEG, or WebP diversion certificate.");
+  const mime = match[1];
+  const buf = Buffer.from(match[2].replace(/\s/g, ""), "base64");
+  if (!buf.length) throw httpError(400, "That certificate file was empty.");
+  if (buf.length > 15_000_000) throw httpError(400, "Certificate file is over 15 MB.");
+  const ext = CERT_MIME_EXT[mime];
+  const filename = `${prefix}-${randomUUID()}.${ext}`;
+  fs.writeFileSync(path.join(uploadDir, filename), buf);
+  const cleanName = String(originalName || "").replace(/[^a-zA-Z0-9._ -]/g, "").trim().slice(0, 120) || `certificate.${ext}`;
+  return { filename, mime, originalName: cleanName, byteSize: buf.length };
+}

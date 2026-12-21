@@ -194,6 +194,7 @@ function SiteList({ customer, cans, onEdit }) {
         </div>
         <div className="site-card-chips">
           {site.poNumber ? <span className="po-chip">{poText(site.poNumber)}</span> : <span className="muted">No PO</span>}
+          {site.leedProject ? <span className="chip leed-chip">LEED{site.leedTargetPct != null ? ` · ${site.leedTargetPct}% target` : ""}</span> : null}
           {site.status === "closed" ? <span className="chip">Closed</span> : null}
         </div>
         <div className="muted">{site.address}</div>

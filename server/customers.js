@@ -177,6 +177,10 @@ export function mapSite(site) {
     status: site.status === "closed" ? "closed" : "active",
     lat: site.lat ?? null,
     lng: site.lng ?? null,
+    leedProject: !!site.leed_project,
+    leedProjectName: site.leed_project_name || "",
+    leedProjectNumber: site.leed_project_number || "",
+    leedTargetPct: site.leed_target_pct != null ? Number(site.leed_target_pct) : null,
   };
 }
 
@@ -200,6 +204,14 @@ function cleanSite(input, existing = null) {
   const address = text(pick("address", existing?.address), 240, { label: "Site address" });
   const status = pick("status", existing?.status || "active");
   if (!["active", "closed"].includes(status)) throw httpError(400, "Site status must be Active or Closed.");
+  const leedProject = input.leedProject !== undefined ? (input.leedProject ? 1 : 0) : (existing?.leed_project ? 1 : 0);
+  const rawTarget = pick("leedTargetPct", existing?.leed_target_pct ?? null);
+  let leedTargetPct = null;
+  if (rawTarget !== null && rawTarget !== undefined && rawTarget !== "") {
+    const n = Number(rawTarget);
+    if (!Number.isFinite(n) || n < 0 || n > 100) throw httpError(400, "LEED target % must be between 0 and 100.");
+    leedTargetPct = Math.round(n * 10) / 10;
+  }
   return {
     address,
     label: text(pick("label", existing?.label), 80, { label: "Site name" }),
@@ -208,6 +220,10 @@ function cleanSite(input, existing = null) {
     contactPhone: text(pick("contactPhone", existing?.contact_phone), 40, { label: "Site phone" }),
     notes: text(pick("notes", existing?.notes), 500, { label: "Site notes" }),
     status,
+    leedProject,
+    leedProjectName: text(pick("leedProjectName", existing?.leed_project_name), 120, { label: "LEED project name" }),
+    leedProjectNumber: text(pick("leedProjectNumber", existing?.leed_project_number), 80, { label: "LEED project #" }),
+    leedTargetPct,
   };
 }
 
@@ -224,15 +240,16 @@ function writeSites(customerId, sites) {
       const moved = normAddr(fields.address) !== normAddr(existing.address);
       db.prepare(
         `UPDATE customer_sites SET label=?, address=?, po_number=?, contact_name=?, contact_phone=?, notes=?, status=?,
+           leed_project=?, leed_project_name=?, leed_project_number=?, leed_target_pct=?,
            lat=CASE WHEN ? THEN NULL ELSE lat END, lng=CASE WHEN ? THEN NULL ELSE lng END, updated_at=? WHERE id=?`,
-      ).run(fields.label, fields.address, fields.poNumber, fields.contactName, fields.contactPhone, fields.notes, fields.status, moved ? 1 : 0, moved ? 1 : 0, stamp, existing.id);
+      ).run(fields.label, fields.address, fields.poNumber, fields.contactName, fields.contactPhone, fields.notes, fields.status, fields.leedProject, fields.leedProjectName, fields.leedProjectNumber, fields.leedTargetPct, moved ? 1 : 0, moved ? 1 : 0, stamp, existing.id);
       keep.add(existing.id);
     } else {
       const id = input.id && SITE_ID.test(input.id) && !db.prepare("SELECT 1 FROM customer_sites WHERE id = ?").get(input.id) ? input.id : randomUUID();
       db.prepare(
-        `INSERT INTO customer_sites (id, customer_id, label, address, notes, po_number, contact_name, contact_phone, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(id, customerId, fields.label, fields.address, fields.notes, fields.poNumber, fields.contactName, fields.contactPhone, fields.status, stamp, stamp);
+        `INSERT INTO customer_sites (id, customer_id, label, address, notes, po_number, contact_name, contact_phone, status, leed_project, leed_project_name, leed_project_number, leed_target_pct, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(id, customerId, fields.label, fields.address, fields.notes, fields.poNumber, fields.contactName, fields.contactPhone, fields.status, fields.leedProject, fields.leedProjectName, fields.leedProjectNumber, fields.leedTargetPct, stamp, stamp);
       keep.add(id);
     }
   }
@@ -263,9 +280,9 @@ export function createSite(customerId, input) {
   const id = input.id && SITE_ID.test(String(input.id)) && !db.prepare("SELECT 1 FROM customer_sites WHERE id = ?").get(input.id) ? input.id : randomUUID();
   const stamp = nowIso();
   db.prepare(
-    `INSERT INTO customer_sites (id, customer_id, label, address, notes, po_number, contact_name, contact_phone, status, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(id, customerId, fields.label, fields.address, fields.notes, fields.poNumber, fields.contactName, fields.contactPhone, fields.status, stamp, stamp);
+    `INSERT INTO customer_sites (id, customer_id, label, address, notes, po_number, contact_name, contact_phone, status, leed_project, leed_project_name, leed_project_number, leed_target_pct, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(id, customerId, fields.label, fields.address, fields.notes, fields.poNumber, fields.contactName, fields.contactPhone, fields.status, fields.leedProject, fields.leedProjectName, fields.leedProjectNumber, fields.leedTargetPct, stamp, stamp);
   return getSite(id);
 }
 
@@ -279,8 +296,9 @@ export function updateSite(id, input) {
   try {
     db.prepare(
       `UPDATE customer_sites SET label=?, address=?, po_number=?, contact_name=?, contact_phone=?, notes=?, status=?,
+         leed_project=?, leed_project_name=?, leed_project_number=?, leed_target_pct=?,
          lat=CASE WHEN ? THEN NULL ELSE lat END, lng=CASE WHEN ? THEN NULL ELSE lng END, updated_at=? WHERE id=?`,
-    ).run(fields.label, fields.address, fields.poNumber, fields.contactName, fields.contactPhone, fields.notes, fields.status, moved ? 1 : 0, moved ? 1 : 0, nowIso(), id);
+    ).run(fields.label, fields.address, fields.poNumber, fields.contactName, fields.contactPhone, fields.notes, fields.status, fields.leedProject, fields.leedProjectName, fields.leedProjectNumber, fields.leedTargetPct, moved ? 1 : 0, moved ? 1 : 0, nowIso(), id);
     // Optional: carry a changed PO onto loads that have not happened yet. Finished loads keep the PO they were booked with.
     if (input.applyToOpenLoads && fields.poNumber !== (existing.po_number || "")) {
       db.prepare(

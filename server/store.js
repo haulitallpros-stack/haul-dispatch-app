@@ -6,7 +6,7 @@ import { listMaterials, checkMaterial } from "./materials.js";
 const MATERIAL_TYPES = new Set(["swap", "pickup_return", "straight_pickup"]);
 import { snapshotBeforeEffect, clearSnapshots, listCanChanges, logCompletionCanChange } from "./canfix.js";
 import { geocode, reverseGeocode } from "./geocode.js";
-import { removeUpload, saveDataUrl } from "./files.js";
+import { removeUpload, safeUploadPath, saveCertificateDataUrl, saveDataUrl } from "./files.js";
 import { listCustomers, mapSite } from "./customers.js";
 import {
   COMPANY,
@@ -335,6 +335,14 @@ function mapFacility(r, materialRates = {}) {
     lng: r.lng,
     defaultRatePerTon: r.default_rate_per_ton != null ? Number(r.default_rate_per_ton) : null,
     defaultMinFee: r.default_min_fee != null ? Number(r.default_min_fee) : null,
+    leedCertified: !!r.leed_certified,
+    facilityType: r.facility_type || "",
+    defaultDiversionPct: r.default_diversion_pct != null ? Number(r.default_diversion_pct) : null,
+    certNumber: r.cert_number || "",
+    certExpires: r.cert_expires || "",
+    hasCertificate: !!r.cert_filename,
+    certName: r.cert_original_name || "",
+    certMime: r.cert_mime || "",
     materialRates,
     active: !!r.active,
     sample: !!r.sample,
@@ -522,12 +530,13 @@ export function listSizes() {
 
 function facilityRatesByFacility() {
   const byFac = new Map();
-  for (const r of db.prepare("SELECT facility_id, material_id, rate_per_ton, min_fee, not_accepted FROM facility_material_rates").all()) {
+  for (const r of db.prepare("SELECT facility_id, material_id, rate_per_ton, min_fee, not_accepted, diversion_pct FROM facility_material_rates").all()) {
     if (!byFac.has(r.facility_id)) byFac.set(r.facility_id, {});
     byFac.get(r.facility_id)[r.material_id] = {
       ratePerTon: r.rate_per_ton != null ? Number(r.rate_per_ton) : null,
       minFee: r.min_fee != null ? Number(r.min_fee) : null,
       notAccepted: !!r.not_accepted,
+      diversionPct: r.diversion_pct != null ? Number(r.diversion_pct) : null,
     };
   }
   return byFac;
@@ -776,11 +785,26 @@ async function placeFromFacility(facilityId) {
   };
 }
 
+const FACILITY_TYPES = new Set(["", "landfill", "mrf", "recycler"]);
+
 function parseMoney(value, label) {
   if (value === undefined || value === null || value === "") return null;
   const n = Number(value);
   if (!Number.isFinite(n) || n < 0 || n > 100000) throw httpError(400, `${label} must be 0 or more.`);
   return Math.round(n * 100) / 100;
+}
+
+function parsePct(value, label) {
+  if (value === undefined || value === null || value === "") return null;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0 || n > 100) throw httpError(400, `${label} must be between 0 and 100.`);
+  return Math.round(n * 10) / 10;
+}
+
+function parseFacilityType(value) {
+  const v = String(value || "").trim().toLowerCase();
+  if (!FACILITY_TYPES.has(v)) throw httpError(400, "Facility type must be Landfill, Mixed C&D MRF, or Source-Separated Recycler.");
+  return v;
 }
 
 function saveFacilityMaterialRates(facilityId, materialRates) {
@@ -789,12 +813,13 @@ function saveFacilityMaterialRates(facilityId, materialRates) {
   const validIds = new Set(db.prepare("SELECT id FROM materials").all().map((m) => m.id));
   const stamp = nowIso();
   const upsert = db.prepare(
-    `INSERT INTO facility_material_rates (facility_id, material_id, rate_per_ton, min_fee, not_accepted, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?)
+    `INSERT INTO facility_material_rates (facility_id, material_id, rate_per_ton, min_fee, not_accepted, diversion_pct, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(facility_id, material_id) DO UPDATE SET
        rate_per_ton = excluded.rate_per_ton,
        min_fee = excluded.min_fee,
        not_accepted = excluded.not_accepted,
+       diversion_pct = excluded.diversion_pct,
        updated_at = excluded.updated_at`,
   );
   const del = db.prepare("DELETE FROM facility_material_rates WHERE facility_id = ? AND material_id = ?");
@@ -803,8 +828,9 @@ function saveFacilityMaterialRates(facilityId, materialRates) {
     const notAccepted = !!entry?.notAccepted;
     const ratePerTon = notAccepted ? null : parseMoney(entry?.ratePerTon, "Material $/ton");
     const minFee = notAccepted ? null : parseMoney(entry?.minFee, "Material min fee");
-    if (!notAccepted && ratePerTon == null && minFee == null) del.run(facilityId, materialId);
-    else upsert.run(facilityId, materialId, ratePerTon, minFee, notAccepted ? 1 : 0, stamp);
+    const diversionPct = notAccepted ? null : parsePct(entry?.diversionPct, "Material diversion %");
+    if (!notAccepted && ratePerTon == null && minFee == null && diversionPct == null) del.run(facilityId, materialId);
+    else upsert.run(facilityId, materialId, ratePerTon, minFee, notAccepted ? 1 : 0, diversionPct, stamp);
   }
 }
 
@@ -817,13 +843,18 @@ export async function createFacility(input) {
   const notes = text(input.notes, 2000, { label: "Notes" });
   const defaultRatePerTon = parseMoney(input.defaultRatePerTon, "Default $/ton");
   const defaultMinFee = parseMoney(input.defaultMinFee, "Default min fee");
+  const leedCertified = input.leedCertified ? 1 : 0;
+  const facilityType = parseFacilityType(input.facilityType);
+  const defaultDiversionPct = parsePct(input.defaultDiversionPct, "Default diversion %");
+  const certNumber = text(input.certNumber, 120, { label: "Certification #" });
+  const certExpires = input.certExpires ? assertDate(input.certExpires, "Certificate expiry") : "";
   const hasExplicitCoords = input.lat != null && input.lng != null && Number.isFinite(Number(input.lat)) && Number.isFinite(Number(input.lng));
   const pin = hasExplicitCoords ? { lat: Number(input.lat), lng: Number(input.lng) } : await geocode(address);
   const id = randomUUID();
   db.prepare(
-    `INSERT INTO facilities (id, name, address, phone, hours, materials, notes, lat, lng, default_rate_per_ton, default_min_fee, active, sample, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?)`,
-  ).run(id, name, address, phone, hours, materials, notes, pin?.lat ?? null, pin?.lng ?? null, defaultRatePerTon, defaultMinFee, nowIso());
+    `INSERT INTO facilities (id, name, address, phone, hours, materials, notes, lat, lng, default_rate_per_ton, default_min_fee, leed_certified, facility_type, default_diversion_pct, cert_number, cert_expires, active, sample, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?)`,
+  ).run(id, name, address, phone, hours, materials, notes, pin?.lat ?? null, pin?.lng ?? null, defaultRatePerTon, defaultMinFee, leedCertified, facilityType, defaultDiversionPct, certNumber, certExpires, nowIso());
   saveFacilityMaterialRates(id, input.materialRates);
   changed();
   return listFacilities().find((f) => f.id === id);
@@ -840,6 +871,11 @@ export async function updateFacility(id, input) {
   const notes = input.notes !== undefined ? text(input.notes, 2000, { label: "Notes" }) : existing.notes;
   const defaultRatePerTon = input.defaultRatePerTon !== undefined ? parseMoney(input.defaultRatePerTon, "Default $/ton") : existing.default_rate_per_ton;
   const defaultMinFee = input.defaultMinFee !== undefined ? parseMoney(input.defaultMinFee, "Default min fee") : existing.default_min_fee;
+  const leedCertified = input.leedCertified !== undefined ? (input.leedCertified ? 1 : 0) : existing.leed_certified;
+  const facilityType = input.facilityType !== undefined ? parseFacilityType(input.facilityType) : existing.facility_type;
+  const defaultDiversionPct = input.defaultDiversionPct !== undefined ? parsePct(input.defaultDiversionPct, "Default diversion %") : existing.default_diversion_pct;
+  const certNumber = input.certNumber !== undefined ? text(input.certNumber, 120, { label: "Certification #" }) : existing.cert_number;
+  const certExpires = input.certExpires !== undefined ? (input.certExpires ? assertDate(input.certExpires, "Certificate expiry") : "") : existing.cert_expires;
   const active = input.active !== undefined ? (input.active ? 1 : 0) : existing.active;
   let lat = existing.lat;
   let lng = existing.lng;
@@ -852,9 +888,38 @@ export async function updateFacility(id, input) {
     lng = pin?.lng ?? null;
   }
   db.prepare(
-    `UPDATE facilities SET name=?, address=?, phone=?, hours=?, materials=?, notes=?, lat=?, lng=?, default_rate_per_ton=?, default_min_fee=?, active=?, updated_at=? WHERE id=?`,
-  ).run(name, address, phone, hours, materials, notes, lat, lng, defaultRatePerTon, defaultMinFee, active, nowIso(), id);
+    `UPDATE facilities SET name=?, address=?, phone=?, hours=?, materials=?, notes=?, lat=?, lng=?, default_rate_per_ton=?, default_min_fee=?, leed_certified=?, facility_type=?, default_diversion_pct=?, cert_number=?, cert_expires=?, active=?, updated_at=? WHERE id=?`,
+  ).run(name, address, phone, hours, materials, notes, lat, lng, defaultRatePerTon, defaultMinFee, leedCertified, facilityType, defaultDiversionPct, certNumber, certExpires, active, nowIso(), id);
   saveFacilityMaterialRates(id, input.materialRates);
+  changed();
+  return listFacilities().find((f) => f.id === id);
+}
+
+export function saveFacilityCertificate(id, input = {}) {
+  const existing = db.prepare("SELECT id, cert_filename FROM facilities WHERE id = ?").get(id);
+  if (!existing) throw httpError(404, "Facility not found.");
+  const saved = saveCertificateDataUrl(input.file, input.name || "", `fac-cert-${id.slice(0, 8)}`);
+  if (existing.cert_filename) removeUpload(existing.cert_filename);
+  db.prepare("UPDATE facilities SET cert_filename=?, cert_original_name=?, cert_mime=?, updated_at=? WHERE id=?")
+    .run(saved.filename, saved.originalName, saved.mime, nowIso(), id);
+  changed();
+  return listFacilities().find((f) => f.id === id);
+}
+
+export function getFacilityCertificate(id) {
+  const row = db.prepare("SELECT cert_filename, cert_original_name, cert_mime FROM facilities WHERE id = ?").get(id);
+  if (!row || !row.cert_filename) throw httpError(404, "No diversion certificate on file for this facility.");
+  const filePath = safeUploadPath(row.cert_filename);
+  if (!filePath) throw httpError(404, "Certificate file is missing.");
+  return { filePath, originalName: row.cert_original_name || row.cert_filename, mime: row.cert_mime || "application/octet-stream" };
+}
+
+export function deleteFacilityCertificate(id) {
+  const existing = db.prepare("SELECT id, cert_filename FROM facilities WHERE id = ?").get(id);
+  if (!existing) throw httpError(404, "Facility not found.");
+  if (existing.cert_filename) removeUpload(existing.cert_filename);
+  db.prepare("UPDATE facilities SET cert_filename='', cert_original_name='', cert_mime='', updated_at=? WHERE id=?")
+    .run(nowIso(), id);
   changed();
   return listFacilities().find((f) => f.id === id);
 }
