@@ -67,7 +67,7 @@ function findReturnYard(job, yards = [], settings = {}) {
   return null;
 }
 
-export function suggestDump({ job, jobs = [], facilities = [], yards = [], settings = {}, materialId = "", estTons = null, tonnageAverages = {} } = {}) {
+export function suggestDump({ job, jobs = [], facilities = [], yards = [], settings = {}, materialId = "", estTons = null, tonnageAverages = {}, liveLegs = null } = {}) {
   if (!job || !TICKET_TYPES.has(job.jobType) || job.facilityId) return null;
   if (!hasCoords(job)) return null;
 
@@ -103,7 +103,15 @@ export function suggestDump({ job, jobs = [], facilities = [], yards = [], setti
     const leg1Miles = milesBetween(job, facility) * ROAD_FACTOR;
     const leg2Miles = legTarget ? milesBetween(facility, legTarget) * ROAD_FACTOR : 0;
     const roadMiles = leg1Miles + leg2Miles;
-    const mins = (roadMiles / avgMph) * 60;
+    let mins = (roadMiles / avgMph) * 60;
+    let miles = roadMiles;
+    let driveSource = "offline";
+    const live = liveLegs?.legs?.[facility.id];
+    if (live && Number(live.minutes) >= 0 && Number.isFinite(Number(live.minutes)) && (liveLegs.source === "osrm" || liveLegs.source === "google_traffic")) {
+      mins = Number(live.minutes);
+      miles = Number.isFinite(Number(live.miles)) ? Number(live.miles) : roadMiles;
+      driveSource = liveLegs.source;
+    }
     const roundedMins = Math.max(1, Math.round(mins));
     const priced = hourlyRate != null && rate.ratePerTon != null;
     const dumpFee = priced ? Math.max(rate.minFee || 0, tons * rate.ratePerTon) : null;
@@ -115,7 +123,8 @@ export function suggestDump({ job, jobs = [], facilities = [], yards = [], setti
       ratePerTon: rate.ratePerTon,
       minFee: rate.minFee,
       rateSource: rate.rateSource,
-      roadMiles: Math.round(roadMiles * 10) / 10,
+      roadMiles: Math.round(miles * 10) / 10,
+      driveSource,
       driveMinutes: mins,
       roundedMinutes: roundedMins,
       dumpFee,
@@ -156,6 +165,7 @@ export function suggestDump({ job, jobs = [], facilities = [], yards = [], setti
       legLabel,
       best,
       options,
+      driveSource: best.driveSource,
       savingsText,
       fallbackNote: "",
     };
@@ -169,11 +179,27 @@ export function suggestDump({ job, jobs = [], facilities = [], yards = [], setti
     avgMph,
     legLabel,
     best: options[0],
+    driveSource: options[0].driveSource,
     options,
     savingsText: "",
     fallbackNote: "Add $/ton on Facilities and $/hr in Settings to compare by cost.",
   };
 }
+
+// The leg a dump suggestion drives, shared by the phone and the server request:
+// origin = job; destination = job (round trip), next open stop, yard on the last stop, or null (one way).
+export function suggestionLeg({ job, jobs = [], yards = [], settings = {} } = {}) {
+  if (!job || !TICKET_TYPES.has(job.jobType) || job.facilityId || !hasCoords(job)) return null;
+  const origin = { lat: Number(job.lat), lng: Number(job.lng) };
+  if (job.jobType === "pickup_return") return { origin, destination: origin, legLabel: "round trip" };
+  const nextStop = findNextStop(job, jobs);
+  if (nextStop) return { origin, destination: { lat: Number(nextStop.lat), lng: Number(nextStop.lng) }, legLabel: "via dump to next stop" };
+  const yard = findReturnYard(job, yards, settings);
+  if (yard) return { origin, destination: { lat: Number(yard.lat), lng: Number(yard.lng) }, legLabel: "via dump to yard" };
+  return { origin, destination: null, legLabel: "to dump" };
+}
+
+export const DRIVE_SOURCE_LABEL = { google_traffic: "Live traffic", osrm: "Real roads", offline: "Offline est." };
 
 export const fmtDollars = (n) => (n == null || !Number.isFinite(Number(n)) ? "" : `$${Math.round(Number(n))}`);
 export const fmtRate = (n) => {

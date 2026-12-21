@@ -18,7 +18,7 @@ import { tonsText } from "../tons.js";
 import NetWeightField from "../components/NetWeight.jsx";
 import { netFromOcr, netLbFromEntry, tonsFromLb } from "../tons.js";
 import { ISSUE_CHOICES, NEEDS_DUMP_SITE, TICKET_TYPES, doneMessage, jobWord, mainLabel, nextAfter, pickFocus, stepFor, ticketMissing } from "../driverFlow.js";
-import { WEIGHT_CHOICES, fmtDollars, fmtRate, suggestDump } from "../dumpSuggest.js";
+import { DRIVE_SOURCE_LABEL, WEIGHT_CHOICES, fmtDollars, fmtRate, suggestDump, suggestionLeg } from "../dumpSuggest.js";
 
 const newId = () => (crypto.randomUUID ? crypto.randomUUID() : `id-${Date.now()}-${Math.random().toString(16).slice(2)}`);
 // The day the driver picked stays picked across a refresh (sessionStorage), but a fresh app open starts on today.
@@ -69,6 +69,8 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
   const [flash, setFlash] = useState(null); // { jobId, title, text }
   const [cans, setCans] = useState({}); // jobId -> { full, empty, editing, facilityId }
   const [estWeights, setEstWeights] = useState({}); // jobId -> chosen estimated tons (1..5)
+  const [liveLegsByKey, setLiveLegsByKey] = useState({}); // leg key -> { source, legs } from real-road / live-traffic routing
+  const liveRequested = useRef(new Set());
   // Material picked per stop, kept on the phone so a reload or a lost signal doesn't lose the choice.
   const [materials, setMaterials] = useState(() => { try { return JSON.parse(localStorage.getItem("hiap-driver-materials") || "{}"); } catch { return {}; } });
   const setMaterial = (jobId, id) => setMaterials((cur) => {
@@ -282,6 +284,23 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
       setTicketDraft((d) => (d && d.file === draft.file ? { ...d, reading: "Couldn't read that ticket. Type the tons." } : d));
     }
   }
+
+  const jobsNow = data?.jobs || [];
+  const ticketJobNow = ticketFor ? jobsNow.find((j) => j.id === ticketFor) : null;
+  const focusNow = data ? (ticketJobNow || pickFocus(jobsNow, focusId)) : null;
+  const focusLeg = focusNow ? suggestionLeg({ job: focusNow, jobs: jobsNow, yards: data?.yards || [], settings: data?.settings || {} }) : null;
+  const focusLegKey = focusLeg ? `${focusNow.id}|${focusLeg.origin.lat.toFixed(4)},${focusLeg.origin.lng.toFixed(4)}|${focusLeg.destination ? `${focusLeg.destination.lat.toFixed(4)},${focusLeg.destination.lng.toFixed(4)}` : ""}` : "";
+  // Ask for real road / live traffic times once per stop leg, in the background. The offline estimate shows right away.
+  useEffect(() => {
+    if (!focusLegKey || !focusLeg || !navigator.onLine || liveRequested.current.has(focusLegKey)) return undefined;
+    liveRequested.current.add(focusLegKey);
+    let alive = true;
+    api("/api/routing/dump-times", { method: "POST", body: { origin: focusLeg.origin, ...(focusLeg.destination ? { destination: focusLeg.destination } : {}) } })
+      .then((r) => { if (alive && r && (r.source === "osrm" || r.source === "google_traffic") && r.legs) setLiveLegsByKey((m) => ({ ...m, [focusLegKey]: { source: r.source, legs: r.legs } })); })
+      .catch(() => { /* offline estimate stays */ });
+    return () => { alive = false; };
+  }, [focusLegKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  const focusLiveLegs = focusLegKey ? liveLegsByKey[focusLegKey] || null : null;
 
   if (!data) return <div className="boot">{error || "Loading your route…"}</div>;
   const tz = data.company?.tz;
@@ -569,13 +588,13 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
               setDraft={setTicketDraft} facilities={data.facilities || []} error={jobErrors[focus.id]} busy={busy}
               materials={data.materials || []} material={materialFor(focus)} onMaterial={(id) => setMaterial(focus.id, id)}
               data={data} chosenFacilityId={canState(focus).facilityId} onPickFacility={(fid) => setCan(focus, { facilityId: fid })}
-              estTons={estWeights[focus.id] ?? null} onEstTons={(t) => setEstWeights((w) => ({ ...w, [focus.id]: t }))} />
+              estTons={estWeights[focus.id] ?? null} onEstTons={(t) => setEstWeights((w) => ({ ...w, [focus.id]: t }))} liveLegs={focusLiveLegs} />
           ) : (
             <NextStop
               job={focus} index={stopNo(focus)} total={jobs.length} tz={tz} data={data}
               onFixCan={() => setFixing(focus)} material={materialFor(focus)} onMaterial={(id) => setMaterial(focus.id, id)} requirePhotos={requirePhotos} cleared={clearedFor(focus)} step={stepFor(focus, { proof: proofs[focus.id], requirePhotos })} proof={proofs[focus.id]}
               cans={canState(focus)} setCan={(change) => setCan(focus, change)}
-              estTons={estWeights[focus.id] ?? null} onEstTons={(t) => setEstWeights((w) => ({ ...w, [focus.id]: t }))}
+              estTons={estWeights[focus.id] ?? null} onEstTons={(t) => setEstWeights((w) => ({ ...w, [focus.id]: t }))} liveLegs={focusLiveLegs}
               onNavigate={() => startDriving(focus)} onRetake={() => openCamera({ kind: "proof", jobId: focus.id })}
               error={jobErrors[focus.id]}
             />
@@ -717,7 +736,7 @@ function pruneEmpty(obj = {}) {
 }
 
 // ----- Next stop: one big card -----
-function NextStop({ job, index, total, tz, data, cleared, step, proof, cans, setCan, estTons, onEstTons, onNavigate, onRetake, error, requirePhotos = true, onFixCan, material, onMaterial }) {
+function NextStop({ job, index, total, tz, data, cleared, step, proof, cans, setCan, estTons, onEstTons, liveLegs = null, onNavigate, onRetake, error, requirePhotos = true, onFixCan, material, onMaterial }) {
   const swap = job.jobType === "swap";
   const confirmRef = useRef(null);
   // Once the proof photo is in, bring the can check up above the big button.
@@ -758,7 +777,7 @@ function NextStop({ job, index, total, tz, data, cleared, step, proof, cans, set
       {facility && TICKET_TYPES.has(job.jobType) ? <p className="muted next-dump">Dump at <strong>{facility.name}</strong>{returnYard ? <> · back to <strong>{returnYard.name}</strong></> : null}</p> : null}
       {!job.facilityId && TICKET_TYPES.has(job.jobType) ? (
         <DumpSuggestCard
-          job={job} data={data} material={material} estTons={estTons} onEstTons={onEstTons}
+          job={job} data={data} material={material} estTons={estTons} onEstTons={onEstTons} liveLegs={liveLegs}
           selectedFacilityId={cans.facilityId} onSelect={(fid) => setCan({ facilityId: fid })}
         />
       ) : null}
@@ -822,7 +841,7 @@ function NextStop({ job, index, total, tz, data, cleared, step, proof, cans, set
 }
 
 // Suggested dump facility when dispatch did not pre-select one. Works 100% offline from the loaded route payload.
-function DumpSuggestCard({ job, data, material = "", estTons = null, onEstTons, selectedFacilityId = "", onSelect }) {
+function DumpSuggestCard({ job, data, material = "", estTons = null, onEstTons, liveLegs = null, selectedFacilityId = "", onSelect }) {
   const [compareOpen, setCompareOpen] = useState(false);
   const suggestion = suggestDump({
     job,
@@ -833,6 +852,7 @@ function DumpSuggestCard({ job, data, material = "", estTons = null, onEstTons, 
     materialId: material,
     estTons,
     tonnageAverages: data.tonnageAverages || {},
+    liveLegs,
   });
   if (!suggestion) return null;
   const { mode, best, options, savingsText, fallbackNote, legLabel } = suggestion;
@@ -842,6 +862,7 @@ function DumpSuggestCard({ job, data, material = "", estTons = null, onEstTons, 
     <section className="dump-suggest" aria-label="Suggested dump">
       <div className="dump-suggest-head">
         <span className="dump-suggest-kicker">{mode === "cost" ? "Suggested dump (cheapest)" : "Suggested dump (closest)"}</span>
+        <span className={`drive-source ${suggestion.driveSource}`} title={suggestion.driveSource === "google_traffic" ? "Drive times with live traffic from Google Maps" : suggestion.driveSource === "osrm" ? "Drive times on real roads" : "Straight-line estimate; no signal for road routing"}>{DRIVE_SOURCE_LABEL[suggestion.driveSource] || "Offline est."}</span>
         {matName ? <span className="chip">{matName}</span> : null}
       </div>
       {mode === "cost" ? (
@@ -865,7 +886,7 @@ function DumpSuggestCard({ job, data, material = "", estTons = null, onEstTons, 
         {mode === "cost" ? (
           <div className="dump-cost-line">
             <strong>Est. {fmtDollars(best.totalCost)} total</strong>{" "}
-            <span>({fmtDollars(best.dumpFee)} dump @ {fmtRate(best.ratePerTon)}/t + {fmtDollars(best.driveCost)} drive · {best.roundedMinutes} min {legLabel})</span>
+            <span>({fmtDollars(best.dumpFee)} dump @ {fmtRate(best.ratePerTon)}/t + {fmtDollars(best.driveCost)} drive · {best.roundedMinutes} min, {best.roadMiles} mi {legLabel})</span>
           </div>
         ) : (
           <div className="dump-cost-line">
@@ -898,7 +919,7 @@ function DumpSuggestCard({ job, data, material = "", estTons = null, onEstTons, 
                       <strong>{opt.facility.name}</strong>
                       {opt.priced ? (
                         <span className="muted">
-                          Est. {fmtDollars(opt.totalCost)} · {fmtDollars(opt.dumpFee)} dump ({fmtRate(opt.ratePerTon)}/t) + {fmtDollars(opt.driveCost)} drive ({opt.roundedMinutes} min)
+                          Est. {fmtDollars(opt.totalCost)} · {fmtDollars(opt.dumpFee)} dump ({fmtRate(opt.ratePerTon)}/t) + {fmtDollars(opt.driveCost)} drive ({opt.roundedMinutes} min, {opt.roadMiles} mi)
                         </span>
                       ) : (
                         <span className="muted">~{opt.roundedMinutes} min ({opt.roadMiles} mi) · rate not set</span>
@@ -996,11 +1017,11 @@ function ActionBar({ requirePhotos = true, job, mode, cleared, cans, busy, error
 }
 
 // ----- dump ticket: last step of swaps and pickups -----
-function TicketCard({ job, flash, draft, setDraft, facilities, error, busy, materials = [], material = "", onMaterial, data, chosenFacilityId = "", onPickFacility, estTons = null, onEstTons }) {
+function TicketCard({ job, flash, draft, setDraft, facilities, error, busy, materials = [], material = "", onMaterial, data, chosenFacilityId = "", onPickFacility, estTons = null, onEstTons, liveLegs = null }) {
   const f = draft?.fields || {};
   const set = (key) => (e) => setDraft((d) => ({ ...d, fields: { ...(d?.fields || {}), [key]: e.target.value } }));
   const facilityId = f.facilityId ?? chosenFacilityId ?? job.facilityId ?? "";
-  const suggestion = !job.facilityId ? suggestDump({ job, jobs: data?.jobs || [], facilities, yards: data?.yards || [], settings: data?.settings || {}, materialId: material, estTons, tonnageAverages: data?.tonnageAverages || {} }) : null;
+  const suggestion = !job.facilityId ? suggestDump({ job, jobs: data?.jobs || [], facilities, yards: data?.yards || [], settings: data?.settings || {}, materialId: material, estTons, tonnageAverages: data?.tonnageAverages || {}, liveLegs }) : null;
   return (
     <article className="next-stop ticket-card" aria-label="Dump ticket" data-q={job.customerName}>
       {flash ? (
@@ -1014,7 +1035,7 @@ function TicketCard({ job, flash, draft, setDraft, facilities, error, busy, mate
           <p className="muted">Snap the scale ticket. The app reads the tons; you check them and save. No ticket yet? Tap <strong>Add later</strong>; the stop shows "ticket missing" until it's added.</p>
           {!job.facilityId && data ? (
             <DumpSuggestCard
-              job={job} data={data} material={material} estTons={estTons} onEstTons={onEstTons}
+              job={job} data={data} material={material} estTons={estTons} onEstTons={onEstTons} liveLegs={liveLegs}
               selectedFacilityId={chosenFacilityId} onSelect={(fid) => onPickFacility?.(fid)}
             />
           ) : null}

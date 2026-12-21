@@ -16,6 +16,7 @@ import { geocode } from "./geocode.js";
 import { buildPdf } from "./pdf.js";
 import { correctCan } from "./canfix.js";
 import * as access from "./access.js";
+import * as routing from "./routing.js";
 import * as materials from "./materials.js";
 import fs from "node:fs";
 import { validateArchive, PENDING_RESTORE } from "./restore.js";
@@ -638,8 +639,19 @@ app.patch("/api/jobs/:id/material", requireAdmin, (req, res) => {
   res.json(out);
 });
 
-app.get("/api/settings", requireAdmin, (_req, res) => res.json({ settings: features.appSettings() }));
-app.patch("/api/settings", requireAdmin, (req, res) => { res.json({ settings: features.updateSettings(req.body || {}) }); });
+const settingsOut = () => ({ ...features.appSettings(), ...routing.routingStatus() });
+app.get("/api/settings", requireAdmin, (_req, res) => res.json({ settings: settingsOut() }));
+app.patch("/api/settings", requireAdmin, (req, res) => {
+  const body = { ...(req.body || {}) };
+  features.updateSettings(body);
+  if (body.googleMapsApiKey !== undefined) routing.saveGoogleKey(body.googleMapsApiKey);
+  res.json({ settings: settingsOut() });
+});
+
+// Drive times for dump suggestions (Google live traffic -> OSRM real roads -> offline estimate). Drivers and office.
+app.post("/api/routing/dump-times", requireUser, asyncRoute(async (req, res) => {
+  res.json(await routing.dumpDriveTimes(req.body || {}));
+}));
 
 // Map: fill missing pins (geocoded, cached) and manual pin fixes.
 app.post("/api/map/geocode-missing", requireAdmin, asyncRoute(async (_req, res) => { const out = await features.fillMissingPins(geocode); store.changed(); res.json(out); }));

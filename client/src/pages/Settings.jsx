@@ -47,12 +47,13 @@ export default function Settings() {
         <p className="muted">Used on the driver screen when no dump is pre-selected, to see if driving farther to a cheaper facility beats paying more per ton nearby. Leave blank to suggest the closest dump by drive time only.</p>
         <form className="log-form" onSubmit={(e) => { e.preventDefault(); save({ drivingCostPerHour: driveCost.hourly.trim() === "" ? null : Number(driveCost.hourly), avgRoadMph: driveCost.mph.trim() === "" ? null : Number(driveCost.mph) }, driveCost.hourly.trim() === "" ? "Driving cost cleared. Drivers will see the closest dump by drive time." : `Driving cost saved ($${driveCost.hourly.trim()}/hr).`); }}>
           <label className="field">Driving cost ($/hr)<input type="number" step="any" min="1" inputMode="decimal" placeholder="e.g. 120" value={driveCost.hourly} onChange={(e) => setDriveCost((c) => ({ ...c, hourly: e.target.value }))} /></label>
-          <label className="field">Average road speed (mph)<input type="number" step="any" min="5" max="80" inputMode="decimal" placeholder="35" value={driveCost.mph} onChange={(e) => setDriveCost((c) => ({ ...c, mph: e.target.value }))} /><small>Default 35 mph</small></label>
+          <label className="field">Average road speed (mph)<input type="number" step="any" min="5" max="80" inputMode="decimal" placeholder="35" value={driveCost.mph} onChange={(e) => setDriveCost((c) => ({ ...c, mph: e.target.value }))} /><small>Default 35 mph. Used only as the offline fallback when there's no signal.</small></label>
           <div className="row-actions">
             <button className="btn" type="submit">Save driving cost</button>
             {settings?.drivingCostPerHour != null ? <button className="btn secondary" type="button" onClick={() => save({ drivingCostPerHour: null }, "Driving cost cleared.")}>Clear $/hr</button> : null}
           </div>
         </form>
+        <RoutingSource settings={settings} save={save} />
       </section>
       <DualAccess onError={setError} onNote={setNote} />
       <section className="report-card">
@@ -181,5 +182,33 @@ function DualAccess({ onError, onNote }) {
         ))}
       </ul>
     </section>
+  );
+}
+
+// Drive time source for dump suggestions, and the optional Google Maps key (write-only: never shown back).
+function RoutingSource({ settings, save }) {
+  const [key, setKey] = useState("");
+  if (!settings) return null;
+  const env = settings.googleMapsSource === "env";
+  const saved = settings.googleMapsSource === "saved";
+  return (
+    <div className="routing-source">
+      <p className="routing-status" role="status"><strong>Drive time source:</strong> {settings.routingMode === "google_traffic" ? "Live traffic (Google Maps)" : "Real roads (OSRM, no traffic)"}</p>
+      <p className="muted">Drive times use free real-road routing. Add a Google Maps API key to use live traffic instead. If routing can't be reached, the driver sees the offline estimate.</p>
+      {env ? (
+        <p className="muted">Google Maps API key is managed by the server environment.</p>
+      ) : (
+        <form className="log-form" onSubmit={async (e) => { e.preventDefault(); if (!key.trim()) return; await save({ googleMapsApiKey: key.trim() }, "Google Maps API key saved. Live traffic is active."); setKey(""); }}>
+          <label className="field">Google Maps API key (optional, for live traffic)
+            <input type="password" autoComplete="off" placeholder={saved ? "Key saved — enter a new key to replace it" : "Paste the API key"} value={key} onChange={(e) => setKey(e.target.value)} />
+          </label>
+          {saved ? <p className="routing-key-saved">Key saved — live traffic active</p> : null}
+          <div className="row-actions">
+            <button className="btn" type="submit" disabled={!key.trim()}>{saved ? "Replace key" : "Save key"}</button>
+            {saved ? <button className="btn secondary" type="button" onClick={() => { setKey(""); save({ googleMapsApiKey: null }, "Google Maps API key removed. Drive times use real roads (OSRM)."); }}>Remove key</button> : null}
+          </div>
+        </form>
+      )}
+    </div>
   );
 }
