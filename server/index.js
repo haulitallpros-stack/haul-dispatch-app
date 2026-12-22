@@ -19,6 +19,7 @@ import * as access from "./access.js";
 import * as routing from "./routing.js";
 import * as leed from "./leed.js";
 import * as calendar from "./calendar.js";
+import * as weather from "./weather.js";
 import * as materials from "./materials.js";
 import fs from "node:fs";
 import { validateArchive, PENDING_RESTORE } from "./restore.js";
@@ -616,6 +617,11 @@ app.get("/api/reports/export.csv", requireAdmin, (req, res, next) => {
     res.send(`\ufeff${body}\r\n`);
   } catch (err) { next(err); }
 });
+
+// Local weather for the Driver app (any signed-in user).
+app.get("/api/weather", requireUser, asyncRoute(async (req, res) => {
+  res.json(await weather.getWeather(req.query || {}));
+}));
 
 // Dispatch calendar: jobs, pending booking requests, office meetings/notes, LEED cert expirations (office only).
 app.get("/api/calendar", requireAdmin, (req, res) => {

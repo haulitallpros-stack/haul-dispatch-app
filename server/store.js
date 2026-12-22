@@ -1142,7 +1142,7 @@ export async function updateJob(id, input, user) {
   if (existing.status === "cancelled" && user.role === "driver") throw httpError(409, "This stop was canceled by the office.");
   if (user.role === "driver") {
     if (existing.driver_id !== user.driverId) throw httpError(403, "That stop is on someone else's route.");
-    const allowed = new Set(["status", "driverNotes", "facilityId", "dumpsterNumber", "emptyDumpsterNumber", "proof", "arrived", "materialId"]);
+    const allowed = new Set(["status", "driverNotes", "facilityId", "dumpsterNumber", "emptyDumpsterNumber", "proof", "arrived", "materialId", "dropLat", "dropLng"]);
     for (const key of Object.keys(input)) {
       if (!allowed.has(key)) throw httpError(403, "Drivers can update the stop status, notes, cans, dump facility, material, and proof photo.");
     }
@@ -1238,6 +1238,17 @@ export async function updateJob(id, input, user) {
     if (!photos && requirePhotos()) throw httpError(400, "Take a proof photo before completing this stop.");
   }
   if (becomingDone && merged.jobType === "hourly") closeOpenSegment(id, nowIso());
+  // Phone-GPS fallback: if a drop-off stop's address never geocoded, use the proof photo GPS or the phone's
+  // location sent at completion so the can still lands on the map. Never overwrites an existing pin.
+  let gpsFallbackSite = null;
+  if (becomingDone && ["dropoff", "swap", "pickup_return"].includes(fields.jobType) && (fields.lat == null || fields.lng == null)) {
+    const pin = firstValidPin([[input.proof?.lat, input.proof?.lng], [input.dropLat, input.dropLng]]);
+    if (pin) {
+      fields.lat = pin.lat;
+      fields.lng = pin.lng;
+      if (fields.siteId) gpsFallbackSite = fields.siteId;
+    }
+  }
   if (becomingDone) {
     effect = planEffect(fields);
     effectApplied = 1;
@@ -1278,6 +1289,9 @@ export async function updateJob(id, input, user) {
     // The material is required in the driver app before finishing. The server doesn't refuse a finish without
     // one, so completions queued offline by the previous app version (before this feature) still sync; such
     // loads show as "Not recorded" in reports.
+    if (gpsFallbackSite) {
+      db.prepare("UPDATE customer_sites SET lat = ?, lng = ?, updated_at = ? WHERE id = ? AND (lat IS NULL OR lng IS NULL)").run(fields.lat, fields.lng, nowIso(), gpsFallbackSite);
+    }
     if (becomingDone && fields.jobType !== "hourly") {
       snapshotBeforeEffect(id, fields);
       recordDaysOnSite(id, fields, completedAt);
@@ -1507,6 +1521,20 @@ function applyEffect(fields) {
     returnToYard(fields.dumpsterId, stamp, today, resolveReturnYard(fields.returnYardId, fields.truckId));
     placeOnSite(fields.emptyDumpsterId, fields, stamp, today, false);
   }
+}
+
+/** First finite coordinate pair with lat in [-90, 90], lng in [-180, 180], and not (0, 0). */
+function firstValidPin(pairs) {
+  for (const [rawLat, rawLng] of pairs) {
+    if (rawLat == null || rawLng == null || rawLat === "" || rawLng === "") continue;
+    const lat = Number(rawLat);
+    const lng = Number(rawLng);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+    if (lat < -90 || lat > 90 || lng < -180 || lng > 180) continue;
+    if (lat === 0 && lng === 0) continue;
+    return { lat, lng };
+  }
+  return null;
 }
 
 function saveProof(jobId, proof, user) {

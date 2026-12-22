@@ -19,6 +19,7 @@ import NetWeightField from "../components/NetWeight.jsx";
 import { netFromOcr, netLbFromEntry, tonsFromLb } from "../tons.js";
 import { ISSUE_CHOICES, NEEDS_DUMP_SITE, TICKET_TYPES, doneMessage, jobWord, mainLabel, nextAfter, pickFocus, stepFor, ticketMissing } from "../driverFlow.js";
 import { DRIVE_SOURCE_LABEL, WEIGHT_CHOICES, fmtDollars, fmtRate, suggestDump, suggestionLeg } from "../dumpSuggest.js";
+import WeatherStrip from "../components/WeatherStrip.jsx";
 
 const newId = () => (crypto.randomUUID ? crypto.randomUUID() : `id-${Date.now()}-${Math.random().toString(16).slice(2)}`);
 // The day the driver picked stays picked across a refresh (sessionStorage), but a fresh app open starts on today.
@@ -36,6 +37,27 @@ function dayWord(date, today) {
   if (date === addDays(today, -1)) return "Yesterday";
   const diff = Math.round((Date.parse(`${date}T00:00:00Z`) - Date.parse(`${today}T00:00:00Z`)) / 86400000);
   return diff > 0 ? `In ${diff} days` : `${-diff} days ago`;
+}
+
+// Yard coordinates (or the first stop with a map pin) for weather until the phone's GPS answers.
+function weatherFallback(data, jobs) {
+  const c = data?.company || {};
+  if (c.yardLat != null && c.yardLng != null) return { lat: c.yardLat, lng: c.yardLng };
+  const stop = (jobs || []).find((j) => j.lat != null && j.lng != null);
+  return stop ? { lat: stop.lat, lng: stop.lng } : null;
+}
+
+// Best-effort phone GPS for a drop-off whose address never geocoded. Never throws or blocks completion.
+function dropOffCoords() {
+  return new Promise((resolve) => {
+    if (!navigator.geolocation) return resolve(null);
+    const timer = setTimeout(() => resolve(null), 4000);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => { clearTimeout(timer); resolve({ lat: pos.coords.latitude, lng: pos.coords.longitude }); },
+      () => { clearTimeout(timer); resolve(null); },
+      { timeout: 3500, maximumAge: 120000 },
+    );
+  });
 }
 
 const isStandalone = () => {
@@ -394,6 +416,12 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
     const materialId = materialFor(job);
     if (MATERIAL_TYPES.has(job.jobType) && !materialId) return jobError(job.id, "Pick the material being hauled away.");
     const body = { status: "done", dumpsterNumber: full.number, proof: proofs[job.id] };
+    // Drop-off GPS fallback: if this stop has no map pin and the proof photo has no GPS, grab the phone's location.
+    const proofHasGps = proofs[job.id]?.lat != null && proofs[job.id]?.lng != null;
+    if (["dropoff", "swap", "pickup_return"].includes(job.jobType) && (job.lat == null || job.lng == null) && !proofHasGps) {
+      const here = await dropOffCoords();
+      if (here) { body.dropLat = here.lat; body.dropLng = here.lng; }
+    }
     if (MATERIAL_TYPES.has(job.jobType) && materialId) body.materialId = materialId;
     if (job.jobType === "swap") body.emptyDumpsterNumber = empty.number;
     if (NEEDS_DUMP_SITE.has(job.jobType) && !job.facilityId) body.facilityId = c.facilityId;
@@ -549,6 +577,7 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
           <span>{offline ? "Offline · keep working" : "Online"}{pending ? ` · ${pending} waiting to sync` : ""}</span>
           {pending && !offline ? <button className="btn tiny" type="button" onClick={sync}>Sync now</button> : null}
         </div>
+        <WeatherStrip fallback={weatherFallback(data, jobs)} />
         {syncNote ? (
           <div className="driver-note" role="status" aria-live="polite">
             <span>{syncNote}</span>
