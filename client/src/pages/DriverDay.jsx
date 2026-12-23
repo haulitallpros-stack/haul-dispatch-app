@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api.js";
 import { shrinkPhoto, stampText } from "../image.js";
-import { cacheRoute, flushQueue, pendingCount, readRoute, enqueue, listQueue } from "../offline.js";
+import { cacheRoute, flushQueue, pendingCount, readRoute, enqueue, listQueue, readProofDrafts, saveProofDraft } from "../offline.js";
 import { addDays, formatDay, formatLong, formatStamp, jobLabel, pretripLabel, PHOTO_LABELS } from "../model.js";
 import { Gallery } from "../components/Gallery.jsx";
 import { DvirForm } from "../components/Dvir.jsx";
@@ -17,7 +17,7 @@ import { byNumber, statusLabel } from "../model.js";
 import { tonsText } from "../tons.js";
 import NetWeightField from "../components/NetWeight.jsx";
 import { netFromOcr, netLbFromEntry, tonsFromLb } from "../tons.js";
-import { ISSUE_CHOICES, NEEDS_DUMP_SITE, TICKET_TYPES, completionSummary, dumpNextChoices, hasTicket, legBannerText, doneMessage, jobWord, mainLabel, nextAfter, pickFocus, stepFor, ticketMissing } from "../driverFlow.js";
+import { ISSUE_CHOICES, NEEDS_DUMP_SITE, TICKET_TYPES, completionSummary, dumpNextChoices, hasTicket, legBannerText, proofFor, doneMessage, jobWord, mainLabel, nextAfter, pickFocus, stepFor, ticketMissing } from "../driverFlow.js";
 import { DRIVE_SOURCE_LABEL, WEIGHT_CHOICES, fmtDollars, fmtRate, suggestDump, suggestionLeg } from "../dumpSuggest.js";
 import WeatherStrip from "../components/WeatherStrip.jsx";
 
@@ -88,7 +88,15 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
   const [whereNext, setWhereNext] = useState(null); // job id showing "At the dump — where next?"
   const [confirmJob, setConfirmJob] = useState(null); // { jobId, hourly } showing "Is this job complete?"
   const pendingBody = useRef({});
-  const [dumpStage, setDumpStage] = useState({}); // dump stops where the ticket step was skipped ("Add later")
+  const [dumpStage, setDumpStage] = useState(() => { try { return JSON.parse(localStorage.getItem("hiap-driver-dump-stage") || "{}"); } catch { return {}; } }); // dump stops where the driver already left the customer site for the dump
+  function saveDumpStage(jobId, on) {
+    setDumpStage((cur) => {
+      const next = { ...cur };
+      if (on) next[jobId] = true; else delete next[jobId];
+      try { localStorage.setItem("hiap-driver-dump-stage", JSON.stringify(next)); } catch { /* private mode */ }
+      return next;
+    });
+  }
 
   function openConfirm(job, pending) {
     if (pending) pendingBody.current[job.id] = pending;
@@ -107,7 +115,19 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
   const [ticketFor, setTicketFor] = useState(null); // job id whose dump ticket is being added
   const [ticketDraft, setTicketDraft] = useState(null); // { jobId, file, takenAt, fields, reading }
   const [flash, setFlash] = useState(null); // { jobId, title, text }
-  const [cans, setCans] = useState({}); // jobId -> { full, empty, editing, facilityId }
+  const [cans, setCans] = useState(() => { try { return JSON.parse(localStorage.getItem("hiap-driver-cans") || "{}"); } catch { return {}; } }); // jobId -> { full, empty, editing, facilityId }
+  function persistCans(updater) {
+    setCans((cur) => {
+      const next = typeof updater === "function" ? updater(cur) : updater;
+      try { localStorage.setItem("hiap-driver-cans", JSON.stringify(next)); } catch { /* private mode */ }
+      return next;
+    });
+  }
+  useEffect(() => {
+    readProofDrafts().then((drafts) => {
+      if (drafts && Object.keys(drafts).length) setProofs((cur) => ({ ...drafts, ...cur }));
+    }).catch(() => {});
+  }, []);
   const [estWeights, setEstWeights] = useState({}); // jobId -> chosen estimated tons (1..5)
   const [liveLegsByKey, setLiveLegsByKey] = useState({}); // leg key -> { source, legs } from real-road / live-traffic routing
   const liveRequested = useRef(new Set());
@@ -293,7 +313,7 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
         ? await shrinkPhoto(file, { max: 2000, quality: 0.8, stamp: stampText(takenAt, coords, tz) })
         : await shrinkPhoto(file, { max: 1600, quality: 0.72, stamp: stampText(takenAt, coords, tz), targetBytes: 300_000 });
       const photo = { file: stamped, takenAt, lat: coords?.lat ?? null, lng: coords?.lng ?? null };
-      if (kind === "proof") setProofs((p) => ({ ...p, [jobId]: photo }));
+      if (kind === "proof") { setProofs((p) => ({ ...p, [jobId]: photo })); saveProofDraft(jobId, photo).catch(() => {}); }
       else if (kind === "issue") setIssueDraft((d) => ({ ...d, photo }));
       else if (kind === "extra") setExtraDraft({ jobId, ...photo, label: "", caption: "" });
     } catch (err) {
@@ -401,7 +421,7 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
     merged.emptyNumber = live.find((c) => norm(c.number) === norm(merged.empty))?.number || "";
     return merged;
   }
-  const setCan = (job, change) => setCans((cur) => {
+  const setCan = (job, change) => persistCans((cur) => {
     const { fullNumber, emptyNumber, ...now } = canState(job); // derived, not stored
     return { ...cur, [job.id]: { ...now, ...change } };
   });
@@ -425,34 +445,88 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
     const live = (data.dumpsters || []).filter((x) => !x.retired);
     const full = live.find((x) => norm(x.number) === norm(c.full));
     const empty = live.find((x) => norm(x.number) === norm(c.empty));
+    const localProof = proofs[job.id] || null;
+    const effectiveProof = proofFor(job, proofs, attachments);
+    if (requirePhotos && !effectiveProof) return jobError(job.id, "Take a proof photo before completing this stop.");
     if (!full) return jobError(job.id, c.full ? `No can numbered ${c.full}.` : "Enter the can number.");
     if (job.jobType === "swap") {
       if (!empty) return jobError(job.id, c.empty ? `No can numbered ${c.empty}.` : "Enter the empty can you're leaving.");
       if (empty.id === full.id) return jobError(job.id, "The empty can has to be a different number than the full one.");
     }
-    if (NEEDS_DUMP_SITE.has(job.jobType) && !job.facilityId && !c.facilityId) return jobError(job.id, "Pick the dump site for this load.");
+    const chosenFacility = c.facilityId || job.facilityId || "";
+    if (NEEDS_DUMP_SITE.has(job.jobType) && !chosenFacility) return jobError(job.id, "Pick the dump site for this load.");
     const materialId = materialFor(job);
     if (MATERIAL_TYPES.has(job.jobType) && !materialId) return jobError(job.id, "Pick the material being hauled away.");
-    const body = { status: "done", dumpsterNumber: full.number, proof: proofs[job.id] };
+    jobError(job.id, "");
+
+    // Dump-involved stops stay open through the dump: first save the customer-site proof photo, cans, facility,
+    // and material on the server (so switching to Maps or reloading never restarts the stop), then open the
+    // dump ticket / "where next?" flow. Completion only happens after "Is this job complete?".
+    if (TICKET_TYPES.has(job.jobType) && !readyToFinish && !legs[job.id] && !hasTicket(job, attachments)) {
+      const needsSiteSave = !!localProof
+        || !job.arrivedAt
+        || norm(job.dumpsterNumber) !== norm(full.number)
+        || (job.jobType === "swap" && norm(job.emptyDumpsterNumber) !== norm(empty.number))
+        || (MATERIAL_TYPES.has(job.jobType) && job.materialId !== materialId)
+        || (chosenFacility && job.facilityId !== chosenFacility);
+      if (needsSiteSave) {
+        const siteBody = {
+          status: "en_route",
+          arrived: true,
+          dumpsterNumber: full.number,
+          ...(job.jobType === "swap" ? { emptyDumpsterNumber: empty.number } : {}),
+          ...(MATERIAL_TYPES.has(job.jobType) && materialId ? { materialId } : {}),
+          ...(chosenFacility ? { facilityId: chosenFacility } : {}),
+          ...(localProof ? { proof: localProof } : {}),
+        };
+        setBusy("Saving stop…");
+        try {
+          await write(`/api/jobs/${job.id}`, "PATCH", siteBody, (cur) => ({
+            ...cur,
+            jobs: cur.jobs.map((j) => (j.id === job.id ? {
+              ...j, status: "en_route", arrivedAt: j.arrivedAt || new Date().toISOString(),
+              dumpsterNumber: full.number,
+              emptyDumpsterNumber: job.jobType === "swap" ? empty.number : j.emptyDumpsterNumber,
+              facilityId: chosenFacility || j.facilityId,
+              ...(MATERIAL_TYPES.has(job.jobType) && materialId ? { materialId, materialName: (cur.materials || []).find((m) => m.id === materialId)?.name || "" } : {}),
+            } : j)),
+            attachments: localProof
+              ? [...(cur.attachments || []), { id: `local-proof-${job.id}`, kind: "photo", jobId: job.id, caption: "Proof photo", photoLabel: "after", url: localProof.file, takenAt: localProof.takenAt, gpsLat: localProof.lat, gpsLng: localProof.lng, pending: true }]
+              : cur.attachments,
+          }));
+          if (localProof) {
+            setProofs((p) => { const next = { ...p }; delete next[job.id]; return next; });
+            saveProofDraft(job.id, null).catch(() => {});
+          }
+        } catch (err) {
+          jobError(job.id, err.message || "Couldn't save this stop. Try again.");
+          return;
+        } finally {
+          setBusy("");
+        }
+      }
+      if (!dumpStage[job.id]) {
+        saveDumpStage(job.id, true);
+        setFocusId(job.id);
+        setTicketFor(job.id);
+        setTicketDraft(null);
+        setFlash(null);
+        return;
+      }
+      setWhereNext(job.id);
+      return;
+    }
+
+    const body = { status: "done", dumpsterNumber: full.number, ...(localProof ? { proof: localProof } : {}) };
     // Drop-off GPS fallback: if this stop has no map pin and the proof photo has no GPS, grab the phone's location.
-    const proofHasGps = proofs[job.id]?.lat != null && proofs[job.id]?.lng != null;
+    const proofHasGps = effectiveProof?.lat != null && effectiveProof?.lng != null;
     if (["dropoff", "swap", "pickup_return"].includes(job.jobType) && (job.lat == null || job.lng == null) && !proofHasGps) {
       const here = await dropOffCoords();
       if (here) { body.dropLat = here.lat; body.dropLng = here.lng; }
     }
     if (MATERIAL_TYPES.has(job.jobType) && materialId) body.materialId = materialId;
     if (job.jobType === "swap") body.emptyDumpsterNumber = empty.number;
-    if (NEEDS_DUMP_SITE.has(job.jobType) && !job.facilityId) body.facilityId = c.facilityId;
-    jobError(job.id, "");
-    // Dump-involved stops stay open through the dump: Finish leads to the ticket / "where next?" until the driver
-    // is back (a next leg chosen) or the ticket is already saved, and only then asks "Is this job complete?".
-    if (TICKET_TYPES.has(job.jobType)) {
-      if (!readyToFinish && !legs[job.id] && !hasTicket(job, attachments)) {
-        if (!dumpStage[job.id]) { setTicketFor(job.id); setTicketDraft(null); setFlash(null); return; }
-        setWhereNext(job.id);
-        return;
-      }
-    }
+    if (NEEDS_DUMP_SITE.has(job.jobType) && chosenFacility) body.facilityId = chosenFacility;
     openConfirm(job, { body, full: full.number, empty: empty?.number || "", materialId });
   }
 
@@ -460,8 +534,7 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
   async function requestFinishFromBanner(job) {
     if (job.jobType === "hourly") return finishHourly(job);
     setWhereNext(null);
-    setDumpStage((cur) => ({ ...cur, [job.id]: true }));
-    // Reuse finish's validation; it reads dumpStage, so pass the intent directly.
+    saveDumpStage(job.id, true);
     return finish(job, { readyToFinish: true });
   }
 
@@ -474,11 +547,13 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
     jobError(job.id, "");
     const leg = legs[job.id];
     try {
-      const result = await write(`/api/jobs/${job.id}`, "PATCH", body, patchJob(job.id, { status: "done", pendingDone: true, ...(MATERIAL_TYPES.has(job.jobType) && materialId ? { materialId, materialName: (data.materials || []).find((m) => m.id === materialId)?.name || "" } : {}), dumpsterNumber: full.number, emptyDumpsterNumber: empty?.number || job.emptyDumpsterNumber, issue: null }));
+      const result = await write(`/api/jobs/${job.id}`, "PATCH", body, patchJob(job.id, { status: "done", pendingDone: true, ...(MATERIAL_TYPES.has(job.jobType) && materialId ? { materialId, materialName: (data.materials || []).find((m) => m.id === materialId)?.name || "" } : {}), dumpsterNumber: full, emptyDumpsterNumber: empty || job.emptyDumpsterNumber, issue: null }));
       setProofs((p) => { const next = { ...p }; delete next[job.id]; return next; });
-      setCans((cur) => { const next = { ...cur }; delete next[job.id]; return next; });
+      saveProofDraft(job.id, null).catch(() => {});
+      persistCans((cur) => { const next = { ...cur }; delete next[job.id]; return next; });
+      saveDumpStage(job.id, false);
       setMaterial(job.id, "");
-      const text = result?.queued ? "Saved on this phone. It syncs when the signal comes back." : doneMessage({ ...job, dumpsterNumber: full.number }, result?.effect);
+      const text = result?.queued ? "Saved on this phone. It syncs when the signal comes back." : doneMessage({ ...job, dumpsterNumber: full }, result?.effect);
       delete pendingBody.current[job.id];
       saveLeg(job.id, null);
       afterDone(job, text);
@@ -578,7 +653,7 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
     setTicketDraft(null);
     setTicketFor(null);
     setFlash(null);
-    if (job && TICKET_TYPES.has(job.jobType)) { setDumpStage((cur) => ({ ...cur, [job.id]: true })); setFocusId(job.id); setWhereNext(job.id); }
+    if (job && TICKET_TYPES.has(job.jobType)) { saveDumpStage(job.id, true); setFocusId(job.id); setWhereNext(job.id); }
   }
 
   async function submitIssue(job) {
@@ -682,7 +757,7 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
           ) : (
             <NextStop
               job={focus} index={stopNo(focus)} total={jobs.length} tz={tz} data={data}
-              onFixCan={() => setFixing(focus)} material={materialFor(focus)} onMaterial={(id) => setMaterial(focus.id, id)} requirePhotos={requirePhotos} cleared={clearedFor(focus)} step={stepFor(focus, { proof: proofs[focus.id], requirePhotos })} proof={proofs[focus.id]}
+              onFixCan={() => setFixing(focus)} material={materialFor(focus)} onMaterial={(id) => setMaterial(focus.id, id)} requirePhotos={requirePhotos} cleared={clearedFor(focus)} step={stepFor(focus, { proof: proofFor(focus, proofs, attachments), requirePhotos })} proof={proofFor(focus, proofs, attachments)}
               cans={canState(focus)} setCan={(change) => setCan(focus, change)}
               estTons={estWeights[focus.id] ?? null} onEstTons={(t) => setEstWeights((w) => ({ ...w, [focus.id]: t }))} liveLegs={focusLiveLegs}
               onNavigate={() => startDriving(focus)} onRetake={() => openCamera({ kind: "proof", jobId: focus.id })}
@@ -734,7 +809,7 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
       {focus && !(flash && !flash.ticket) ? (
         <ActionBar
           job={focus} busy={busy} error={jobErrors[focus.id]}
-          mode={ticketJob && ticketJob.id === focus.id ? (ticketDraft?.jobId === focus.id ? "ticket_save" : "ticket_photo") : stepFor(focus, { proof: proofs[focus.id], requirePhotos })}
+          mode={ticketJob && ticketJob.id === focus.id ? (ticketDraft?.jobId === focus.id ? "ticket_save" : "ticket_photo") : stepFor(focus, { proof: proofFor(focus, proofs, attachments), requirePhotos })}
           cleared={clearedFor(focus)} cans={canState(focus)}
           onStart={() => startDriving(focus)} onArrived={() => arrived(focus)} onPhoto={() => openCamera({ kind: "proof", jobId: focus.id })}
           onFinish={() => finish(focus)} onDifferent={() => setCan(focus, { editing: true, full: focus.jobType === "swap" ? canState(focus).full : "" })}
@@ -1154,6 +1229,10 @@ function TicketCard({ job, flash, draft, setDraft, facilities, error, busy, mate
       <div className="next-top"><span className="next-kicker">Last step · dump ticket</span><span className={`chip ${job.jobType}`}>{jobLabel(job.jobType)}</span></div>
       <h2 className="next-name">{job.customerName}</h2>
       <SiteTag job={job} className="next-site" />
+      {!draft && facilityId && job.status !== "done" ? (() => {
+        const fac = facilities.find((x) => x.id === facilityId);
+        return fac?.address ? <div className="next-nav"><NavigateButton label={`Navigate to ${fac.name}`} address={fac.address} lat={fac.lat} lng={fac.lng} className="nav-big" /></div> : null;
+      })() : null}
       {!draft ? (
         <>
           <p className="muted">Snap the scale ticket. The app reads the tons; you check them and save. No ticket yet? Tap <strong>Add later</strong>; the stop shows "ticket missing" until it's added.</p>

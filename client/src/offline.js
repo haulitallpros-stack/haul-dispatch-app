@@ -112,3 +112,20 @@ export async function flushQueue(send) {
   }
   return results;
 }
+
+export async function readProofDrafts() {
+  const db = await openDb();
+  const tx = db.transaction("kv", "readonly");
+  const all = await kvGet(tx, "proof-drafts");
+  await txDone(tx);
+  return all && typeof all === "object" ? all : {};
+}
+
+export async function saveProofDraft(jobId, photo) {
+  const db = await openDb();
+  const tx = db.transaction("kv", "readwrite");
+  const cur = (await kvGet(tx, "proof-drafts")) || {};
+  if (photo) cur[jobId] = photo; else delete cur[jobId];
+  tx.objectStore("kv").put(cur, "proof-drafts");
+  await txDone(tx);
+}

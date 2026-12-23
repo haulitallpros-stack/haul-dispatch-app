@@ -1,6 +1,6 @@
 // Checks the pure driver post-dump helpers: next-destination choices/recommendations and completion summaries.
 import assert from "node:assert/strict";
-import { completionSummary, dumpNextChoices, legBannerText, nextOpenStop } from "../client/src/driverFlow.js";
+import { completionSummary, dumpNextChoices, legBannerText, nextOpenStop, proofFor, stepFor } from "../client/src/driverFlow.js";
 
 const data = {
   yards: [
@@ -67,5 +67,17 @@ check("completion summaries", () => {
   assert.equal(completionSummary({ jobType: "swap" }, { full: "21-04", empty: "21-08" }), "Can 21-04 back in yard · Can 21-08 on site");
   assert.equal(completionSummary({ jobType: "pickup_return", dumpsterNumber: "21-04" }), "Can 21-04 dumped and returned · will be marked On site");
   assert.equal(completionSummary({ jobType: "hourly" }), "Hourly job will be marked complete");
+});
+check("proofFor uses local draft first, then server-saved photo attachment across reloads", () => {
+  const job = { id: "s1", jobType: "swap", status: "en_route", arrivedAt: "2026-12-23T10:00:00Z" };
+  const savedAtts = [{ id: "a1", jobId: "s1", kind: "photo", url: "/api/files/a1", takenAt: "2026-12-23T10:01:00Z", gpsLat: 47.1, gpsLng: -122.2 }];
+  assert.equal(proofFor(job, {}, []), null);
+  assert.equal(stepFor(job, { proof: proofFor(job, {}, []), requirePhotos: true }), "photo");
+  const fromServer = proofFor(job, {}, savedAtts);
+  assert.equal(fromServer.file, "/api/files/a1");
+  assert.equal(fromServer.saved, true);
+  assert.equal(stepFor(job, { proof: fromServer, requirePhotos: true }), "confirm");
+  const fromLocal = proofFor(job, { s1: { file: "data:image/jpeg;base64,abc", takenAt: "2026-12-23T10:05:00Z", lat: null, lng: null } }, savedAtts);
+  assert.equal(fromLocal.file, "data:image/jpeg;base64,abc");
 });
 console.log(`driver-flow-check: ${n} checks passed`);

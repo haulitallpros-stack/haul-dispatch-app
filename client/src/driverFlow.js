@@ -179,3 +179,12 @@ export function completionSummary(job, { full = "", empty = "" } = {}) {
     default: return "This stop will be marked complete";
   }
 }
+
+// Effective proof photo for a stop: an un-uploaded local photo wins, else the latest saved photo on the stop.
+export function proofFor(job, proofs = {}, attachments = []) {
+  if (!job) return null;
+  if (proofs?.[job.id]) return proofs[job.id];
+  const saved = [...(attachments || [])].reverse().find((a) => a.jobId === job.id && a.kind === "photo");
+  if (!saved) return null;
+  return { file: saved.url, takenAt: saved.takenAt || saved.createdAt || null, lat: saved.gpsLat ?? null, lng: saved.gpsLng ?? null, saved: true };
+}

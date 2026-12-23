@@ -1242,7 +1242,8 @@ export async function updateJob(id, input, user) {
   // location sent at completion so the can still lands on the map. Never overwrites an existing pin.
   let gpsFallbackSite = null;
   if (becomingDone && ["dropoff", "swap", "pickup_return"].includes(fields.jobType) && (fields.lat == null || fields.lng == null)) {
-    const pin = firstValidPin([[input.proof?.lat, input.proof?.lng], [input.dropLat, input.dropLng]]);
+    const savedAtt = db.prepare("SELECT gps_lat, gps_lng FROM attachments WHERE job_id = ? AND kind = 'photo' AND gps_lat IS NOT NULL AND gps_lng IS NOT NULL ORDER BY created_at DESC LIMIT 1").get(id);
+    const pin = firstValidPin([[input.proof?.lat, input.proof?.lng], [savedAtt?.gps_lat, savedAtt?.gps_lng], [input.dropLat, input.dropLng]]);
     if (pin) {
       fields.lat = pin.lat;
       fields.lng = pin.lng;
