@@ -4,6 +4,7 @@ import { db } from "./db.js";
 import { periodBounds } from "./reports.js";
 import { buildPdf } from "./pdf.js";
 import { companyDate, normAddress } from "./util.js";
+import { listLeedDocuments } from "./leedDocs.js";
 
 const TYPE_LABEL = { landfill: "Landfill", mrf: "Mixed C&D MRF", recycler: "Source-Separated Recycler", "": "Not specified" };
 const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
@@ -269,6 +270,11 @@ export function leedReport(query = {}) {
     byMaterial,
     byFacility,
     loads,
+    // Supporting paperwork: the selected site's documents, or every LEED project's documents when viewing all.
+    documents: listLeedDocuments(selectedSite ? { siteId: selectedSite.id } : { leedOnly: true }).map((d) => ({
+      id: d.id, siteId: d.siteId, title: d.title, docType: d.docType, docTypeLabel: d.docTypeLabel, docDate: d.docDate,
+      projectName: d.projectName, projectNumber: d.projectNumber, customerName: d.customerName, byteSize: d.byteSize, createdAt: d.createdAt,
+    })),
     filters: { customers, sites },
   };
 }
@@ -353,6 +359,11 @@ export function leedPdf(report) {
           f.hasCertificate ? "On file" : "-",
         ]),
       },
+      ...((report.documents || []).length ? [{
+        heading: "Supporting LEED Paperwork",
+        columns: ["Date", "Title", "Type", "Project"],
+        rows: report.documents.map((d) => [d.docDate || String(d.createdAt || "").slice(0, 10) || "-", d.title, d.docTypeLabel, `${d.projectName || ""}${d.projectNumber ? ` (#${d.projectNumber})` : ""}`]),
+      }] : []),
       {
         heading: "Load-by-Load Waste Ticket Log (Net Tons)",
         columns: ["Date", "Ticket #", "Material", "Facility", "Net (t)", "Div %", "Div (t)", "LF (t)"],

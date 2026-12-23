@@ -18,6 +18,7 @@ import { correctCan } from "./canfix.js";
 import * as access from "./access.js";
 import * as routing from "./routing.js";
 import * as leed from "./leed.js";
+import * as leedDocs from "./leedDocs.js";
 import * as calendar from "./calendar.js";
 import * as weather from "./weather.js";
 import * as materials from "./materials.js";
@@ -647,6 +648,32 @@ app.delete("/api/calendar/items/:id", requireAdmin, (req, res) => {
 app.get("/api/reports/leed", requireAdmin, (req, res) => {
   res.json({ report: leed.leedReport(req.query || {}) });
 });
+// LEED paperwork: import/scan PDFs and photos and file them under a LEED project (office only).
+app.get("/api/leed/documents", requireAdmin, (req, res) => {
+  const siteId = String(req.query.siteId || "").trim() || null;
+  res.json({ documents: leedDocs.listLeedDocuments({ siteId }), docTypes: leedDocs.DOC_TYPES });
+});
+app.post("/api/leed/documents/scan", requireAdmin, asyncRoute(async (req, res) => {
+  res.json(await leedDocs.scanLeedDocument(req.body || {}));
+}));
+app.post("/api/leed/documents", requireAdmin, (req, res) => {
+  const document = leedDocs.saveLeedDocument(req.body || {}, req.user);
+  store.changed();
+  res.status(201).json({ document });
+});
+app.get("/api/leed/documents/:id/file", requireAdmin, (req, res) => {
+  const f = leedDocs.leedDocumentFile(req.params.id);
+  res.setHeader("Content-Type", f.mime);
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Content-Disposition", `inline; filename="${f.originalName.replace(/[^\x20-\x7e]|["\\]/g, "")}"`);
+  res.sendFile(f.filePath);
+});
+app.delete("/api/leed/documents/:id", requireAdmin, (req, res) => {
+  const out = leedDocs.deleteLeedDocument(req.params.id);
+  store.changed();
+  res.json(out);
+});
+
 app.get("/api/reports/leed.csv", requireAdmin, (req, res) => {
   const r = leed.leedReport(req.query || {});
   res.setHeader("Content-Type", "text/csv; charset=utf-8");

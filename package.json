@@ -11,7 +11,7 @@
     "dev": "node scripts/dev.mjs",
     "build": "vite build",
     "start": "node server/start.js",
-    "test": "node scripts/selfcheck.mjs && node scripts/features-check.mjs && node scripts/canfix-check.mjs && node scripts/materials-check.mjs && node scripts/dual-access-check.mjs && node scripts/dump-suggest-check.mjs && node scripts/live-routing-check.mjs && node scripts/leed-check.mjs && node scripts/calendar-check.mjs && node scripts/weather-gps-check.mjs && node scripts/driver-flow-check.mjs"
+    "test": "node scripts/selfcheck.mjs && node scripts/features-check.mjs && node scripts/canfix-check.mjs && node scripts/materials-check.mjs && node scripts/dual-access-check.mjs && node scripts/dump-suggest-check.mjs && node scripts/live-routing-check.mjs && node scripts/leed-check.mjs && node scripts/calendar-check.mjs && node scripts/weather-gps-check.mjs && node scripts/driver-flow-check.mjs && node scripts/leed-docs-check.mjs"
   },
   "dependencies": {
     "express": "^4.21.2",

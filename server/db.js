@@ -872,3 +872,67 @@ if (
   ins.run("cal-sample-dispatch", "meeting", "Weekly dispatch check-in", shift(3), "15:00", "15:30", "Office", "Review next week's schedule with the drivers.", null, stamp, stamp);
   db.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES ('sample_calendar_seeded', '1')").run();
 }
+
+// LEED paperwork: imported/scanned PDFs and photos filed under a LEED project site. Additive only.
+db.exec(`CREATE TABLE IF NOT EXISTS leed_documents (
+  id TEXT PRIMARY KEY,
+  site_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  doc_type TEXT NOT NULL,
+  doc_date TEXT,
+  notes TEXT,
+  extracted_text TEXT,
+  filename TEXT NOT NULL,
+  original_name TEXT,
+  mime TEXT NOT NULL,
+  byte_size INTEGER,
+  created_by TEXT,
+  created_at TEXT,
+  FOREIGN KEY (site_id) REFERENCES customer_sites(id) ON DELETE CASCADE
+)`);
+db.exec("CREATE INDEX IF NOT EXISTS idx_leed_documents_site ON leed_documents(site_id)");
+
+// Sample LEED paperwork ONLY when sample data exists (dev/demo/test). Live databases stay empty.
+if (
+  !db.prepare("SELECT value FROM settings WHERE key = 'sample_leed_docs_seeded'").get() &&
+  db.prepare("SELECT 1 FROM facilities WHERE sample = 1 LIMIT 1").get()
+) {
+  const site = db.prepare("SELECT id, leed_project_name, leed_project_number FROM customer_sites WHERE leed_project = 1 ORDER BY id LIMIT 1").get();
+  if (site) {
+    const stamp = new Date().toISOString();
+    const pdf = (lines) => {
+      const esc = (s) => s.replace(/[\\()]/g, (c) => `\\${c}`);
+      const stream = `BT /F1 16 Tf 72 720 Td ${lines.map((l, i) => `${i ? "0 -26 Td " : ""}(${esc(l)}) Tj`).join(" ")} ET`;
+      const objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+        `<< /Length ${Buffer.byteLength(stream)} >>\nstream\n${stream}\nendstream`,
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+      ];
+      let out = "%PDF-1.4\n";
+      const offsets = [];
+      objs.forEach((o, i) => { offsets.push(Buffer.byteLength(out)); out += `${i + 1} 0 obj\n${o}\nendobj\n`; });
+      const xref = Buffer.byteLength(out);
+      out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n${offsets.map((o) => `${String(o).padStart(10, "0")} 00000 n \n`).join("")}trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+      return Buffer.from(out, "latin1");
+    };
+    const proj = site.leed_project_name || "Sample LEED project";
+    const num = site.leed_project_number || "";
+    const docs = [
+      { id: "leeddoc-sample-plan", title: "Construction Waste Management Plan", type: "waste_plan", date: "2026-11-02", name: "sample-waste-management-plan.pdf",
+        lines: ["Construction Waste Management Plan", `Project: ${proj}`, `LEED Project #: ${num}`, "Date: 11/02/2026", "Goal: divert 75% of construction and demolition debris.", "Hauler: Haul It All Pros - Puyallup, WA"] },
+      { id: "leeddoc-sample-summary", title: "Diversion Summary - November", type: "diversion_summary", date: "2026-12-01", name: "sample-diversion-summary.pdf",
+        lines: ["Waste Diversion Summary", `Project: ${proj}`, `LEED Project #: ${num}`, "Date: 12/01/2026", "Weights in net tons from scale tickets."] },
+    ];
+    const ins = db.prepare(`INSERT OR IGNORE INTO leed_documents (id, site_id, title, doc_type, doc_date, notes, extracted_text, filename, original_name, mime, byte_size, created_by, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'application/pdf', ?, 'Sample', ?)`);
+    for (const d of docs) {
+      const buf = pdf(d.lines);
+      const filename = `${d.id}.pdf`;
+      try { fs.writeFileSync(path.join(uploadDir, filename), buf); } catch { continue; }
+      ins.run(d.id, site.id, d.title, d.type, d.date, "Sample paperwork", d.lines.join("\n"), filename, d.name, buf.length, stamp);
+    }
+  }
+  db.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES ('sample_leed_docs_seeded', '1')").run();
+}

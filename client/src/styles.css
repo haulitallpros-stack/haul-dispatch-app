@@ -1281,3 +1281,33 @@ th { font-weight: 600; color: var(--muted); font-size: 14px; }
   .where-next-sheet .wn-choice { padding: 8px 10px; }
   .where-next-sheet .sheet-head h2 { font-size: 27px; }
 }
+
+/* ---------- LEED paperwork (import / scan) ---------- */
+.leed-paper-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
+.leed-paper-head h2 { margin: 0; }
+.leed-paper-head p { margin: 4px 0 0; }
+.leed-paper-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.leed-paper-group + .leed-paper-group { margin-top: 12px; }
+.leed-paper-project { margin: 6px 0; font-size: 15px; }
+.leed-paper-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.leed-paper-item { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); }
+.leed-paper-main { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.leed-paper-main strong { overflow-wrap: anywhere; }
+.leed-paper-meta { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 13.5px; }
+.leed-paper-buttons { display: flex; gap: 6px; flex: none; }
+.leed-doc-modal { width: min(560px, 100%); }
+.leed-doc-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+.leed-doc-head h2 { font-size: 28px; }
+.leed-doc-file { margin: 0 0 8px; overflow-wrap: anywhere; }
+.leed-scan-status { margin: 0 0 12px; padding: 8px 10px; border-radius: 10px; background: var(--card); border: 1px solid var(--line); }
+.leed-scan-status.matched { background: #eef8ee; border-color: #b6dfb4; font-weight: 600; }
+.leed-doc-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.leed-doc-text { margin: 4px 0 10px; }
+.leed-doc-text pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 180px; overflow: auto; font-size: 12.5px; background: var(--card); padding: 8px; border-radius: 8px; }
+.leed-doc-modal .req { color: var(--red); font-weight: 600; }
+@media (max-width: 640px) {
+  .leed-paper-item { flex-direction: column; align-items: stretch; }
+  .leed-paper-buttons .btn { flex: 1; text-align: center; }
+  .leed-paper-actions .btn { flex: 1 1 150px; }
+  .leed-doc-grid { grid-template-columns: 1fr; }
+}

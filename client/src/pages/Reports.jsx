@@ -1,5 +1,5 @@
 import { poText } from "../po.js";
-import { Fragment, useEffect, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { api } from "../api.js";
 import { JOB_TYPES, jobLabel } from "../model.js";
 
@@ -562,6 +562,7 @@ function LeedReport() {
   const [end, setEnd] = useState("");
   const [report, setReport] = useState(null);
   const [error, setError] = useState("");
+  const [docsVersion, setDocsVersion] = useState(0);
 
   const buildQuery = () => {
     const q = new URLSearchParams();
@@ -583,7 +584,7 @@ function LeedReport() {
       .then((d) => { if (alive) setReport(d.report); })
       .catch((e) => { if (alive) setError(e.message); });
     return () => { alive = false; };
-  }, [query, range, start, end]);
+  }, [query, range, start, end, docsVersion]);
 
   const customers = report?.filters?.customers || [];
   const allSites = report?.filters?.sites || [];
@@ -704,6 +705,8 @@ function LeedReport() {
             </p>
           ) : null}
 
+          <LeedPaperwork siteId={siteId} sites={allSites} documents={report.documents || []} onChanged={() => setDocsVersion((v) => v + 1)} />
+
           <section className="report-card">
             <h2>Breakdown by material</h2>
             {report.byMaterial.length ? (
@@ -809,6 +812,215 @@ function LeedReport() {
           </section>
         </>
       )}
+    </div>
+  );
+}
+
+// ----- LEED paperwork: import / scan PDFs and photos, filed under a LEED project -----
+const LEED_DOC_TYPES = [
+  ["waste_plan", "Waste Management Plan"],
+  ["diversion_summary", "Diversion Summary"],
+  ["ticket_receipt", "Scale Ticket or Receipt"],
+  ["facility_cert", "Facility Certificate"],
+  ["other", "Other"],
+];
+const docTypeLabel = (t) => LEED_DOC_TYPES.find(([k]) => k === t)?.[1] || "Other";
+const fileSize = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round((n || 0) / 1024))} KB`);
+const projectLabel = (s) => `${s.leedProjectName || s.label}${s.leedProjectNumber ? ` · #${s.leedProjectNumber}` : ""} · ${s.customerName}`;
+
+function readFileDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const rd = new FileReader();
+    rd.onload = () => resolve(rd.result);
+    rd.onerror = () => reject(new Error("Could not read that file."));
+    rd.readAsDataURL(file);
+  });
+}
+
+function LeedPaperwork({ siteId, sites, documents, onChanged }) {
+  const [draft, setDraft] = useState(null); // { file, dataUrl, name, ... }
+  const [error, setError] = useState("");
+  const importRef = useRef(null);
+  const cameraRef = useRef(null);
+  const leedSites = sites.filter((s) => s.leedProject);
+  const filteredLeed = leedSites.find((s) => s.id === siteId) || null;
+
+  async function pick(e) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    setError("");
+    if (file.size > 15_000_000) { setError("That file is over 15 MB."); return; }
+    try {
+      const dataUrl = await readFileDataUrl(file);
+      setDraft({ file, dataUrl, name: file.name || "scan.jpg" });
+    } catch (err) { setError(err.message); }
+  }
+
+  async function remove(doc) {
+    if (!window.confirm(`Delete "${doc.title}" from LEED paperwork?`)) return;
+    try { await api(`/api/leed/documents/${doc.id}`, { method: "DELETE" }); onChanged(); }
+    catch (err) { setError(err.message); }
+  }
+
+  const groups = [];
+  for (const d of documents) {
+    let g = groups.find((x) => x.siteId === d.siteId);
+    if (!g) { g = { siteId: d.siteId, label: `${d.projectName || "Project"}${d.projectNumber ? ` · #${d.projectNumber}` : ""}${d.customerName ? ` · ${d.customerName}` : ""}`, docs: [] }; groups.push(g); }
+    g.docs.push(d);
+  }
+
+  return (
+    <section className="report-card leed-paperwork" aria-label="LEED paperwork">
+      <div className="leed-paper-head">
+        <div>
+          <h2>LEED Paperwork</h2>
+          <p className="muted">{filteredLeed ? `Imported and scanned paperwork for ${filteredLeed.leedProjectName || filteredLeed.label}.` : "Waste plans, diversion summaries, tickets, and certificates filed under each LEED project."}</p>
+        </div>
+        <div className="leed-paper-actions no-print">
+          <button type="button" className="btn leed-import-btn" onClick={() => importRef.current?.click()}>Import / Scan paperwork</button>
+          <button type="button" className="btn secondary leed-camera-btn" onClick={() => cameraRef.current?.click()}>Scan with camera</button>
+          <input ref={importRef} type="file" accept="application/pdf,image/*" hidden onChange={pick} aria-label="Import PDF or photo" />
+          <input ref={cameraRef} type="file" accept="image/*" capture="environment" hidden onChange={pick} aria-label="Scan with camera" />
+        </div>
+      </div>
+      {error ? <p className="error" role="alert">{error}</p> : null}
+      {!documents.length ? <p className="muted">No LEED paperwork {filteredLeed ? "for this project " : ""}yet. Tap <strong>Import / Scan paperwork</strong> to add a PDF or photo.</p> : (
+        groups.map((g) => (
+          <div key={g.siteId} className="leed-paper-group">
+            {!siteId ? <h3 className="leed-paper-project">{g.label}</h3> : null}
+            <ul className="leed-paper-list">
+              {g.docs.map((d) => (
+                <li key={d.id} className="leed-paper-item">
+                  <div className="leed-paper-main">
+                    <strong>{d.title}</strong>
+                    <span className="leed-paper-meta">
+                      <span className={`chip leed-doc-chip ${d.docType}`}>{d.docTypeLabel || docTypeLabel(d.docType)}</span>
+                      {d.docDate ? <span>{d.docDate}</span> : null}
+                      <span className="muted">{fileSize(d.byteSize)}</span>
+                    </span>
+                  </div>
+                  <div className="leed-paper-buttons no-print">
+                    <a className="btn secondary tiny" href={`/api/leed/documents/${d.id}/file`} target="_blank" rel="noreferrer">View</a>
+                    <button type="button" className="btn secondary tiny danger-text" onClick={() => remove(d)}>Delete</button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </div>
+        ))
+      )}
+      {draft ? (
+        <LeedPaperworkModal draft={draft} leedSites={leedSites} filteredSiteId={filteredLeed?.id || ""} onClose={() => setDraft(null)} onSaved={() => { setDraft(null); onChanged(); }} />
+      ) : null}
+    </section>
+  );
+}
+
+function LeedPaperworkModal({ draft, leedSites, filteredSiteId, onClose, onSaved }) {
+  const [scanning, setScanning] = useState(true);
+  const [scan, setScan] = useState(null);
+  const [siteChoice, setSiteChoice] = useState(filteredSiteId);
+  const [touchedSite, setTouchedSite] = useState(false);
+  const [title, setTitle] = useState(() => (draft.name || "").replace(/\.[a-z0-9]{2,5}$/i, "").replace(/[_-]+/g, " ").trim() || "LEED paperwork");
+  const [titleTouched, setTitleTouched] = useState(false);
+  const [docType, setDocType] = useState("other");
+  const [typeTouched, setTypeTouched] = useState(false);
+  const [docDate, setDocDate] = useState("");
+  const [dateTouched, setDateTouched] = useState(false);
+  const [notes, setNotes] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    let alive = true;
+    api("/api/leed/documents/scan", { method: "POST", body: { file: draft.dataUrl, name: draft.name } })
+      .then((r) => {
+        if (!alive) return;
+        setScan(r);
+        if (r.suggestedSiteId && leedSites.some((s) => s.id === r.suggestedSiteId)) setSiteChoice((cur) => (touchedSite ? cur : r.suggestedSiteId));
+        if (r.suggestedTitle && !titleTouched) setTitle(r.suggestedTitle);
+        if (r.suggestedDocType && !typeTouched) setDocType(r.suggestedDocType);
+        if (r.suggestedDate && !dateTouched) setDocDate(r.suggestedDate);
+      })
+      .catch(() => { if (alive) setScan({ extractedText: "", suggestedSiteId: null }); })
+      .finally(() => { if (alive) setScanning(false); });
+    return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draft]);
+
+  const dirty = true; // a file is always selected while this modal is open
+  function requestClose() {
+    if (busy) return;
+    if (dirty && !window.confirm("Discard this paperwork? It hasn't been saved yet.")) return;
+    onClose();
+  }
+
+  async function save(e) {
+    e?.preventDefault();
+    if (!siteChoice) { setError("Select a LEED project."); return; }
+    setBusy(true); setError("");
+    try {
+      await api("/api/leed/documents", { method: "POST", body: {
+        file: draft.dataUrl, name: draft.name, siteId: siteChoice, title, docType, docDate, notes, extractedText: scan?.extractedText || "",
+      } });
+      onSaved();
+    } catch (err) { setError(err.message); setBusy(false); }
+  }
+
+  const matched = scan?.suggestedSiteId && leedSites.find((s) => s.id === scan.suggestedSiteId);
+  const isImage = /^data:image\//.test(draft.dataUrl);
+  return (
+    <div className="cd-back leed-doc-back" onMouseDown={requestClose}>
+      <form className="cd-modal leed-doc-modal" role="dialog" aria-modal="true" aria-label="Import / Scan LEED Paperwork" onMouseDown={(e) => e.stopPropagation()} onSubmit={save}>
+        <div className="leed-doc-head">
+          <h2>Import / Scan LEED Paperwork</h2>
+          <button type="button" className="btn secondary tiny" onClick={requestClose}>Cancel</button>
+        </div>
+        <p className="leed-doc-file muted">{isImage ? "Photo" : "File"}: {draft.name} · {fileSize(draft.file.size)}</p>
+        <p className={`leed-scan-status${matched ? " matched" : ""}`} role="status">
+          {scanning ? "Scanning paperwork…" : matched ? scan.suggestedReason : scan?.extractedText ? "No LEED project matched from the scan. Select the project below." : "Couldn't read text from this file. Select the LEED project below."}
+        </p>
+        <label className="field">
+          <span>LEED Project <span className="req">· required</span></span>
+          <select value={siteChoice} required onChange={(e) => { setSiteChoice(e.target.value); setTouchedSite(true); }} aria-label="LEED Project">
+            <option value="">Select a LEED project…</option>
+            {leedSites.map((s) => <option key={s.id} value={s.id}>{projectLabel(s)}{matched && s.id === matched.id ? " ★ matched" : ""}</option>)}
+          </select>
+        </label>
+        {!leedSites.length ? <p className="error">No LEED projects yet. Mark a job site as a LEED project on the Customers page first.</p> : null}
+        <label className="field">
+          <span>Document title</span>
+          <input value={title} maxLength={160} onChange={(e) => { setTitle(e.target.value); setTitleTouched(true); }} />
+        </label>
+        <div className="leed-doc-grid">
+          <label className="field">
+            <span>Document type</span>
+            <select value={docType} onChange={(e) => { setDocType(e.target.value); setTypeTouched(true); }}>
+              {LEED_DOC_TYPES.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+            </select>
+          </label>
+          <label className="field">
+            <span>Date <span className="muted">(optional)</span></span>
+            <input type="date" value={docDate} onChange={(e) => { setDocDate(e.target.value); setDateTouched(true); }} />
+          </label>
+        </div>
+        <label className="field">
+          <span>Notes <span className="muted">(optional)</span></span>
+          <textarea rows={2} value={notes} maxLength={2000} onChange={(e) => setNotes(e.target.value)} />
+        </label>
+        {scan?.extractedText ? (
+          <details className="leed-doc-text">
+            <summary>Scanned text</summary>
+            <pre>{scan.extractedText}</pre>
+          </details>
+        ) : null}
+        {error ? <p className="error" role="alert">{error}</p> : null}
+        <div className="cal-modal-actions">
+          <button type="submit" className="btn" disabled={!siteChoice || busy || scanning}>{busy ? "Saving…" : "Save to LEED project"}</button>
+          <button type="button" className="btn secondary" onClick={requestClose}>Cancel</button>
+        </div>
+      </form>
     </div>
   );
 }
