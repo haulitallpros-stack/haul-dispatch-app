@@ -103,3 +103,79 @@ export const TAPS = {
   straight_pickup: ["Navigate (marks en route)", "Arrived · take proof photo", "Can — tap to confirm", "Take ticket photo", "Save ticket"],
   hourly: ["Start timer", "Stop timer", "Finish hourly job"],
 };
+
+// ----- After the dump: "where next?" choices and the per-stop completion summary -----
+
+export const LEG_LABELS = {
+  return: "Returning to customer site",
+  next: "Heading to next stop",
+  yard: "Heading back to yard",
+};
+
+function yardFor(job, data = {}) {
+  const yards = (data.yards || []).filter((y) => y.active !== false);
+  const truck = (data.trucks || []).find((t) => t.id === job.truckId);
+  return (job.returnYardId && yards.find((y) => y.id === job.returnYardId))
+    || (job.effectiveReturnYardName && yards.find((y) => y.name === job.effectiveReturnYardName))
+    || (truck?.yardId && yards.find((y) => y.id === truck.yardId))
+    || yards.find((y) => y.isDefault)
+    || yards[0]
+    || (data.company?.yardLat != null ? { name: data.company.yardName || "Yard", address: data.company.yardAddress, lat: data.company.yardLat, lng: data.company.yardLng } : null);
+}
+
+// Next open stop after this one in route order (wraps to earlier open stops if this is last in order).
+export function nextOpenStop(jobs = [], jobId) {
+  const open = jobs.filter((j) => j.status !== "done" && j.status !== "cancelled");
+  const idx = open.findIndex((j) => j.id === jobId);
+  const others = open.filter((j) => j.id !== jobId);
+  if (!others.length) return null;
+  if (idx === -1) return others[0];
+  return open.slice(idx + 1).find((j) => j.id !== jobId) || others[0];
+}
+
+// Destination choices for "At the dump — where next?", with one marked recommended.
+export function dumpNextChoices(job, jobs = [], data = {}) {
+  if (!job || !TICKET_TYPES.has(job.jobType)) return [];
+  const next = nextOpenStop(jobs, job.id);
+  const yard = yardFor(job, data);
+  const choices = [];
+  if (job.jobType === "pickup_return") {
+    choices.push({ id: "return", title: "Return to customer site", name: job.customerName, address: job.address, lat: job.lat ?? null, lng: job.lng ?? null, detail: `${jobLabelSafe(job.jobType)} · bring the can back` });
+  }
+  if (next) {
+    choices.push({ id: "next", title: "Drop off at next location", name: next.customerName, address: next.address, lat: next.lat ?? null, lng: next.lng ?? null, detail: jobLabelSafe(next.jobType), nextJobId: next.id });
+  }
+  if (yard) {
+    choices.push({ id: "yard", title: "Back to the yard", name: yard.name || "Yard", address: yard.address || "", lat: yard.lat ?? null, lng: yard.lng ?? null, detail: job.jobType === "pickup_return" ? "" : "Leave the can at the yard" });
+  }
+  let recommended = null;
+  if (job.jobType === "pickup_return") recommended = "return";
+  else if (job.jobType === "swap" && next) recommended = "next";
+  else if (job.jobType === "straight_pickup" || !next) recommended = yard ? "yard" : (next ? "next" : null);
+  else if (next) recommended = "next";
+  return choices.map((c) => ({ ...c, recommended: c.id === recommended }));
+}
+
+function jobLabelSafe(type) {
+  return ({ dropoff: "Drop off", swap: "Swap", pickup_return: "Pickup & return", straight_pickup: "Pickup", hourly: "Hourly" })[type] || String(type || "").replaceAll("_", " ");
+}
+
+export function legBannerText(leg) {
+  if (!leg) return "";
+  if (leg.choice === "next") return `Heading to next stop: ${leg.name || ""}`.trim();
+  return LEG_LABELS[leg.choice] || "";
+}
+
+// One plain line of what completing this stop will do to the can(s).
+export function completionSummary(job, { full = "", empty = "" } = {}) {
+  const can = full || job?.dumpsterNumber || "";
+  const c = (n) => (n ? `Can ${n}` : "The can");
+  switch (job?.jobType) {
+    case "dropoff": return `${c(can)} will be marked On site`;
+    case "straight_pickup": return `${c(can)} will be marked Back in yard`;
+    case "pickup_return": return `${c(can)} dumped and returned · will be marked On site`;
+    case "swap": return `${c(can)} back in yard · ${empty ? `Can ${empty}` : "empty can"} on site`;
+    case "hourly": return "Hourly job will be marked complete";
+    default: return "This stop will be marked complete";
+  }
+}

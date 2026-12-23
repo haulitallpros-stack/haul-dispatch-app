@@ -17,7 +17,7 @@ import { byNumber, statusLabel } from "../model.js";
 import { tonsText } from "../tons.js";
 import NetWeightField from "../components/NetWeight.jsx";
 import { netFromOcr, netLbFromEntry, tonsFromLb } from "../tons.js";
-import { ISSUE_CHOICES, NEEDS_DUMP_SITE, TICKET_TYPES, doneMessage, jobWord, mainLabel, nextAfter, pickFocus, stepFor, ticketMissing } from "../driverFlow.js";
+import { ISSUE_CHOICES, NEEDS_DUMP_SITE, TICKET_TYPES, completionSummary, dumpNextChoices, hasTicket, legBannerText, doneMessage, jobWord, mainLabel, nextAfter, pickFocus, stepFor, ticketMissing } from "../driverFlow.js";
 import { DRIVE_SOURCE_LABEL, WEIGHT_CHOICES, fmtDollars, fmtRate, suggestDump, suggestionLeg } from "../dumpSuggest.js";
 import WeatherStrip from "../components/WeatherStrip.jsx";
 
@@ -84,6 +84,24 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
   const [canceling, setCanceling] = useState(null);
   const [ordering, setOrdering] = useState(false);
   const [fixing, setFixing] = useState(null); // job whose can is being corrected
+  const [legs, setLegs] = useState(() => { try { return JSON.parse(localStorage.getItem("hiap-driver-legs") || "{}"); } catch { return {}; } }); // stop id -> chosen next leg after the dump
+  const [whereNext, setWhereNext] = useState(null); // job id showing "At the dump — where next?"
+  const [confirmJob, setConfirmJob] = useState(null); // { jobId, hourly } showing "Is this job complete?"
+  const pendingBody = useRef({});
+  const [dumpStage, setDumpStage] = useState({}); // dump stops where the ticket step was skipped ("Add later")
+
+  function openConfirm(job, pending) {
+    if (pending) pendingBody.current[job.id] = pending;
+    setConfirmJob({ jobId: job.id, hourly: false });
+  } // completion payloads prepared before the confirmation
+  function saveLeg(jobId, leg) {
+    setLegs((cur) => {
+      const next = { ...cur };
+      if (leg) next[jobId] = leg; else delete next[jobId];
+      try { localStorage.setItem("hiap-driver-legs", JSON.stringify(next)); } catch { /* private mode */ }
+      return next;
+    });
+  }
   const [jobErrors, setJobErrors] = useState({});
   const [focusId, setFocusId] = useState(null);
   const [ticketFor, setTicketFor] = useState(null); // job id whose dump ticket is being added
@@ -402,7 +420,7 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
       .catch((e) => jobError(job.id, e.message));
   }
 
-  async function finish(job) {
+  async function finish(job, { readyToFinish = false } = {}) {
     const c = canState(job);
     const live = (data.dumpsters || []).filter((x) => !x.retired);
     const full = live.find((x) => norm(x.number) === norm(c.full));
@@ -425,15 +443,50 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
     if (MATERIAL_TYPES.has(job.jobType) && materialId) body.materialId = materialId;
     if (job.jobType === "swap") body.emptyDumpsterNumber = empty.number;
     if (NEEDS_DUMP_SITE.has(job.jobType) && !job.facilityId) body.facilityId = c.facilityId;
+    jobError(job.id, "");
+    // Dump-involved stops stay open through the dump: Finish leads to the ticket / "where next?" until the driver
+    // is back (a next leg chosen) or the ticket is already saved, and only then asks "Is this job complete?".
+    if (TICKET_TYPES.has(job.jobType)) {
+      if (!readyToFinish && !legs[job.id] && !hasTicket(job, attachments)) {
+        if (!dumpStage[job.id]) { setTicketFor(job.id); setTicketDraft(null); setFlash(null); return; }
+        setWhereNext(job.id);
+        return;
+      }
+    }
+    openConfirm(job, { body, full: full.number, empty: empty?.number || "", materialId });
+  }
+
+  // From the active-leg banner or the "where next?" sheet: validate the same way as Finish, then confirm.
+  async function requestFinishFromBanner(job) {
+    if (job.jobType === "hourly") return finishHourly(job);
+    setWhereNext(null);
+    setDumpStage((cur) => ({ ...cur, [job.id]: true }));
+    // Reuse finish's validation; it reads dumpStage, so pass the intent directly.
+    return finish(job, { readyToFinish: true });
+  }
+
+  async function completeConfirmed(job) {
+    const pending = pendingBody.current[job.id];
+    if (!pending) return;
+    const { body, full, empty, materialId } = pending;
+    setConfirmJob(null);
     setBusy("Finishing…");
     jobError(job.id, "");
+    const leg = legs[job.id];
     try {
       const result = await write(`/api/jobs/${job.id}`, "PATCH", body, patchJob(job.id, { status: "done", pendingDone: true, ...(MATERIAL_TYPES.has(job.jobType) && materialId ? { materialId, materialName: (data.materials || []).find((m) => m.id === materialId)?.name || "" } : {}), dumpsterNumber: full.number, emptyDumpsterNumber: empty?.number || job.emptyDumpsterNumber, issue: null }));
       setProofs((p) => { const next = { ...p }; delete next[job.id]; return next; });
       setCans((cur) => { const next = { ...cur }; delete next[job.id]; return next; });
       setMaterial(job.id, "");
       const text = result?.queued ? "Saved on this phone. It syncs when the signal comes back." : doneMessage({ ...job, dumpsterNumber: full.number }, result?.effect);
+      delete pendingBody.current[job.id];
+      saveLeg(job.id, null);
       afterDone(job, text);
+      if (leg?.choice === "next" && leg.nextJobId && jobs.some((j) => j.id === leg.nextJobId && j.status !== "done")) {
+        setTicketFor(null);
+        setFocusId(leg.nextJobId);
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      }
     } catch (err) {
       jobError(job.id, err.message || "Couldn't finish this stop. Try again.");
     } finally {
@@ -445,7 +498,7 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
     const word = jobWord(job.jobType);
     const title = `${word[0].toUpperCase()}${word.slice(1)} done`;
     setFocusId(null);
-    if (TICKET_TYPES.has(job.jobType)) {
+    if (TICKET_TYPES.has(job.jobType) && !hasTicket(job, data?.attachments || [])) {
       // Last step for swaps and pickups: the dump ticket. "Add later" never blocks.
       setTicketFor(job.id);
       setTicketDraft(null);
@@ -466,7 +519,12 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
     }
   }
 
-  async function finishHourly(job) {
+  function finishHourly(job) {
+    setConfirmJob({ jobId: job.id, hourly: true });
+  }
+
+  async function completeHourlyConfirmed(job) {
+    setConfirmJob(null);
     setBusy("Finishing…");
     jobError(job.id, "");
     try {
@@ -507,6 +565,7 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
       setTicketDraft(null);
       setTicketFor(null);
       showFlash({ jobId: job.id, title: "Ticket saved", text: `${tonsText(tonsFromLb(netLb))} net${result?.queued ? " · syncs when the signal comes back" : ""}` });
+      if (TICKET_TYPES.has(job.jobType)) { setFlash(null); setFocusId(job.id); setWhereNext(job.id); }
     } catch (err) {
       jobError(job.id, err.message);
     } finally {
@@ -515,9 +574,11 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
   }
 
   function ticketLater() {
+    const job = ticketFor ? jobs.find((j) => j.id === ticketFor) : null;
     setTicketDraft(null);
     setTicketFor(null);
     setFlash(null);
+    if (job && TICKET_TYPES.has(job.jobType)) { setDumpStage((cur) => ({ ...cur, [job.id]: true })); setFocusId(job.id); setWhereNext(job.id); }
   }
 
   async function submitIssue(job) {
@@ -626,6 +687,8 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
               estTons={estWeights[focus.id] ?? null} onEstTons={(t) => setEstWeights((w) => ({ ...w, [focus.id]: t }))} liveLegs={focusLiveLegs}
               onNavigate={() => startDriving(focus)} onRetake={() => openCamera({ kind: "proof", jobId: focus.id })}
               error={jobErrors[focus.id]}
+              leg={legs[focus.id] || null} onAtDump={() => setWhereNext(focus.id)} onReadyToFinish={() => requestFinishFromBanner(focus)}
+              onTicket={() => { setTicketFor(focus.id); setTicketDraft(null); setFlash(null); }} hasTicket={hasTicket(focus, attachments)}
             />
           )
         ) : null}
@@ -685,6 +748,21 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
       <input ref={camRef} className="cam-input" type="file" accept="image/*" capture="environment" onChange={onCameraFile} aria-hidden="true" tabIndex={-1} />
       <input ref={libRef} className="cam-input" type="file" accept="image/*" onChange={onCameraFile} aria-hidden="true" tabIndex={-1} />
 
+      {whereNext && jobs.find((j) => j.id === whereNext) ? (
+        <WhereNextSheet
+          job={jobs.find((j) => j.id === whereNext)} data={data} jobs={jobs} leg={legs[whereNext] || null}
+          onPick={(choice) => saveLeg(whereNext, choice)}
+          onComplete={() => { const j = jobs.find((x) => x.id === whereNext); setWhereNext(null); if (j) requestFinishFromBanner(j); }}
+          onClose={() => setWhereNext(null)}
+        />
+      ) : null}
+      {confirmJob && jobs.find((j) => j.id === confirmJob.jobId) ? (
+        <ConfirmCompleteSheet
+          job={jobs.find((j) => j.id === confirmJob.jobId)} hourly={confirmJob.hourly} cans={canState(jobs.find((j) => j.id === confirmJob.jobId))} busy={busy}
+          onYes={() => { const j = jobs.find((x) => x.id === confirmJob.jobId); if (confirmJob.hourly) completeHourlyConfirmed(j); else completeConfirmed(j); }}
+          onNo={() => setConfirmJob(null)}
+        />
+      ) : null}
       {sheet?.type === "issue" && sheetJob ? (
         <IssueSheet job={sheetJob} draft={issueDraft} setDraft={setIssueDraft} busy={busy} error={jobErrors[sheetJob.id]}
           onPhoto={() => openCamera({ kind: "issue", jobId: sheetJob.id })}
@@ -765,7 +843,7 @@ function pruneEmpty(obj = {}) {
 }
 
 // ----- Next stop: one big card -----
-function NextStop({ job, index, total, tz, data, cleared, step, proof, cans, setCan, estTons, onEstTons, liveLegs = null, onNavigate, onRetake, error, requirePhotos = true, onFixCan, material, onMaterial }) {
+function NextStop({ job, index, total, tz, data, cleared, step, proof, cans, setCan, estTons, onEstTons, liveLegs = null, onNavigate, onRetake, error, requirePhotos = true, onFixCan, material, onMaterial, leg = null, onAtDump, onReadyToFinish, onTicket, hasTicket: ticketSaved = false }) {
   const swap = job.jobType === "swap";
   const confirmRef = useRef(null);
   // Once the proof photo is in, bring the can check up above the big button.
@@ -785,6 +863,23 @@ function NextStop({ job, index, total, tz, data, cleared, step, proof, cans, set
       <h2 className="next-name">{job.customerName}</h2>
       <SiteTag job={job} className="next-site" />
       <p className="next-addr">{job.address}</p>
+      {cleared && TICKET_TYPES.has(job.jobType) && job.status !== "done" ? (
+        leg ? (
+          <div className="leg-banner" role="status">
+            <div className="leg-text"><strong>{legBannerText(leg)}</strong>{leg.address ? <span className="muted">{leg.name ? `${leg.name} · ` : ""}{leg.address}</span> : null}</div>
+            <div className="leg-actions">
+              <NavigateButton label="Navigate again" address={leg.address} lat={leg.lat} lng={leg.lng} />
+              <button type="button" className="btn green leg-finish" onClick={onReadyToFinish}>Ready to finish stop</button>
+              <button type="button" className="btn secondary tiny" onClick={onAtDump}>Change</button>
+            </div>
+          </div>
+        ) : (
+          <div className="at-dump-row">
+            <button type="button" className="btn secondary block" onClick={onAtDump}>At the dump — where next?</button>
+            {!ticketSaved ? <button type="button" className="btn secondary tiny" onClick={onTicket}>Add dump ticket</button> : <span className="chip">Ticket saved ✓</span>}
+          </div>
+        )
+      ) : null}
       {job.issue ? (
         <p className="flag-banner" role="status"><strong>⚑ Flagged for the office: {job.issue.reasonLabel}</strong>{job.issue.note ? ` — ${job.issue.note}` : ""}{job.issue.pending ? " · waiting to sync" : ""}. You can still finish it.</p>
       ) : null}
@@ -1374,6 +1469,69 @@ function DayPicker({ shown, today, tz, onPick }) {
         </label>
       </div>
       <button type="button" className="day-arrow" aria-label="Next day" onClick={() => onPick(addDays(shown, 1), today)}>›</button>
+    </div>
+  );
+}
+
+// ----- after the dump: where next? -----
+function WhereNextSheet({ job, data, jobs, leg, onPick, onComplete, onClose }) {
+  const choices = dumpNextChoices(job, jobs, data);
+  const cans = job.jobType === "swap"
+    ? [job.dumpsterNumber, job.emptyDumpsterNumber].filter(Boolean).map((n) => `Can ${n}`).join(" out · ") + (job.emptyDumpsterNumber ? " in" : "")
+    : job.dumpsterNumber ? `Can ${job.dumpsterNumber}` : "";
+  const open = job.status !== "done";
+  return (
+    <div className="sheet-back" onMouseDown={onClose}>
+      <div className="sheet where-next-sheet" role="dialog" aria-modal="true" aria-label="At the dump — where next?" onMouseDown={(e) => e.stopPropagation()}>
+        <div className="sheet-handle" aria-hidden="true" />
+        <div className="sheet-head"><h2>At the dump — where next?</h2><button type="button" className="btn secondary tiny" onClick={onClose}>Close</button></div>
+        <p className="wn-stop"><strong>{job.customerName}</strong> · <span className={`chip ${job.jobType}`}>{jobLabel(job.jobType)}</span>{cans ? <span>{cans}</span> : null}</p>
+        <div className="wn-choices">
+          {choices.map((c) => (
+            <div key={c.id} className={`wn-choice${c.recommended ? " recommended" : ""}${leg?.choice === c.id ? " picked" : ""}`}>
+              <div className="wn-choice-text">
+                <span className="wn-title">{c.title}{c.recommended ? <span className="wn-rec">Recommended</span> : null}</span>
+                <strong>{c.name}</strong>
+                {c.detail && c.id === "next" ? <span className="muted">{c.detail}</span> : null}
+                {c.address ? <span className="muted">{c.address}</span> : null}
+              </div>
+              <NavigateButton
+                label="Navigate" className="wn-nav"
+                address={c.address} lat={c.lat} lng={c.lng}
+                onGo={() => { onPick({ choice: c.id, name: c.name, address: c.address, lat: c.lat, lng: c.lng, nextJobId: c.nextJobId || null, at: new Date().toISOString() }); onClose(); }}
+              />
+            </div>
+          ))}
+          {!choices.length ? <p className="muted">No destination on file. Head back when you're ready.</p> : null}
+        </div>
+        {open ? <button type="button" className="btn green block wn-complete" onClick={onComplete}>Mark this stop complete now →</button> : null}
+        <button type="button" className="btn secondary block" onClick={onClose}>Stay on this stop</button>
+      </div>
+    </div>
+  );
+}
+
+// ----- per-stop completion confirmation -----
+function ConfirmCompleteSheet({ job, hourly, cans, busy, onYes, onNo }) {
+  const full = cans?.fullNumber || cans?.full || job.dumpsterNumber || "";
+  const empty = cans?.emptyNumber || cans?.empty || job.emptyDumpsterNumber || "";
+  return (
+    <div className="sheet-back" onMouseDown={onNo}>
+      <div className="sheet confirm-complete-sheet" role="dialog" aria-modal="true" aria-label="Is this job complete?" onMouseDown={(e) => e.stopPropagation()}>
+        <div className="sheet-handle" aria-hidden="true" />
+        <h2 className="cc-title">Is this job complete?</h2>
+        <div className="cc-stop">
+          <strong className="cc-name">{job.customerName}</strong>
+          <span><span className={`chip ${job.jobType}`}>{jobLabel(job.jobType)}</span></span>
+          <SiteTag job={job} />
+          <span className="muted">{job.address}</span>
+          {job.jobType === "swap" ? <span>{full ? `Can ${full}` : "Full can"} out · {empty ? `Can ${empty}` : "empty can"} in</span>
+            : job.jobType !== "hourly" ? <span>{full ? `Can ${full}` : "Can to confirm"}</span> : null}
+        </div>
+        <p className="cc-summary">{completionSummary(job, { full, empty })}</p>
+        <button type="button" className="btn green block cc-yes" disabled={!!busy} onClick={onYes}>Yes, mark job complete</button>
+        <button type="button" className="btn secondary block" onClick={onNo}>Not yet</button>
+      </div>
     </div>
   );
 }
