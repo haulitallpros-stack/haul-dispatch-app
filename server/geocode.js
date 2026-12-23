@@ -9,19 +9,24 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function lookup(address) {
-  const key = address.trim().toLowerCase();
-  const cached = db.prepare("SELECT lat, lng FROM geocode_cache WHERE address = ?").get(key);
-  if (cached) return { lat: cached.lat, lng: cached.lng };
+function cleanAddress(address) {
+  return String(address || "")
+    .replace(/\([^)]*\)/g, " ")
+    .replace(/\b(?:apt|apartment|unit|ste|suite|lot|bldg|building|spc|space)\.?\s*[a-z0-9-]+/gi, " ")
+    .replace(/#\s*[a-z0-9-]+/gi, " ")
+    .replace(/\s+,/g, ",").replace(/,\s*,+/g, ",")
+    .replace(/\s+/g, " ")
+    .trim();
+}
 
+async function queryNominatim(q) {
   const wait = Math.max(0, 1100 - (Date.now() - lastAt));
   if (wait) await sleep(wait);
   lastAt = Date.now();
-
   const url = new URL("https://nominatim.openstreetmap.org/search");
   url.searchParams.set("format", "json");
   url.searchParams.set("limit", "1");
-  url.searchParams.set("q", address);
+  url.searchParams.set("q", q);
   const res = await fetch(url, {
     headers: { "User-Agent": UA, Accept: "application/json" },
     signal: AbortSignal.timeout(8000),
@@ -31,11 +36,32 @@ async function lookup(address) {
   if (!Array.isArray(data) || !data[0]) return null;
   const lat = Number(data[0].lat);
   const lng = Number(data[0].lon);
-  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  return Number.isFinite(lat) && Number.isFinite(lng) ? { lat, lng } : null;
+}
+
+async function lookup(address) {
+  const key = address.trim().toLowerCase();
+  if (process.env.GEOCODE_MOCK_JSON) {
+    try {
+      const m = JSON.parse(process.env.GEOCODE_MOCK_JSON);
+      const hit = m[key] || m[cleanAddress(address).toLowerCase()] || m["*"];
+      if (hit && Number.isFinite(Number(hit.lat)) && Number.isFinite(Number(hit.lng))) return { lat: Number(hit.lat), lng: Number(hit.lng) };
+      return null;
+    } catch { return null; }
+  }
+  const cached = db.prepare("SELECT lat, lng FROM geocode_cache WHERE address = ?").get(key);
+  if (cached) return { lat: cached.lat, lng: cached.lng };
+
+  let pin = await queryNominatim(address);
+  if (!pin) {
+    const cleaned = cleanAddress(address);
+    if (cleaned && cleaned.toLowerCase() !== key) pin = await queryNominatim(cleaned);
+  }
+  if (!pin) return null;
   db.prepare(
     "INSERT INTO geocode_cache (address, lat, lng, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(address) DO UPDATE SET lat = excluded.lat, lng = excluded.lng, updated_at = excluded.updated_at",
-  ).run(key, lat, lng, nowIso());
-  return { lat, lng };
+  ).run(key, pin.lat, pin.lng, nowIso());
+  return pin;
 }
 
 export function geocode(address) {

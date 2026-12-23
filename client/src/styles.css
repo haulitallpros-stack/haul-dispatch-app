@@ -1311,3 +1311,6 @@ th { font-weight: 600; color: var(--muted); font-size: 14px; }
   .leed-paper-actions .btn { flex: 1 1 150px; }
   .leed-doc-grid { grid-template-columns: 1fr; }
 }
+
+.map-row-unpinned > .btn.secondary:first-child { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; text-align: left; }
+.map-row-addr { width: 100%; font-size: 12px; font-weight: 400; }

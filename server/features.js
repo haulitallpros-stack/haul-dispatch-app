@@ -294,10 +294,18 @@ export function linkBookingJob(id, jobId) {
 // Geocode cans/yards that have no coordinates yet (uses the cached, rate-limited Nominatim lookup).
 export async function fillMissingPins(geocode) {
   let filled = 0;
-  const cans = db.prepare("SELECT id, address FROM dumpsters WHERE retired = 0 AND (lat IS NULL OR lng IS NULL) AND address != '' LIMIT 25").all();
+  const cans = db.prepare(`SELECT d.id, d.address, d.site_id, s.lat AS site_lat, s.lng AS site_lng
+    FROM dumpsters d LEFT JOIN customer_sites s ON s.id = d.site_id
+    WHERE d.retired = 0 AND (d.lat IS NULL OR d.lng IS NULL) AND d.address != '' LIMIT 25`).all();
   for (const c of cans) {
-    const pin = await geocode(c.address).catch(() => null);
-    if (pin) { db.prepare("UPDATE dumpsters SET lat = ?, lng = ? WHERE id = ? AND address = ? AND lat IS NULL").run(pin.lat, pin.lng, c.id, c.address); filled += 1; }
+    const pin = (c.site_lat != null && c.site_lng != null)
+      ? { lat: c.site_lat, lng: c.site_lng }
+      : await geocode(c.address).catch(() => null);
+    if (pin) {
+      db.prepare("UPDATE dumpsters SET lat = ?, lng = ? WHERE id = ? AND address = ? AND (lat IS NULL OR lng IS NULL)").run(pin.lat, pin.lng, c.id, c.address);
+      if (c.site_id && c.site_lat == null) db.prepare("UPDATE customer_sites SET lat = ?, lng = ? WHERE id = ? AND lat IS NULL").run(pin.lat, pin.lng, c.site_id);
+      filled += 1;
+    }
   }
   const jobs = db.prepare("SELECT id, address FROM jobs WHERE status IN ('scheduled','en_route') AND (lat IS NULL OR lng IS NULL) AND address != '' LIMIT 25").all();
   for (const j of jobs) {

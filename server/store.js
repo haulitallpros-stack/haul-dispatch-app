@@ -1238,12 +1238,22 @@ export async function updateJob(id, input, user) {
     if (!photos && requirePhotos()) throw httpError(400, "Take a proof photo before completing this stop.");
   }
   if (becomingDone && merged.jobType === "hourly") closeOpenSegment(id, nowIso());
-  // Phone-GPS fallback: if a drop-off stop's address never geocoded, use the proof photo GPS or the phone's
-  // location sent at completion so the can still lands on the map. Never overwrites an existing pin.
+  // Coordinate fallback on drop completion: job coords -> linked site coords -> proof photo GPS -> phone GPS ->
+  // server-side address geocode. Never overwrites an existing pin, and ensures dropped cans land on the map.
   let gpsFallbackSite = null;
   if (becomingDone && ["dropoff", "swap", "pickup_return"].includes(fields.jobType) && (fields.lat == null || fields.lng == null)) {
+    const sitePin = fields.siteId ? db.prepare("SELECT lat, lng FROM customer_sites WHERE id = ?").get(fields.siteId) : null;
     const savedAtt = db.prepare("SELECT gps_lat, gps_lng FROM attachments WHERE job_id = ? AND kind = 'photo' AND gps_lat IS NOT NULL AND gps_lng IS NOT NULL ORDER BY created_at DESC LIMIT 1").get(id);
-    const pin = firstValidPin([[input.proof?.lat, input.proof?.lng], [savedAtt?.gps_lat, savedAtt?.gps_lng], [input.dropLat, input.dropLng]]);
+    let pin = firstValidPin([
+      [sitePin?.lat, sitePin?.lng],
+      [input.proof?.lat, input.proof?.lng],
+      [savedAtt?.gps_lat, savedAtt?.gps_lng],
+      [input.dropLat, input.dropLng],
+    ]);
+    if (!pin && fields.address) {
+      const geo = await geocode(fields.address).catch(() => null);
+      if (geo) pin = firstValidPin([[geo.lat, geo.lng]]);
+    }
     if (pin) {
       fields.lat = pin.lat;
       fields.lng = pin.lng;

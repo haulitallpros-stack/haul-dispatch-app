@@ -145,6 +145,76 @@ try {
   assert(near(c.lat, 47.4321) && near(c.lng, -122.1234), `existing geocoded pin preserved on dumpster: ${JSON.stringify(c)}`);
   assert(near(jobRow(jobD.id).lat, 47.4321), "existing geocoded pin preserved on job");
 
+  // 5. server-side geocode fallback on drop/swap completion + fillMissingPins backfill
+  {
+    const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), "haul-mapgeo-"));
+    const geoMock = {
+      "555 pine st, puyallup, wa 98371": { lat: 47.1854, lng: -122.2929 },
+      "777 cedar ave, buckley, wa 98321": { lat: 47.1631, lng: -122.0268 },
+    };
+    const c2 = spawn(process.execPath, ["server/index.js"], {
+      cwd: root,
+      env: { ...process.env, DATA_DIR: dir2, PORT: "0", GEOCODE_DISABLED: "0", GEOCODE_MOCK_JSON: JSON.stringify(geoMock), ROUTING_DISABLED: "1", NODE_ENV: "test", SEED_SAMPLE_DATA: "1" },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let l2 = "";
+    c2.stdout.on("data", (b) => { l2 += b; });
+    c2.stderr.on("data", (b) => { l2 += b; });
+    try {
+      const p2 = await new Promise((resolve, reject) => {
+        const t = setTimeout(() => reject(new Error("server2 did not start\n" + l2)), 15000);
+        c2.stdout.on("data", () => { const m = l2.match(/LISTENING (\d+)/); if (m) { clearTimeout(t); resolve(m[1]); } });
+        c2.on("exit", (code) => reject(new Error("server2 exited " + code + "\n" + l2)));
+      });
+      const req2 = () => {
+        let ck = "";
+        return async (pathname, opts = {}) => {
+          const res = await fetch(`http://127.0.0.1:${p2}${pathname}`, {
+            method: opts.method || "GET",
+            headers: { ...(opts.body ? { "Content-Type": "application/json" } : {}), ...(ck ? { Cookie: ck } : {}) },
+            body: opts.body ? JSON.stringify(opts.body) : undefined,
+          });
+          const sc = res.headers.getSetCookie?.() || [];
+          if (sc[0]) ck = sc[0].split(";")[0];
+          const data = await res.json().catch(() => null);
+          if (!res.ok) throw new Error(`${pathname} -> ${res.status} ${JSON.stringify(data)}`);
+          return data;
+        };
+      };
+      const a2 = req2(), d2 = req2();
+      await a2("/api/auth/login", { method: "POST", body: { username: "admin", password: process.env.ADMIN_PASSWORD || "dispatch" } });
+      await d2("/api/auth/login", { method: "POST", body: { driverId: "driver-maria", pin: "1234" } });
+      const st2 = await a2("/api/state");
+      const r2 = await d2("/api/my/route");
+      if (r2.pretripLock?.locked) {
+        await d2("/api/inspections", { method: "POST", body: { truckId: "truck-1", odometer: 84200, confirmed: true, signatureImage: tinyPng, performedAt: new Date().toISOString(), clientId: "geo-dvir", reviewedDefectIds: (r2.dvirReview?.["truck-1"] || []).map((x) => x.id), reviewConfirmed: true, reviewSignatureImage: tinyPng, results: r2.checklist.map((x) => ({ itemId: x.id, result: "pass", note: "" })) } });
+      }
+      // Create a swap job, then wipe its lat/lng in DB to simulate a job whose creation geocode failed
+      const cans2 = st2.dumpsters.filter((x) => !x.retired);
+      const full2 = cans2.find((x) => x.status === "on_site" && cans2.some((y) => y.status === "in_yard" && y.sizeId === x.sizeId && y.id !== x.id))
+        || cans2.find((x) => cans2.some((y) => y.sizeId === x.sizeId && y.id !== x.id));
+      const empty2 = cans2.find((x) => x.status === "in_yard" && x.sizeId === full2.sizeId && x.id !== full2.id)
+        || cans2.find((x) => x.sizeId === full2.sizeId && x.id !== full2.id);
+      const swap2 = (await a2("/api/jobs", { method: "POST", body: { customerName: "Geo Fallback Swap", address: "555 Pine St Suite 2B, Puyallup, WA 98371", jobType: "swap", sizeId: full2.sizeId, scheduledDate: st2.today, driverId: "driver-maria", truckId: "truck-1", dumpsterId: full2.id, emptyDumpsterId: empty2.id, facilityId: st2.facilities[0].id } })).job;
+      {
+        const db2 = new DatabaseSync(path.join(dir2, "haul.db"));
+        db2.prepare("UPDATE jobs SET lat = NULL, lng = NULL WHERE id = ?").run(swap2.id);
+        db2.prepare("UPDATE dumpsters SET status = 'on_site', address = '777 Cedar Ave, Buckley, WA 98321', lat = NULL, lng = NULL WHERE id = ?").run(cans2.find((x) => x.id !== full2.id && x.id !== empty2.id).id);
+        db2.close();
+      }
+      // Complete swap with NO photo GPS and NO phone GPS -> server geocode fallback (stripping Suite 2B) pins empty2!
+      await d2(`/api/jobs/${swap2.id}`, { method: "PATCH", body: { status: "done", dumpsterNumber: full2.number, emptyDumpsterNumber: empty2.number, facilityId: st2.facilities[0].id, proof: { file: tinyJpeg, takenAt: new Date().toISOString(), lat: null, lng: null } } });
+      const stAfter = await a2("/api/state");
+      const emptyAfter = stAfter.dumpsters.find((x) => x.id === empty2.id);
+      assert(emptyAfter.status === "on_site" && near(emptyAfter.lat, 47.1854) && near(emptyAfter.lng, -122.2929), `swap completion geocode fallback pinned empty can: ${JSON.stringify(emptyAfter)}`);
+      // Manual /api/map/geocode-missing backfills the unpinned on_site can
+      const fillOut = await a2("/api/map/geocode-missing", { method: "POST", body: {} });
+      assert(fillOut.filled >= 1 && fillOut.stillMissing === 0, `fillMissingPins backfilled unpinned can: ${JSON.stringify(fillOut)}`);
+    } finally {
+      c2.kill();
+      fs.rmSync(dir2, { recursive: true, force: true });
+    }
+  }
   console.log("weather-gps-check ok");
 } finally {
   child.kill();

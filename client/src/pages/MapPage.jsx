@@ -124,12 +124,20 @@ export default function MapPage() {
           </div>
         ) : null}
         {pinNote ? <p className="muted" role="status">{pinNote}</p> : null}
-        {data.dumpsters.filter((c) => !c.retired).slice().sort(byNumber).map((c) => (
-          <div key={c.id} className="map-list-row">
-            <button className="btn secondary" type="button" onClick={() => setFocus(c.id)}>{c.number} · {statusLabel(c.status)}{c.yardName && c.status === "in_yard" && (data.yards || []).filter((y) => y.active).length > 1 ? ` · ${c.yardName}` : ""}</button>
-            <button className="btn loc-btn" type="button" onClick={() => setLocating(c)}>Update location</button>
-          </div>
-        ))}
+        {data.dumpsters.filter((c) => !c.retired).slice().sort(byNumber).map((c) => {
+          const unpinned = c.lat == null || c.lng == null;
+          return (
+            <div key={c.id} className={`map-list-row${unpinned ? " map-row-unpinned" : ""}`}>
+              <button className="btn secondary" type="button" onClick={() => { if (unpinned) { setPinning(c); setPinNote(""); } else setFocus(c.id); }}>
+                <span>{c.number} · {statusLabel(c.status)}{c.yardName && c.status === "in_yard" && (data.yards || []).filter((y) => y.active).length > 1 ? ` · ${c.yardName}` : ""}</span>
+                {unpinned ? <span className="chip fac-no-chip">No pin</span> : null}
+                {unpinned && c.address ? <span className="muted map-row-addr">{c.address}</span> : null}
+              </button>
+              {unpinned ? <button className="btn secondary tiny" type="button" onClick={() => { setPinning(c); setPinNote(""); }}>Fix pin</button> : null}
+              <button className="btn loc-btn" type="button" onClick={() => setLocating(c)}>Update location</button>
+            </div>
+          );
+        })}
       </div>
       <div ref={el} className="map-canvas" />
       {locating ? (

@@ -814,6 +814,11 @@ export function start() {
     console.log(`LISTENING ${addr.port}`);
   });
   startNightlyBackups();
+  if ((process.env.GEOCODE_DISABLED !== "1" && process.env.NODE_ENV !== "test") || process.env.GEOCODE_MOCK_JSON) {
+    setTimeout(() => {
+      features.fillMissingPins(geocode).then((out) => { if (out?.filled) store.changed(); }).catch(() => {});
+    }, 1500);
+  }
   return server;
 }
 
