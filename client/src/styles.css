@@ -1250,6 +1250,28 @@ th { font-weight: 600; color: var(--muted); font-size: 14px; }
 .driver-app.sun .weather-details, .driver-app.sun .weather-where { color: #fff; }
 .weather-chunk { white-space: nowrap; }
 
+/* Compact driver day header so the current stop is on screen without scrolling. */
+.driver-v2 .day-head { display: flex; flex-direction: column; gap: 6px; margin-bottom: 6px; }
+.driver-v2 .offline-bar { margin: 0; padding: 6px 10px; min-height: 44px; }
+.driver-v2 .weather-strip { margin: 0; padding: 4px 8px; min-height: 44px; }
+.driver-v2 .weather-details, .driver-v2 .weather-where { display: none; }
+.driver-v2 .weather-refresh { width: 44px; height: 44px; }
+.driver-v2 .day-picker { margin: 0; grid-template-columns: 44px minmax(0, 1fr) 44px; gap: 6px; }
+.driver-v2 .day-picker .day-arrow { min-width: 44px; min-height: 44px; font-size: 28px; border-radius: 12px; }
+.driver-v2 .day-label { min-height: 44px; flex-direction: row; gap: 8px; padding: 4px 8px; }
+.driver-v2 .day-label .driver-date { font-size: 16px; }
+.driver-v2 .day-cal { display: none; }
+.driver-v2 .install-hint { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 13px; color: var(--muted); }
+.driver-v2 .install-hint .btn { min-height: 44px; }
+.driver-v2 .dvir-done { margin: 0; padding: 6px 10px; font-size: 13px; line-height: 1.3; }
+.driver-v2 .dvir-done a { min-height: 44px; display: inline-flex; align-items: center; }
+.driver-v2 .day-input { min-height: 44px; }
+.driver-v2 .topbar .btn.tiny { min-height: 44px; }
+.driver-v2 .stop-row.current { border-color: var(--green); box-shadow: inset 4px 0 0 var(--green); }
+.driver-v2 .stop-row-main span { white-space: normal; }
+.driver-v2 a.main-action { text-decoration: none; color: inherit; }
+.driver-v2 .can-pick .btn, .driver-v2 .material-btn { min-height: 44px; }
+
 /* ---------- Driver: after the dump / completion confirmation ---------- */
 .at-dump-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 10px 0 4px; }
 .at-dump-row .btn.block { flex: 1 1 200px; }

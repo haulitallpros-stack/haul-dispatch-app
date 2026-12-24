@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { api } from "../api.js";
 import { shrinkPhoto, stampText } from "../image.js";
 import { cacheRoute, flushQueue, pendingCount, readRoute, enqueue, listQueue, readProofDrafts, saveProofDraft } from "../offline.js";
-import { addDays, formatDay, formatLong, formatStamp, jobLabel, pretripLabel, PHOTO_LABELS } from "../model.js";
+import { addDays, formatDay, formatLong, formatStamp, jobLabel, pretripLabel, PHOTO_LABELS, preferredProvider } from "../model.js";
 import { Gallery } from "../components/Gallery.jsx";
 import { DvirForm } from "../components/Dvir.jsx";
 import NavigateButton from "../components/NavigateButton.jsx";
@@ -145,6 +145,7 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
   const [issueDraft, setIssueDraft] = useState({ reason: "", note: "", photo: null });
   const [extraDraft, setExtraDraft] = useState(null);
   const [sun, setSun] = useState(() => { try { return localStorage.getItem("hiap-sun") === "on"; } catch { return false; } });
+  const [hintHidden, setHintHidden] = useState(() => { try { return localStorage.getItem("hiap-install-hint") === "off"; } catch { return false; } });
   const [pickedDay, setPickedDay] = useState(readPickedDay); // "" = today
   const [dayMissing, setDayMissing] = useState(false); // offline and this day was never saved on the phone
   const pickedRef = useRef(pickedDay);
@@ -376,7 +377,8 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
   const needsPretrip = (data.pretrip?.trucks || []).some((t) => t.status === "missing");
   const clearedFor = (job) => !job.truckId || data.pretrip?.trucks?.find((t) => t.truckId === job.truckId)?.status === "done";
   const ticketJob = ticketFor ? jobs.find((j) => j.id === ticketFor) : null;
-  const focus = locked ? null : ticketJob || pickFocus(jobs, focusId);
+  const dumpFocus = !ticketJob ? jobs.find((j) => dumpStage[j.id] && j.status !== "done" && TICKET_TYPES.has(j.jobType) && (!focusId || focusId === j.id)) : null;
+  const focus = locked ? null : ticketJob || dumpFocus || pickFocus(jobs, focusId);
   const upcoming = locked ? [] : jobs.filter((j) => j.status !== "done" && j.id !== focus?.id);
   const doneToday = jobs.filter((j) => j.status === "done");
   const stopNo = (job) => jobs.findIndex((j) => j.id === job.id) + 1;
@@ -405,13 +407,11 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
   // ----- the steps -----
   function canState(job) {
     const live = (data.dumpsters || []).filter((c) => !c.retired);
-    const suggested = live.find((c) => c.id === job.dumpsterId);
-    const swap = job.jobType === "swap";
-    // On a swap the office sometimes picks the empty can it is sending (still in the yard) as the suggested can.
-    const suggestedIsEmpty = swap && suggested && suggested.status === "in_yard" && !job.emptyDumpsterNumber;
+    // dumpsterNumber is the full can being picked up. emptyDumpsterNumber is the empty can left on site.
+    // Do not swap those just because the assigned can is still marked in the yard.
     const base = {
-      full: suggestedIsEmpty ? "" : job.dumpsterNumber || "",
-      empty: job.emptyDumpsterNumber || (suggestedIsEmpty ? suggested.number : ""),
+      full: job.dumpsterNumber || "",
+      empty: job.emptyDumpsterNumber || "",
       editing: false,
       facilityId: job.facilityId || ((data.facilities || []).length === 1 ? data.facilities[0].id : ""),
     };
@@ -454,7 +454,8 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
       if (empty.id === full.id) return jobError(job.id, "The empty can has to be a different number than the full one.");
     }
     const chosenFacility = c.facilityId || job.facilityId || "";
-    if (NEEDS_DUMP_SITE.has(job.jobType) && !chosenFacility) return jobError(job.id, "Pick the dump site for this load.");
+    // Dump site is chosen on the dump step, after site work. Completion still needs one.
+    if (NEEDS_DUMP_SITE.has(job.jobType) && !chosenFacility && (readyToFinish || !TICKET_TYPES.has(job.jobType))) return jobError(job.id, "Pick the dump site for this load.");
     const materialId = materialFor(job);
     if (MATERIAL_TYPES.has(job.jobType) && !materialId) return jobError(job.id, "Pick the material being hauled away.");
     jobError(job.id, "");
@@ -649,7 +650,7 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
   }
 
   function ticketLater() {
-    const job = ticketFor ? jobs.find((j) => j.id === ticketFor) : null;
+    const job = (ticketFor ? jobs.find((j) => j.id === ticketFor) : null) || focus;
     setTicketDraft(null);
     setTicketFor(null);
     setFlash(null);
@@ -728,7 +729,12 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
           </div>
         ) : null}
         {dayMissing ? <p className="banner" role="status">You're offline and {formatDay(shownDay, tz)} isn't saved on this phone. It will load when the signal comes back.</p> : null}
-        {!isStandalone() ? <p className="muted install-hint">Add this page to your home screen. Stops, photos and tickets save on the phone and sync when the signal comes back.</p> : null}
+        {!isStandalone() && !hintHidden ? (
+          <p className="install-hint">
+            <span>Add to Home Screen so stops save offline.</span>
+            <button type="button" className="btn tiny secondary" onClick={() => { setHintHidden(true); try { localStorage.setItem("hiap-install-hint", "off"); } catch { /* private mode */ } }}>Hide</button>
+          </p>
+        ) : null}
         {locked ? <LockedLoads count={data.lockedJobs || 0} lock={data.pretripLock} needsPretrip={needsPretrip} queuedOos={queuedOos} onStart={() => { setShowPretrip(true); document.getElementById("pretrip-area")?.scrollIntoView({ behavior: "smooth" }); }} /> : null}
         <div id="pretrip-area" />
         {(data.pretrip?.trucks || []).map((truck) => (
@@ -748,7 +754,7 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
         ) : null}
 
         {focus && !(flash && !flash.ticket) ? (
-          ticketJob && ticketJob.id === focus.id ? (
+          (ticketJob && ticketJob.id === focus.id) || (dumpStage[focus.id] && TICKET_TYPES.has(focus.jobType) && focus.status !== "done" && !hasTicket(focus, attachments)) ? (
             <TicketCard job={focus} flash={flash?.jobId === focus.id ? flash : null} draft={ticketDraft?.jobId === focus.id ? ticketDraft : null}
               setDraft={setTicketDraft} facilities={data.facilities || []} error={jobErrors[focus.id]} busy={busy}
               materials={data.materials || []} material={materialFor(focus)} onMaterial={(id) => setMaterial(focus.id, id)}
@@ -763,7 +769,7 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
               onNavigate={() => startDriving(focus)} onRetake={() => openCamera({ kind: "proof", jobId: focus.id })}
               error={jobErrors[focus.id]}
               leg={legs[focus.id] || null} onAtDump={() => setWhereNext(focus.id)} onReadyToFinish={() => requestFinishFromBanner(focus)}
-              onTicket={() => { setTicketFor(focus.id); setTicketDraft(null); setFlash(null); }} hasTicket={hasTicket(focus, attachments)}
+              onTicket={() => { setTicketFor(focus.id); setTicketDraft(null); setFlash(null); }} hasTicket={hasTicket(focus, attachments)} dumpReady={!!dumpStage[focus.id]}
             />
           )
         ) : null}
@@ -776,22 +782,19 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
             onSaved={(msg) => setSyncNote(msg)} onClose={() => setOrdering(false)} />
         ) : null}
 
-        {!locked && upcoming.length ? (
-          <section className="stop-list" aria-label={notToday ? "Later this day" : "Later today"}>
-            <h3>{focus && focus.status !== "done" ? (notToday ? "Later this day" : "Later today") : "Open stops"}</h3>
-            {upcoming.map((job) => (
-              <div key={job.id} className="stop-row-wrap">
-              <button type="button" className={`stop-row${job.issue ? " flagged" : ""}`} onClick={() => { setFocusId(job.id); setTicketFor(null); setFlash(null); window.scrollTo({ top: 0, behavior: "smooth" }); }}>
+        {!locked && jobs.some((j) => j.status !== "done") ? (
+          <section className="stop-list" aria-label={notToday ? "Stops this day" : "Today's stops"}>
+            <h3>{notToday ? "Stops this day" : "Today's stops"}</h3>
+            {jobs.filter((j) => j.status !== "done").map((job) => (
+              <button key={job.id} type="button" className={`stop-row${job.issue ? " flagged" : ""}${focus?.id === job.id ? " current" : ""}`} onClick={() => { setFocusId(job.id); setTicketFor(null); setFlash(null); window.scrollTo({ top: 0, behavior: "smooth" }); }}>
                 <span className="stop-row-no">{stopNo(job)}</span>
                 <span className="stop-row-main">
                   <strong>{job.customerName}</strong>
-                  <span>{jobLabel(job.jobType)}{job.dumpsterNumber ? ` · Can ${job.dumpsterNumber}` : ""}{job.siteLabel ? ` · ${job.siteLabel}` : ""}</span>
+                  <span>{jobLabel(job.jobType)}{job.dumpsterNumber ? ` · Can ${job.dumpsterNumber}` : ""}{job.jobType === "swap" && job.emptyDumpsterNumber ? ` · empty ${job.emptyDumpsterNumber}` : ""}{job.siteLabel ? ` · ${job.siteLabel}` : ""}</span>
                   {job.issue ? <span className="flag-chip">⚑ {job.issue.reasonLabel}</span> : null}
                 </span>
-                <span className={`chip ${job.status}`}>{job.status === "en_route" ? "en route" : job.status}</span>
+                <span className={`chip ${job.status}`}>{focus?.id === job.id ? "current" : job.status === "en_route" ? "en route" : job.status}</span>
               </button>
-              <a className="btn secondary tiny stop-dir" href={navUrl("apple", { address: job.address, lat: job.lat, lng: job.lng })} target="_blank" rel="noreferrer" aria-label={`Directions to ${job.customerName}`}>Directions</a>
-            </div>
             ))}
           </section>
         ) : null}
@@ -809,7 +812,7 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
       {focus && !(flash && !flash.ticket) ? (
         <ActionBar
           job={focus} busy={busy} error={jobErrors[focus.id]}
-          mode={ticketJob && ticketJob.id === focus.id ? (ticketDraft?.jobId === focus.id ? "ticket_save" : "ticket_photo") : stepFor(focus, { proof: proofFor(focus, proofs, attachments), requirePhotos })}
+          mode={((ticketJob && ticketJob.id === focus.id) || (dumpStage[focus.id] && TICKET_TYPES.has(focus.jobType) && focus.status !== "done" && !hasTicket(focus, attachments))) ? (ticketDraft?.jobId === focus.id ? "ticket_save" : "ticket_photo") : stepFor(focus, { proof: proofFor(focus, proofs, attachments), requirePhotos })}
           cleared={clearedFor(focus)} cans={canState(focus)}
           onStart={() => startDriving(focus)} onArrived={() => arrived(focus)} onPhoto={() => openCamera({ kind: "proof", jobId: focus.id })}
           onFinish={() => finish(focus)} onDifferent={() => setCan(focus, { editing: true, full: focus.jobType === "swap" ? canState(focus).full : "" })}
@@ -826,7 +829,7 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
       {whereNext && jobs.find((j) => j.id === whereNext) ? (
         <WhereNextSheet
           job={jobs.find((j) => j.id === whereNext)} data={data} jobs={jobs} leg={legs[whereNext] || null}
-          onPick={(choice) => saveLeg(whereNext, choice)}
+          onPick={(choice) => { saveLeg(whereNext, choice); const j = jobs.find((x) => x.id === whereNext); setWhereNext(null); if (j) requestFinishFromBanner(j); }}
           onComplete={() => { const j = jobs.find((x) => x.id === whereNext); setWhereNext(null); if (j) requestFinishFromBanner(j); }}
           onClose={() => setWhereNext(null)}
         />
@@ -846,7 +849,7 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
       {sheet?.type === "more" && sheetJob ? (
         <MoreSheet job={sheetJob} data={data} files={filesFor(sheetJob.id)} cleared={clearedFor(sheetJob)} busy={busy} error={jobErrors[sheetJob.id]}
           extra={extraDraft?.jobId === sheetJob.id ? extraDraft : null} setExtra={setExtraDraft}
-          onPhoto={() => openCamera({ kind: "extra", jobId: sheetJob.id }, { library: true })} onSaveExtra={() => saveExtra(sheetJob)}
+          onPhoto={() => openCamera({ kind: "extra", jobId: sheetJob.id }, { library: true })} onSaveExtra={() => saveExtra(sheetJob)} onFixCan={() => { setSheet(null); setFixing(sheetJob); }}
           onSaveNote={(driverNotes) => write(`/api/jobs/${sheetJob.id}`, "PATCH", { driverNotes }, patchJob(sheetJob.id, { driverNotes })).then((r) => setSyncNote(r?.queued ? "Note saved on this phone." : "Note saved.")).catch((e) => jobError(sheetJob.id, e.message))}
           onLocate={setLocating} onTicket={() => { setSheet(null); setTicketFor(sheetJob.id); setTicketDraft(null); }}
           onCancelLoad={() => { setSheet(null); setCanceling(sheetJob); }} onClose={() => setSheet(null)} />
@@ -918,7 +921,7 @@ function pruneEmpty(obj = {}) {
 }
 
 // ----- Next stop: one big card -----
-function NextStop({ job, index, total, tz, data, cleared, step, proof, cans, setCan, estTons, onEstTons, liveLegs = null, onNavigate, onRetake, error, requirePhotos = true, onFixCan, material, onMaterial, leg = null, onAtDump, onReadyToFinish, onTicket, hasTicket: ticketSaved = false }) {
+function NextStop({ job, index, total, tz, data, cleared, step, proof, cans, setCan, estTons, onEstTons, liveLegs = null, onNavigate, onRetake, error, requirePhotos = true, onFixCan, material, onMaterial, leg = null, onAtDump, onReadyToFinish, onTicket, hasTicket: ticketSaved = false, dumpReady = false }) {
   const swap = job.jobType === "swap";
   const confirmRef = useRef(null);
   // Once the proof photo is in, bring the can check up above the big button.
@@ -938,20 +941,20 @@ function NextStop({ job, index, total, tz, data, cleared, step, proof, cans, set
       <h2 className="next-name">{job.customerName}</h2>
       <SiteTag job={job} className="next-site" />
       <p className="next-addr">{job.address}</p>
-      {cleared && TICKET_TYPES.has(job.jobType) && job.status !== "done" ? (
+      {cleared && TICKET_TYPES.has(job.jobType) && job.status !== "done" && dumpReady ? (
         leg ? (
           <div className="leg-banner" role="status">
             <div className="leg-text"><strong>{legBannerText(leg)}</strong>{leg.address ? <span className="muted">{leg.name ? `${leg.name} · ` : ""}{leg.address}</span> : null}</div>
             <div className="leg-actions">
               <NavigateButton label="Navigate again" address={leg.address} lat={leg.lat} lng={leg.lng} />
-              <button type="button" className="btn green leg-finish" onClick={onReadyToFinish}>Ready to finish stop</button>
+              <button type="button" className="btn green leg-finish" onClick={onReadyToFinish}>Is this job complete?</button>
               <button type="button" className="btn secondary tiny" onClick={onAtDump}>Change</button>
             </div>
           </div>
         ) : (
           <div className="at-dump-row">
-            <button type="button" className="btn secondary block" onClick={onAtDump}>At the dump — where next?</button>
-            {!ticketSaved ? <button type="button" className="btn secondary tiny" onClick={onTicket}>Add dump ticket</button> : <span className="chip">Ticket saved ✓</span>}
+            <button type="button" className="btn secondary block" onClick={onAtDump}>Where next?</button>
+            <span className="chip">Ticket saved ✓</span>
           </div>
         )
       ) : null}
@@ -962,8 +965,8 @@ function NextStop({ job, index, total, tz, data, cleared, step, proof, cans, set
         <div className="next-cans">
           {swap ? (
             <>
-              <div><span className="k">Pick up full</span><strong>{cans.fullNumber ? `Can ${cans.fullNumber}` : "Can to confirm"}</strong></div>
-              <div><span className="k">Leave empty</span><strong>{cans.emptyNumber ? `Can ${cans.emptyNumber}` : "Can to confirm"}</strong></div>
+              <div><span className="k">Full can picked up</span><strong>{cans.fullNumber ? `Can ${cans.fullNumber}` : "Can to confirm"}</strong></div>
+              <div><span className="k">Empty can left</span><strong>{cans.emptyNumber ? `Can ${cans.emptyNumber}` : "Can to confirm"}</strong></div>
             </>
           ) : (
             <div><span className="k">{job.jobType === "dropoff" ? "Drop" : "Pick up"}</span><strong>{job.dumpsterNumber ? `Can ${job.dumpsterNumber}` : "Can to confirm"}</strong></div>
@@ -972,14 +975,8 @@ function NextStop({ job, index, total, tz, data, cleared, step, proof, cans, set
         </div>
       ) : null}
       {job.notes ? <p className="next-notes"><span className="k">Office notes</span>{job.notes}</p> : null}
-      <div className="next-nav"><NavigateButton address={job.address} lat={job.lat} lng={job.lng} className="nav-big" onGo={onNavigate} /></div>
-      {facility && TICKET_TYPES.has(job.jobType) ? <p className="muted next-dump">Dump at <strong>{facility.name}</strong>{returnYard ? <> · back to <strong>{returnYard.name}</strong></> : null}</p> : null}
-      {!job.facilityId && TICKET_TYPES.has(job.jobType) ? (
-        <DumpSuggestCard
-          job={job} data={data} material={material} estTons={estTons} onEstTons={onEstTons} liveLegs={liveLegs}
-          selectedFacilityId={cans.facilityId} onSelect={(fid) => setCan({ facilityId: fid })}
-        />
-      ) : null}
+      {step !== "start" ? <div className="next-nav"><NavigateButton label="Navigate again" address={job.address} lat={job.lat} lng={job.lng} className="nav-big" onGo={onNavigate} /></div> : null}
+      {facility && TICKET_TYPES.has(job.jobType) ? <p className="muted next-dump">Dump after site work: <strong>{facility.name}</strong>{returnYard ? <> · back to <strong>{returnYard.name}</strong></> : null}</p> : null}
 
       {!cleared ? <p className="error" role="alert">Pre-trip status for {job.truckName || "this truck"}: {pretripLabel(truckStatus)}. You can't start or finish this stop yet.</p> : null}
 
@@ -994,8 +991,7 @@ function NextStop({ job, index, total, tz, data, cleared, step, proof, cans, set
         </ol>
       ) : null}
 
-      <p className="stop-directions"><a className="btn secondary tiny" href={navUrl("apple", { address: job.address, lat: job.lat, lng: job.lng })} target="_blank" rel="noreferrer">Directions (Apple Maps)</a></p>
-      {job.jobType !== "hourly" ? <p className="stop-directions can-fix-line">Can {job.dumpsterNumber || "—"}{job.jobType === "swap" && job.emptyDumpsterNumber ? ` out · ${job.emptyDumpsterNumber} in` : ""} <button type="button" className="btn secondary tiny" onClick={onFixCan}>Wrong dumpster? Change</button></p> : null}
+      {job.jobType === "swap" ? <p className="muted can-fix-line">Full can {cans.fullNumber || job.dumpsterNumber || "to confirm"} picked up · empty can {cans.emptyNumber || job.emptyDumpsterNumber || "to confirm"} left</p> : null}
       {(job.canChanges || []).length ? <p className="muted can-change-note">{canChangeText(job.canChanges[job.canChanges.length - 1], tz)}</p> : null}
       {!proof && !requirePhotos && job.arrivedAt && step === "confirm" ? (
         <p className="stop-directions"><button type="button" className="btn secondary tiny" onClick={onRetake}>Add photo (optional)</button></p>
@@ -1011,26 +1007,18 @@ function NextStop({ job, index, total, tz, data, cleared, step, proof, cans, set
         </div>
       ) : null}
 
-      {step === "confirm" ? (
+      {(step === "confirm" || step === "photo" || job.arrivedAt) && job.jobType !== "hourly" ? (
         <div className="can-confirm">
           {swap ? (
             <>
-              <CanPick label="Full can you're picking up" value={cans.full} cans={live} onChange={(full) => setCan({ full })} />
-              <CanPick label="Empty can you're leaving" value={cans.empty} cans={live} onChange={(empty) => setCan({ empty })} />
+              <CanPick label="Full can picked up" value={cans.full} cans={live} onChange={(full) => setCan({ full })} />
+              <CanPick label="Empty can left on site" value={cans.empty} cans={live} onChange={(empty) => setCan({ empty })} />
             </>
           ) : cans.editing || !cans.full ? (
             <CanField label="Can number painted on the can" value={cans.full} onChange={(full) => setCan({ full, editing: true })} cans={live} autoFocus={cans.editing} />
           ) : (
-            <p className="muted">Check the painted number matches <strong>{cans.full}</strong>, then tap the green button.</p>
+            <p className="muted">Check the painted number matches <strong>{cans.full}</strong>, then finish the site work.</p>
           )}
-          {NEEDS_DUMP_SITE.has(job.jobType) && !job.facilityId ? (
-            <label className="field"><span>Dump site</span>
-              <select value={cans.facilityId} onChange={(e) => setCan({ facilityId: e.target.value })}>
-                <option value="">Pick the dump site</option>
-                {(data.facilities || []).map((f) => <option key={f.id} value={f.id}>{f.name}</option>)}
-              </select>
-            </label>
-          ) : null}
           {MATERIAL_TYPES.has(job.jobType) ? <MaterialPick materials={data.materials || []} value={material} saved={job.materialId} onChange={onMaterial} /> : null}
         </div>
       ) : null}
@@ -1043,7 +1031,7 @@ function NextStop({ job, index, total, tz, data, cleared, step, proof, cans, set
 function DumpSuggestCard({ job, data, material = "", estTons = null, onEstTons, liveLegs = null, selectedFacilityId = "", onSelect }) {
   const [compareOpen, setCompareOpen] = useState(false);
   const suggestion = suggestDump({
-    job,
+    job: { ...job, facilityId: null },
     jobs: data.jobs || [],
     facilities: data.facilities || [],
     yards: data.yards || [],
@@ -1191,7 +1179,14 @@ function ActionBar({ requirePhotos = true, job, mode, cleared, cans, busy, error
   if (!cleared) main = big("Pre-trip needed", "finish today's DVIR first", () => {});
   else if (mode === "ticket_photo") { main = big("Take ticket photo", "dump ticket · tons", onTicketPhoto); side = <button type="button" className="btn secondary side-action" onClick={onTicketLater}>Add later</button>; }
   else if (mode === "ticket_save") { main = big("Save ticket", "check the tons first", onTicketSave, "green"); side = <button type="button" className="btn secondary side-action" disabled={!!busy} onClick={onTicketLater}>Add later</button>; }
-  else if (mode === "start") main = big(label.title, label.sub, onStart);
+  else if (mode === "start") {
+    const href = (job.address || job.lat != null) ? navUrl(preferredProvider(), { address: job.address, lat: job.lat, lng: job.lng }) : "";
+    main = href ? (
+      <a className="btn main-action" href={href} target="_blank" rel="noopener noreferrer" onClick={onStart}>
+        <span className="main-title">{busy || label.title}</span>{label.sub && !busy ? <span className="main-sub">{label.sub}</span> : null}
+      </a>
+    ) : big(label.title, label.sub, onStart);
+  }
   else if (mode === "arrive") main = big(label.title, label.sub, onArrived);
   else if (mode === "photo") main = big(label.title, label.sub, onPhoto);
   else if (mode === "confirm") {
@@ -1220,13 +1215,13 @@ function TicketCard({ job, flash, draft, setDraft, facilities, error, busy, mate
   const f = draft?.fields || {};
   const set = (key) => (e) => setDraft((d) => ({ ...d, fields: { ...(d?.fields || {}), [key]: e.target.value } }));
   const facilityId = f.facilityId ?? chosenFacilityId ?? job.facilityId ?? "";
-  const suggestion = !job.facilityId ? suggestDump({ job, jobs: data?.jobs || [], facilities, yards: data?.yards || [], settings: data?.settings || {}, materialId: material, estTons, tonnageAverages: data?.tonnageAverages || {}, liveLegs }) : null;
+  const suggestion = data ? suggestDump({ job: { ...job, facilityId: null }, jobs: data.jobs || [], facilities, yards: data.yards || [], settings: data.settings || {}, materialId: material, estTons, tonnageAverages: data.tonnageAverages || {}, liveLegs }) : null;
   return (
     <article className="next-stop ticket-card" aria-label="Dump ticket" data-q={job.customerName}>
       {flash ? (
         <div className="done-inline" role="status"><span className="done-check" aria-hidden="true">✓</span><div><strong>{flash.title}</strong><div>{flash.text}</div></div></div>
       ) : null}
-      <div className="next-top"><span className="next-kicker">Last step · dump ticket</span><span className={`chip ${job.jobType}`}>{jobLabel(job.jobType)}</span></div>
+      <div className="next-top"><span className="next-kicker">Dump step · ticket</span><span className={`chip ${job.jobType}`}>{jobLabel(job.jobType)}</span></div>
       <h2 className="next-name">{job.customerName}</h2>
       <SiteTag job={job} className="next-site" />
       {!draft && facilityId && job.status !== "done" ? (() => {
@@ -1236,10 +1231,10 @@ function TicketCard({ job, flash, draft, setDraft, facilities, error, busy, mate
       {!draft ? (
         <>
           <p className="muted">Snap the scale ticket. The app reads the tons; you check them and save. No ticket yet? Tap <strong>Add later</strong>; the stop shows "ticket missing" until it's added.</p>
-          {!job.facilityId && data ? (
+          {data ? (
             <DumpSuggestCard
               job={job} data={data} material={material} estTons={estTons} onEstTons={onEstTons} liveLegs={liveLegs}
-              selectedFacilityId={chosenFacilityId} onSelect={(fid) => onPickFacility?.(fid)}
+              selectedFacilityId={chosenFacilityId || job.facilityId} onSelect={(fid) => onPickFacility?.(fid)}
             />
           ) : null}
         </>
@@ -1347,7 +1342,7 @@ function IssueSheet({ job, draft, setDraft, busy, error, onPhoto, onSubmit, onCa
 }
 
 // ----- More: notes, extra photos, can location, dump directions, cancel -----
-function MoreSheet({ job, data, files, cleared, busy, error, extra, setExtra, onPhoto, onSaveExtra, onSaveNote, onLocate, onTicket, onCancelLoad, onClose }) {
+function MoreSheet({ job, data, files, cleared, busy, error, extra, setExtra, onPhoto, onSaveExtra, onSaveNote, onLocate, onTicket, onFixCan, onCancelLoad, onClose }) {
   const facility = (data.facilities || []).find((f) => f.id === job.facilityId);
   const yard = job.effectiveReturnYardName ? (data.yards || []).find((y) => y.name === job.effectiveReturnYardName) : null;
   const can = (data.dumpsters || []).find((c) => c.id === job.dumpsterId);
@@ -1357,6 +1352,7 @@ function MoreSheet({ job, data, files, cleared, busy, error, extra, setExtra, on
         <div className="sheet-handle" aria-hidden="true" />
         <div className="sheet-head"><h2>{job.customerName}</h2><button type="button" className="btn secondary tiny" onClick={onClose}>Close</button></div>
         {job.customerPhone ? <a className="btn secondary block" href={`tel:${job.customerPhone}`}>Call {job.customerPhone}</a> : null}
+        {job.jobType !== "hourly" && onFixCan ? <button type="button" className="btn secondary block" onClick={onFixCan}>Wrong dumpster? Change can</button> : null}
         {facility ? (
           <div className="more-row"><div><span className="k">Dump site</span><strong>{facility.name}</strong><div className="muted">{facility.address}{job.facilityPhone ? ` · ${job.facilityPhone}` : ""}</div></div><NavigateButton label="Directions" address={facility.address} lat={facility.lat} lng={facility.lng} /></div>
         ) : null}
@@ -1554,9 +1550,10 @@ function DayPicker({ shown, today, tz, onPick }) {
 
 // ----- after the dump: where next? -----
 function WhereNextSheet({ job, data, jobs, leg, onPick, onComplete, onClose }) {
+  // onComplete asks the one completion question after the driver has chosen where next.
   const choices = dumpNextChoices(job, jobs, data);
   const cans = job.jobType === "swap"
-    ? [job.dumpsterNumber, job.emptyDumpsterNumber].filter(Boolean).map((n) => `Can ${n}`).join(" out · ") + (job.emptyDumpsterNumber ? " in" : "")
+    ? `Full can ${job.dumpsterNumber || "—"} picked up · empty can ${job.emptyDumpsterNumber || "—"} left`
     : job.dumpsterNumber ? `Can ${job.dumpsterNumber}` : "";
   const open = job.status !== "done";
   return (
@@ -1583,7 +1580,7 @@ function WhereNextSheet({ job, data, jobs, leg, onPick, onComplete, onClose }) {
           ))}
           {!choices.length ? <p className="muted">No destination on file. Head back when you're ready.</p> : null}
         </div>
-        {open ? <button type="button" className="btn green block wn-complete" onClick={onComplete}>Mark this stop complete now →</button> : null}
+        {open ? <button type="button" className="btn green block wn-complete" onClick={onComplete}>Continue</button> : null}
         <button type="button" className="btn secondary block" onClick={onClose}>Stay on this stop</button>
       </div>
     </div>
@@ -1604,7 +1601,7 @@ function ConfirmCompleteSheet({ job, hourly, cans, busy, onYes, onNo }) {
           <span><span className={`chip ${job.jobType}`}>{jobLabel(job.jobType)}</span></span>
           <SiteTag job={job} />
           <span className="muted">{job.address}</span>
-          {job.jobType === "swap" ? <span>{full ? `Can ${full}` : "Full can"} out · {empty ? `Can ${empty}` : "empty can"} in</span>
+          {job.jobType === "swap" ? <span>Full can {full || "—"} picked up · empty can {empty || "—"} left</span>
             : job.jobType !== "hourly" ? <span>{full ? `Can ${full}` : "Can to confirm"}</span> : null}
         </div>
         <p className="cc-summary">{completionSummary(job, { full, empty })}</p>
