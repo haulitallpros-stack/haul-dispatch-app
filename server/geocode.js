@@ -39,6 +39,28 @@ async function queryNominatim(q) {
   return Number.isFinite(lat) && Number.isFinite(lng) ? { lat, lng } : null;
 }
 
+async function queryCensus(q) {
+  try {
+    const url = new URL("https://geocoding.geo.census.gov/geocoder/locations/onelineaddress");
+    url.searchParams.set("address", q);
+    url.searchParams.set("benchmark", "Public_AR_Current");
+    url.searchParams.set("format", "json");
+    const res = await fetch(url, {
+      headers: { "User-Agent": UA, Accept: "application/json" },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const match = data?.result?.addressMatches?.[0]?.coordinates;
+    if (!match) return null;
+    const lat = Number(match.y);
+    const lng = Number(match.x);
+    return Number.isFinite(lat) && Number.isFinite(lng) ? { lat, lng } : null;
+  } catch {
+    return null;
+  }
+}
+
 async function lookup(address) {
   const key = address.trim().toLowerCase();
   if (process.env.GEOCODE_MOCK_JSON) {
@@ -52,11 +74,11 @@ async function lookup(address) {
   const cached = db.prepare("SELECT lat, lng FROM geocode_cache WHERE address = ?").get(key);
   if (cached) return { lat: cached.lat, lng: cached.lng };
 
+  const cleaned = cleanAddress(address);
   let pin = await queryNominatim(address);
-  if (!pin) {
-    const cleaned = cleanAddress(address);
-    if (cleaned && cleaned.toLowerCase() !== key) pin = await queryNominatim(cleaned);
-  }
+  if (!pin && cleaned && cleaned.toLowerCase() !== key) pin = await queryNominatim(cleaned);
+  // US Census geocoder handles US addresses typed without commas (e.g. "1234 Main St SW Lakewood WA 98499").
+  if (!pin) pin = await queryCensus(cleaned || address);
   if (!pin) return null;
   db.prepare(
     "INSERT INTO geocode_cache (address, lat, lng, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(address) DO UPDATE SET lat = excluded.lat, lng = excluded.lng, updated_at = excluded.updated_at",

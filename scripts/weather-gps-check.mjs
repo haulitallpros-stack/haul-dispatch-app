@@ -210,6 +210,16 @@ try {
       // Manual /api/map/geocode-missing backfills the unpinned on_site can
       const fillOut = await a2("/api/map/geocode-missing", { method: "POST", body: {} });
       assert(fillOut.filled >= 1 && fillOut.stillMissing === 0, `fillMissingPins backfilled unpinned can: ${JSON.stringify(fillOut)}`);
+      // PATCH /api/dumpsters moving an in_yard can to an un-geocodable on_site address must clear yard coords (never pin an on_site can at the yard)
+      const yCan = stAfter.dumpsters.find((x) => !x.retired && x.status === "in_yard" && x.lat != null);
+      assert(yCan, "need an in_yard can with yard coords");
+      const movedUnpin = await a2(`/api/dumpsters/${yCan.id}`, {
+        method: "PATCH",
+        body: { status: "on_site", customerName: "Manual Move Co", address: "99999 Unlisted Lane, Nowhere, WA 99999" },
+      });
+      assert(movedUnpin.dumpster.lat === null && movedUnpin.dumpster.lng === null, `on_site can must clear yard coords on geocode miss: ${JSON.stringify(movedUnpin)}`);
+      const movedBack = await a2(`/api/dumpsters/${yCan.id}`, { method: "PATCH", body: { status: "in_yard" } });
+      assert(movedBack.dumpster.lat != null && movedBack.dumpster.customerName === "", `moving back to in_yard restores yard coords and clears customer: ${JSON.stringify(movedBack)}`);
     } finally {
       c2.kill();
       fs.rmSync(dir2, { recursive: true, force: true });

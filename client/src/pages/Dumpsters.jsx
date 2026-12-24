@@ -131,7 +131,7 @@ export default function Dumpsters() {
       <input className="search" placeholder="Search number, customer, address" value={q} onChange={(e) => setQ(e.target.value)} />
       <div className="filters">
         {["all", "in_yard", "on_site", "at_dump", "needs_repair", "retired"].map((id) => (
-          <button key={id} className="btn tiny secondary" type="button" aria-pressed={status === id} onClick={() => setStatus(id)}>{id === "all" ? "All" : statusLabel(id === "retired" ? "needs_repair" : id).replace("Needs repair", "Retired") === "Needs repair" && id === "retired" ? "Retired" : id === "retired" ? "Retired" : statusLabel(id)}</button>
+          <button key={id} className="btn tiny secondary" type="button" aria-pressed={status === id} onClick={() => setStatus(id)}>{id === "all" ? `All (${active.length})` : id === "retired" ? `Retired (${retired.length})` : `${statusLabel(id)} (${active.filter((c) => c.status === id).length})`}</button>
         ))}
       </div>
       {multiYard ? (
@@ -150,8 +150,9 @@ export default function Dumpsters() {
               <span className="chip">{can.sizeLabel}</span>
               <span className="chip">{can.retired ? "Retired" : statusLabel(can.status)}</span>
               {can.yardName && ["in_yard", "needs_repair"].includes(can.status) ? <span className="chip yard-chip">{can.yardName}</span> : null}
+              {!can.retired && (can.lat == null || can.lng == null) ? <span className="chip fac-no-chip">No map pin</span> : null}
             </div>
-            <div>{can.customerName || "No customer"} · {can.address}</div>
+            <div>{can.status === "on_site" ? `${can.customerName || "No customer"} · ` : can.customerName ? `${can.customerName} · ` : ""}{can.address}</div>
             <div className="muted">{sitLabel(can)}{can.facilityName ? ` · ${can.facilityName}` : ""}</div>
             <div className="row-actions">
               <button className="btn tiny loc-btn" type="button" onClick={() => setLocating(can)}>Update location</button>
@@ -175,7 +176,7 @@ export default function Dumpsters() {
         />
       ) : null}
       {creating ? <CanForm onClose={() => setCreating(false)} /> : null}
-      {editing ? <CanForm can={editing} onClose={() => setEditing(null)} /> : null}
+      {editing ? <CanForm can={data.dumpsters.find((c) => c.id === editing.id) || editing} onClose={() => setEditing(null)} /> : null}
       {renaming ? (
         <Drawer title="Edit can numbers" onClose={() => setRenaming(false)}>
           <p>These are the painted numbers. Change any of them in one pass — they have to stay unique.</p>
@@ -196,6 +197,16 @@ export default function Dumpsters() {
 function CanForm({ can, onClose }) {
   const { data, reload, notify } = useYard();
   const [form, setForm] = useState(can || { number: "", sizeId: data.sizes.find((s) => s.active)?.id || "", status: "in_yard", customerName: "", address: data.company.yardAddress, yardId: "", facilityId: "", notes: "", locationSince: data.today });
+  // Keep location fields in sync if the user uses "Update location" inside this drawer.
+  useEffect(() => {
+    if (!can) return;
+    setForm((f) => ({
+      ...f,
+      status: can.status, customerName: can.customerName || "", address: can.address || "",
+      yardId: can.yardId || "", facilityId: can.facilityId || "", lat: can.lat, lng: can.lng,
+      locationSince: can.locationSince || f.locationSince, droppedAt: can.droppedAt || null,
+    }));
+  }, [can?.updatedAt]);
   const yardChoices = (data.yards || []).filter((y) => y.active || y.id === can?.yardId);
   const [files, setFiles] = useState([]);
   const [error, setError] = useState("");

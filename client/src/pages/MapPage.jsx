@@ -15,6 +15,8 @@ export default function MapPage() {
   const layerRef = useRef(null);
   const fitted = useRef(false);
   const [focus, setFocus] = useState("");
+  const [statusFilter, setStatusFilter] = useState("all");
+  const lastFocusedRef = useRef("");
   const [locating, setLocating] = useState(null);
   const [pinning, setPinning] = useState(null); // can whose pin is being moved by hand
   const [pinNote, setPinNote] = useState("");
@@ -75,21 +77,22 @@ export default function MapPage() {
       layer.addLayer(marker);
       points.push([y.lat, y.lng]);
     }
-    const placed = spread(data.dumpsters.filter((c) => !c.retired && c.lat != null && c.lng != null));
+    const placed = spread(data.dumpsters.filter((c) => !c.retired && c.lat != null && c.lng != null && (statusFilter === "all" || c.status === statusFilter)));
     for (const can of placed) {
       const marker = L.circleMarker([can.lat, can.lng], { radius: 9, color: "#231f20", weight: 1, fillColor: COLORS[can.status], fillOpacity: 0.95 });
       marker.bindPopup(`<strong>${escapeHtml(can.number)}</strong> · ${escapeHtml(can.sizeLabel)}<br>${escapeHtml(statusLabel(can.status))}${can.yardName && ["in_yard", "needs_repair"].includes(can.status) ? ` · ${escapeHtml(can.yardName)}` : ""}<br>${escapeHtml(can.address || "")}${can.status === "on_site" && can.customerName ? `<br>Customer: <strong>${escapeHtml(can.customerName)}</strong>` : ""}${can.status === "on_site" && can.siteLabel ? `<br>Site: ${escapeHtml(can.siteLabel)}` : ""}${can.status === "on_site" ? `<br>Dropped: ${escapeHtml(dropDate(can))}` : ""}${can.pinManual ? "<br><em>Pin placed by hand</em>" : ""}<br>${escapeHtml(sitLabel(can))}<br><button type="button" class="btn tiny map-loc-btn" data-loc-id="${escapeHtml(can.id)}">Update location</button> <button type="button" class="btn tiny secondary map-loc-btn" data-pin-id="${escapeHtml(can.id)}">Fix pin</button>`);
-      marker.on("click", () => setFocus(can.id));
+      marker.on("click", () => { lastFocusedRef.current = can.id; setFocus(can.id); });
       layer.addLayer(marker);
       points.push([can.lat, can.lng]);
-      if (can.id === focus) {
+      if (can.id === focus && lastFocusedRef.current !== focus) {
+        lastFocusedRef.current = focus;
         map.setView([can.lat, can.lng], 14);
         marker.openPopup();
         if (window.innerWidth < 900) el.current?.scrollIntoView({ behavior: "smooth", block: "start" });
       }
     }
     if (!fitted.current && points.length) { map.fitBounds(points, { padding: [28, 28], maxZoom: 12 }); fitted.current = true; }
-  }, [data, focus]);
+  }, [data, focus, statusFilter]);
   useEffect(() => {
     const node = el.current;
     if (!node) return undefined;
@@ -114,6 +117,18 @@ export default function MapPage() {
       <div className="list" style={{ maxHeight: "70vh", overflow: "auto" }}>
         <h1 style={{ fontFamily: "var(--display)", margin: 0 }}>Where the cans are</h1>
         {(() => { const missing = data.dumpsters.filter((c) => !c.retired && (c.lat == null || c.lng == null)); return missing.length ? <p className="banner">{missing.length} can{missing.length === 1 ? " has" : "s have"} no map location: {missing.map((c) => c.number).join(", ")}.</p> : null; })()}
+        {(() => {
+          const liveCans = data.dumpsters.filter((c) => !c.retired);
+          const onSiteN = liveCans.filter((c) => c.status === "on_site").length;
+          const yardN = liveCans.filter((c) => c.status === "in_yard").length;
+          return (
+            <div className="filters" style={{ margin: "6px 0" }}>
+              {[["all", `All (${liveCans.length})`], ["on_site", `On site (${onSiteN})`], ["in_yard", `In yard (${yardN})`]].map(([id, lbl]) => (
+                <button key={id} className="btn tiny secondary" type="button" aria-pressed={statusFilter === id} onClick={() => setStatusFilter(id)}>{lbl}</button>
+              ))}
+            </div>
+          );
+        })()}
         <div className="row-actions"><button className="btn secondary tiny" type="button" onClick={geocodeMissing}>Find missing locations</button></div>
         {pinning ? (
           <div className="panel pin-fix">
@@ -124,11 +139,11 @@ export default function MapPage() {
           </div>
         ) : null}
         {pinNote ? <p className="muted" role="status">{pinNote}</p> : null}
-        {data.dumpsters.filter((c) => !c.retired).slice().sort(byNumber).map((c) => {
+        {data.dumpsters.filter((c) => !c.retired && (statusFilter === "all" || c.status === statusFilter)).slice().sort(byNumber).map((c) => {
           const unpinned = c.lat == null || c.lng == null;
           return (
             <div key={c.id} className={`map-list-row${unpinned ? " map-row-unpinned" : ""}`}>
-              <button className="btn secondary" type="button" onClick={() => { if (unpinned) { setPinning(c); setPinNote(""); } else setFocus(c.id); }}>
+              <button className="btn secondary" type="button" onClick={() => { if (unpinned) { setPinning(c); setPinNote(""); } else { lastFocusedRef.current = ""; setFocus(c.id); } }}>
                 <span>{c.number} · {statusLabel(c.status)}{c.yardName && c.status === "in_yard" && (data.yards || []).filter((y) => y.active).length > 1 ? ` · ${c.yardName}` : ""}</span>
                 {unpinned ? <span className="chip fac-no-chip">No pin</span> : null}
                 {unpinned && c.address ? <span className="muted map-row-addr">{c.address}</span> : null}

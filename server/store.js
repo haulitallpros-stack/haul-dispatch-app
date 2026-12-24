@@ -955,11 +955,12 @@ export async function updateDumpster(id, input) {
   const status = input.status !== undefined ? assertEnum(input.status, DUMPSTER_STATUSES, "Status") : existing.status;
   const saved = await dumpsterLocation(status, { ...existingToInput(existing), ...input }, existing);
   try {
+    const keepSiteId = status === "on_site" && existing.status === "on_site" && normAddress(saved.address) === normAddress(existing.address) ? existing.site_id : null;
     db.prepare(
-      `UPDATE dumpsters SET number=?, size_id=?, status=?, customer_name=?, address=?, lat=?, lng=?, facility_id=?, location_since=?, notes=?, yard_id=?, updated_at=?, site_id=NULL WHERE id=?`,
+      `UPDATE dumpsters SET number=?, size_id=?, status=?, customer_name=?, address=?, lat=?, lng=?, facility_id=?, location_since=?, notes=?, yard_id=?, updated_at=?, site_id=? WHERE id=?`,
     ).run(
       number, sizeId, status, saved.customerName, saved.address, saved.lat, saved.lng,
-      saved.facilityId, saved.locationSince, saved.notes, saved.yardId, nowIso(), id,
+      saved.facilityId, saved.locationSince, saved.notes, saved.yardId, nowIso(), keepSiteId, id,
     );
     if (input.droppedAt !== undefined) {
       let droppedAt = null;
@@ -1091,18 +1092,16 @@ async function dumpsterLocation(status, input, existing) {
   let locationSince = existing?.location_since || companyToday();
   if (input.locationSince) locationSince = assertDate(input.locationSince, "On site since");
   else if (moved) locationSince = companyToday();
-  if ((status === "on_site" || (status !== "in_yard" && status !== "needs_repair" && status !== "at_dump")) && address && address !== existing?.address) {
-    const pin = await geocode(address);
-    if (pin) {
-      lat = pin.lat;
-      lng = pin.lng;
-    }
-  }
-  if (status === "on_site" && address !== existing?.address) {
-    const pin = await geocode(address);
-    if (pin) {
-      lat = pin.lat;
-      lng = pin.lng;
+  if (status === "on_site" && address) {
+    const addrChanged = !existing || existing.status !== "on_site" || normAddress(address) !== normAddress(existing.address);
+    const hasExplicitPin = input.lat != null && input.lng != null && (!existing || input.lat !== existing.lat || input.lng !== existing.lng);
+    if (addrChanged && !hasExplicitPin) {
+      const pin = await geocode(address).catch(() => null);
+      lat = pin ? pin.lat : null;
+      lng = pin ? pin.lng : null;
+    } else if ((lat == null || lng == null) && !hasExplicitPin) {
+      const pin = await geocode(address).catch(() => null);
+      if (pin) { lat = pin.lat; lng = pin.lng; }
     }
   }
   return { customerName, address, lat, lng, facilityId, locationSince, notes, yardId };
