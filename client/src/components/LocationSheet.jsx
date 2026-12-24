@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { api } from "../api.js";
 import { formatStamp, sitLabel, statusLabel } from "../model.js";
+import { MiniPinMap } from "./PinSheet.jsx";
 
 function todayKey(tz = "America/Los_Angeles") {
   return new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
@@ -14,6 +15,10 @@ export default function LocationSheet({ can, facilities = [], customers = [], ya
   const [results, setResults] = useState([]);
   const [searching, setSearching] = useState(false);
   const [picked, setPicked] = useState(null); // { address, lat, lng }
+  const [searchedOnce, setSearchedOnce] = useState(false);
+  const [showPinMap, setShowPinMap] = useState(false);
+  const [manualPin, setManualPin] = useState(null); // { lat, lng }
+  const [coordInput, setCoordInput] = useState("");
   const [facilityId, setFacilityId] = useState("");
   const activeYards = yards.filter((y) => y.active !== false);
   // One yard: it is picked automatically. Several: start on the can's own yard, else the default.
@@ -40,13 +45,14 @@ export default function LocationSheet({ can, facilities = [], customers = [], ya
   const keepAvailable = can.status === "on_site" && !!can.droppedAt;
 
   useEffect(() => {
-    if (mode !== "address" || query.trim().length < 4) { setResults([]); return undefined; }
+    if (mode !== "address" || query.trim().length < 4) { setResults([]); setSearchedOnce(false); return undefined; }
     if (picked && picked.address === query) return undefined;
     const id = setTimeout(async () => {
       setSearching(true);
       try {
         const d = await api(`/api/geocode/search?q=${encodeURIComponent(query.trim())}`);
         setResults(d.results || []);
+        setSearchedOnce(true);
       } catch {
         setResults([]);
       } finally {
@@ -99,7 +105,8 @@ export default function LocationSheet({ can, facilities = [], customers = [], ya
       if (!address) return setError("Type or pick an address.");
       body.placeKind = "site";
       body.address = address;
-      if (picked) { body.lat = picked.lat; body.lng = picked.lng; }
+      if (manualPin) { body.lat = manualPin.lat; body.lng = manualPin.lng; }
+      else if (picked) { body.lat = picked.lat; body.lng = picked.lng; }
     } else {
       return setError("Choose where this can is.");
     }
@@ -152,6 +159,7 @@ export default function LocationSheet({ can, facilities = [], customers = [], ya
         </div>
         <div className="loc-now">
           <span className="chip">{statusLabel(can.status)}{can.yardName && ["in_yard", "needs_repair"].includes(can.status) && activeYards.length > 1 ? ` · ${can.yardName}` : ""}</span>
+          {can.lat == null || can.lng == null ? <span className="chip fac-no-chip">No pin</span> : null}
           <span>{can.customerName ? `${can.customerName} · ` : ""}{can.address}</span>
           <span className="muted">{sitLabel(can)}</span>
         </div>
@@ -190,14 +198,60 @@ export default function LocationSheet({ can, facilities = [], customers = [], ya
         {mode === "address" ? (
           <div className="loc-block">
             <label className="field">Address
-              <input value={query} autoComplete="off" placeholder="Start typing an address" onChange={(e) => { setQuery(e.target.value); setPicked(null); }} />
+              <input value={query} autoComplete="off" placeholder="Start typing an address" onChange={(e) => { setQuery(e.target.value); setPicked(null); setSearchedOnce(false); }} />
             </label>
             {searching ? <p className="muted">Searching…</p> : null}
             {results.length ? (
               <div className="loc-results">
                 {results.map((r) => (
-                  <button key={`${r.lat},${r.lng}`} type="button" className="loc-result" onClick={() => { setPicked({ address: r.label, lat: r.lat, lng: r.lng }); setQuery(r.label); setResults([]); }}>{r.label}</button>
+                  <button key={`${r.lat},${r.lng}`} type="button" className="loc-result" onClick={() => { setPicked({ address: r.label, lat: r.lat, lng: r.lng }); setManualPin(null); setCoordInput(`${r.lat.toFixed(5)}, ${r.lng.toFixed(5)}`); setQuery(r.label); setResults([]); }}>{r.label}</button>
                 ))}
+              </div>
+            ) : null}
+            {!searching && searchedOnce && !results.length && !picked && !manualPin ? (
+              <p className="muted" style={{ marginTop: 6 }}>No address match found — you can still save, or tap <strong>Fix pin</strong> below to drop the pin on the map.</p>
+            ) : null}
+            <div className="row-actions" style={{ marginTop: 8, alignItems: "center" }}>
+              <button
+                type="button"
+                className="btn tiny secondary"
+                onClick={() => setShowPinMap((v) => !v)}
+              >
+                {showPinMap ? "Hide pin map" : "Fix pin"}
+              </button>
+              {manualPin || picked ? (
+                <span className="chip">Pin: {Number((manualPin || picked).lat).toFixed(5)}, {Number((manualPin || picked).lng).toFixed(5)}</span>
+              ) : (
+                <span className="muted" style={{ fontSize: 13 }}>No pin picked yet (auto-lookup runs on save)</span>
+              )}
+            </div>
+            {showPinMap ? (
+              <div style={{ marginTop: 8 }}>
+                <MiniPinMap
+                  lat={(manualPin || picked)?.lat ?? can.lat}
+                  lng={(manualPin || picked)?.lng ?? can.lng}
+                  fallbackCenter={company?.yardLat != null && company?.yardLng != null ? [Number(company.yardLat), Number(company.yardLng)] : undefined}
+                  onPick={(nextLat, nextLng) => {
+                    setManualPin({ lat: nextLat, lng: nextLng });
+                    setCoordInput(`${nextLat.toFixed(5)}, ${nextLng.toFixed(5)}`);
+                  }}
+                  height={200}
+                />
+                <label className="field" style={{ marginTop: 8 }}>Or type coordinates (lat, lng)
+                  <input
+                    value={coordInput}
+                    placeholder="47.16320, -122.02680"
+                    onChange={(e) => {
+                      setCoordInput(e.target.value);
+                      const parts = e.target.value.split(/[,\s]+/).filter(Boolean).map(Number);
+                      if (parts.length === 2 && parts.every((n) => Number.isFinite(n))) {
+                        setManualPin({ lat: parts[0], lng: parts[1] });
+                      } else if (!e.target.value.trim()) {
+                        setManualPin(null);
+                      }
+                    }}
+                  />
+                </label>
               </div>
             ) : null}
           </div>

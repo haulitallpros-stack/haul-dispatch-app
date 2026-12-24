@@ -148,8 +148,10 @@ export default function MapPage() {
                 {unpinned ? <span className="chip fac-no-chip">No pin</span> : null}
                 {unpinned && c.address ? <span className="muted map-row-addr">{c.address}</span> : null}
               </button>
-              {unpinned ? <button className="btn secondary tiny" type="button" onClick={() => { setPinning(c); setPinNote(""); }}>Fix pin</button> : null}
-              <button className="btn loc-btn" type="button" onClick={() => setLocating(c)}>Update location</button>
+              <div className="map-row-actions">
+                <button className="btn secondary tiny" type="button" onClick={() => { setPinning(c); setPinNote(""); }}>Fix pin</button>
+                <button className="btn tiny loc-btn" type="button" onClick={() => setLocating(c)}>Update location</button>
+              </div>
             </div>
           );
         })}

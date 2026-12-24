@@ -19,6 +19,8 @@ function cleanAddress(address) {
     .trim();
 }
 
+const WA_VIEWBOX = "-124.8,49.0,-116.9,45.5";
+
 async function queryNominatim(q) {
   const wait = Math.max(0, 1100 - (Date.now() - lastAt));
   if (wait) await sleep(wait);
@@ -26,6 +28,8 @@ async function queryNominatim(q) {
   const url = new URL("https://nominatim.openstreetmap.org/search");
   url.searchParams.set("format", "json");
   url.searchParams.set("limit", "1");
+  url.searchParams.set("countrycodes", "us");
+  url.searchParams.set("viewbox", WA_VIEWBOX);
   url.searchParams.set("q", q);
   const res = await fetch(url, {
     headers: { "User-Agent": UA, Accept: "application/json" },
@@ -39,7 +43,7 @@ async function queryNominatim(q) {
   return Number.isFinite(lat) && Number.isFinite(lng) ? { lat, lng } : null;
 }
 
-async function queryCensus(q) {
+async function queryCensusAll(q) {
   try {
     const url = new URL("https://geocoding.geo.census.gov/geocoder/locations/onelineaddress");
     url.searchParams.set("address", q);
@@ -49,16 +53,25 @@ async function queryCensus(q) {
       headers: { "User-Agent": UA, Accept: "application/json" },
       signal: AbortSignal.timeout(8000),
     });
-    if (!res.ok) return null;
+    if (!res.ok) return [];
     const data = await res.json();
-    const match = data?.result?.addressMatches?.[0]?.coordinates;
-    if (!match) return null;
-    const lat = Number(match.y);
-    const lng = Number(match.x);
-    return Number.isFinite(lat) && Number.isFinite(lng) ? { lat, lng } : null;
+    const matches = data?.result?.addressMatches;
+    if (!Array.isArray(matches)) return [];
+    return matches
+      .map((m) => ({
+        label: String(m.matchedAddress || q).trim(),
+        lat: Number(m.coordinates?.y),
+        lng: Number(m.coordinates?.x),
+      }))
+      .filter((m) => m.label && Number.isFinite(m.lat) && Number.isFinite(m.lng));
   } catch {
-    return null;
+    return [];
   }
+}
+
+async function queryCensus(q) {
+  const hits = await queryCensusAll(q);
+  return hits[0] ? { lat: hits[0].lat, lng: hits[0].lng } : null;
 }
 
 async function lookup(address) {
@@ -133,7 +146,7 @@ export function reverseGeocode(lat, lng) {
   return task;
 }
 
-async function searchLookup(q) {
+async function queryNominatimSearch(q) {
   const wait = Math.max(0, 1100 - (Date.now() - lastAt));
   if (wait) await sleep(wait);
   lastAt = Date.now();
@@ -141,6 +154,8 @@ async function searchLookup(q) {
   url.searchParams.set("format", "jsonv2");
   url.searchParams.set("limit", "5");
   url.searchParams.set("addressdetails", "1");
+  url.searchParams.set("countrycodes", "us");
+  url.searchParams.set("viewbox", WA_VIEWBOX);
   url.searchParams.set("q", q);
   const res = await fetch(url, {
     headers: { "User-Agent": UA, Accept: "application/json" },
@@ -152,6 +167,30 @@ async function searchLookup(q) {
   return data
     .map((item) => ({ label: shortLabel(item), lat: Number(item.lat), lng: Number(item.lon) }))
     .filter((item) => item.label && Number.isFinite(item.lat) && Number.isFinite(item.lng));
+}
+
+async function searchLookup(q) {
+  if (process.env.GEOCODE_MOCK_JSON) {
+    try {
+      const m = JSON.parse(process.env.GEOCODE_MOCK_JSON);
+      const key = q.trim().toLowerCase();
+      const cleanedKey = cleanAddress(q).toLowerCase();
+      const hit = m[key] || m[cleanedKey] || m["*"];
+      if (hit && Number.isFinite(Number(hit.lat)) && Number.isFinite(Number(hit.lng))) {
+        return [{ label: hit.label || q.trim(), lat: Number(hit.lat), lng: Number(hit.lng) }];
+      }
+      return [];
+    } catch { return []; }
+  }
+  const cleaned = cleanAddress(q);
+  let results = await queryNominatimSearch(q);
+  if (!results.length && cleaned && cleaned.toLowerCase() !== q.trim().toLowerCase()) {
+    results = await queryNominatimSearch(cleaned);
+  }
+  if (!results.length) {
+    results = await queryCensusAll(cleaned || q);
+  }
+  return results.slice(0, 5);
 }
 
 export function searchAddresses(q) {

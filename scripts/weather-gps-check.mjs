@@ -220,6 +220,11 @@ try {
       assert(movedUnpin.dumpster.lat === null && movedUnpin.dumpster.lng === null, `on_site can must clear yard coords on geocode miss: ${JSON.stringify(movedUnpin)}`);
       const movedBack = await a2(`/api/dumpsters/${yCan.id}`, { method: "PATCH", body: { status: "in_yard" } });
       assert(movedBack.dumpster.lat != null && movedBack.dumpster.customerName === "", `moving back to in_yard restores yard coords and clears customer: ${JSON.stringify(movedBack)}`);
+      // /api/geocode/search cleans unit/suite and returns hits; POST /api/dumpsters/:id/pin sets coordinates + pinManual
+      const srch = await a2(`/api/geocode/search?q=${encodeURIComponent("555 Pine St Suite 2B, Puyallup, WA 98371")}`);
+      assert(Array.isArray(srch.results) && srch.results.length >= 1 && near(srch.results[0].lat, 47.1854), `geocode search should return cleaned hit: ${JSON.stringify(srch)}`);
+      const pinned = await a2(`/api/dumpsters/${yCan.id}/pin`, { method: "POST", body: { lat: 47.2001, lng: -122.3002 } });
+      assert(pinned.ok === true, `manual pin response not ok: ${JSON.stringify(pinned)}`); const stPin = await a2("/api/state"); const pc = stPin.dumpsters.find((x) => x.id === yCan.id); assert(near(pc.lat, 47.2001) && near(pc.lng, -122.3002) && pc.pinManual === true, `manual pin state failed: ${JSON.stringify(pc)}`);
     } finally {
       c2.kill();
       fs.rmSync(dir2, { recursive: true, force: true });

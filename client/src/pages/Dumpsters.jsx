@@ -5,6 +5,7 @@ import { useYard } from "../yard.jsx";
 import { Drawer, Field } from "../components/Shell.jsx";
 import { Gallery, Uploader } from "../components/Gallery.jsx";
 import LocationSheet, { LocationHistory } from "../components/LocationSheet.jsx";
+import PinSheet from "../components/PinSheet.jsx";
 import { Modal } from "../components/CancelDelete.jsx";
 
 export default function Dumpsters() {
@@ -16,6 +17,7 @@ export default function Dumpsters() {
   const [creating, setCreating] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [locating, setLocating] = useState(null);
+  const [pinning, setPinning] = useState(null);
   const [numbers, setNumbers] = useState({});
   const [sizeYards, setSizeYards] = useState("");
   const [sizeLabel, setSizeLabel] = useState("");
@@ -150,12 +152,13 @@ export default function Dumpsters() {
               <span className="chip">{can.sizeLabel}</span>
               <span className="chip">{can.retired ? "Retired" : statusLabel(can.status)}</span>
               {can.yardName && ["in_yard", "needs_repair"].includes(can.status) ? <span className="chip yard-chip">{can.yardName}</span> : null}
-              {!can.retired && (can.lat == null || can.lng == null) ? <span className="chip fac-no-chip">No map pin</span> : null}
+              {!can.retired && (can.lat == null || can.lng == null) ? <span className="chip fac-no-chip">No pin</span> : null}
             </div>
             <div>{can.status === "on_site" ? `${can.customerName || "No customer"} · ` : can.customerName ? `${can.customerName} · ` : ""}{can.address}</div>
             <div className="muted">{sitLabel(can)}{can.facilityName ? ` · ${can.facilityName}` : ""}</div>
             <div className="row-actions">
               <button className="btn tiny loc-btn" type="button" onClick={() => setLocating(can)}>Update location</button>
+              {!can.retired ? <button className="btn tiny secondary" type="button" onClick={() => setPinning(can)}>Fix pin</button> : null}
               <button className="btn tiny secondary" type="button" onClick={() => setEditing(can)}>Edit</button>
               <button className="btn tiny secondary" type="button" onClick={() => retire(can, !can.retired)}>{can.retired ? "Restore" : "Retire"}</button>
               <button className="btn tiny danger" type="button" onClick={() => remove(can)}>Delete</button>
@@ -171,12 +174,20 @@ export default function Dumpsters() {
           yards={data.yards || []}
           company={data.company}
           send={(id, body) => api(`/api/dumpsters/${id}/location`, { method: "POST", body })}
-          onSaved={(r) => notify(`Can ${r.dumpster.number} location updated`)}
+          onSaved={(r) => notify(r.dumpster.lat == null || r.dumpster.lng == null ? `Can ${r.dumpster.number} saved with no pin — tap Fix pin to place it` : `Can ${r.dumpster.number} location updated`)}
           onClose={() => { setLocating(null); reload(); }}
         />
       ) : null}
+      {pinning ? (
+        <PinSheet
+          can={data.dumpsters.find((c) => c.id === pinning.id) || pinning}
+          company={data.company}
+          onSaved={(_r, msg) => { notify(msg); reload(); }}
+          onClose={() => setPinning(null)}
+        />
+      ) : null}
       {creating ? <CanForm onClose={() => setCreating(false)} /> : null}
-      {editing ? <CanForm can={data.dumpsters.find((c) => c.id === editing.id) || editing} onClose={() => setEditing(null)} /> : null}
+      {editing ? <CanForm can={data.dumpsters.find((c) => c.id === editing.id) || editing} onFixPin={(c) => setPinning(c)} onClose={() => setEditing(null)} /> : null}
       {renaming ? (
         <Drawer title="Edit can numbers" onClose={() => setRenaming(false)}>
           <p>These are the painted numbers. Change any of them in one pass — they have to stay unique.</p>
@@ -194,7 +205,7 @@ export default function Dumpsters() {
   );
 }
 
-function CanForm({ can, onClose }) {
+function CanForm({ can, onFixPin, onClose }) {
   const { data, reload, notify } = useYard();
   const [form, setForm] = useState(can || { number: "", sizeId: data.sizes.find((s) => s.active)?.id || "", status: "in_yard", customerName: "", address: data.company.yardAddress, yardId: "", facilityId: "", notes: "", locationSince: data.today });
   // Keep location fields in sync if the user uses "Update location" inside this drawer.
@@ -253,7 +264,7 @@ function CanForm({ can, onClose }) {
   );
 }
 
-function CanLocationPanel({ can, onUpdated }) {
+function CanLocationPanel({ can, onFixPin, onUpdated }) {
   const { data } = useYard();
   const [open, setOpen] = useState(false);
   const [history, setHistory] = useState(null);
@@ -264,9 +275,17 @@ function CanLocationPanel({ can, onUpdated }) {
   const live = data.dumpsters.find((c) => c.id === can.id) || can;
   return (
     <section className="panel loc-panel">
-      <div className="row-actions" style={{ justifyContent: "space-between" }}>
+      <div className="row-actions" style={{ justifyContent: "space-between", alignItems: "center" }}>
         <strong>Current location</strong>
-        <button className="btn tiny loc-btn" type="button" onClick={() => setOpen(true)}>Update location</button>
+        <div className="row-actions">
+          {onFixPin ? <button className="btn tiny secondary" type="button" onClick={() => onFixPin(live)}>Fix pin</button> : null}
+          <button className="btn tiny loc-btn" type="button" onClick={() => setOpen(true)}>Update location</button>
+        </div>
+      </div>
+      <div className="row-actions" style={{ margin: "6px 0" }}>
+        {live.lat != null && live.lng != null
+          ? <span className="chip">Pin: {Number(live.lat).toFixed(5)}, {Number(live.lng).toFixed(5)}</span>
+          : <span className="chip fac-no-chip">No pin</span>}
       </div>
       <div>{live.customerName ? `${live.customerName} · ` : ""}{live.address}</div>
       <div className="muted">{statusLabel(live.status)}{live.yardName && ["in_yard", "needs_repair"].includes(live.status) ? ` · ${live.yardName}` : ""} · {sitLabel(live)}</div>

@@ -271,7 +271,10 @@ th { font-weight: 600; color: var(--muted); font-size: 14px; }
 .pretrip-lock-btn { min-height: 58px; font-size: 19px; margin-top: 6px; }
 .locked-stops { display: grid; gap: 8px; margin-top: 16px; }
 .locked-stop { background: #efefef; color: #555555; border-radius: 12px; padding: 14px; font-weight: 500; }
-.map-list-row { display: grid; grid-template-columns: 1fr auto; gap: 8px; }
+.map-list-row { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: center; }
+.map-row-actions { display: flex; gap: 6px; flex-wrap: nowrap; align-items: center; }
+.mini-pin-map { width: 100%; border-radius: 12px; border: 1px solid var(--line-strong); overflow: hidden; z-index: 1; }
+.pin-search-row { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: center; }
 
 /* ---------- Header: ticket search + notification bell ---------- */
 .header-search { flex: 1 1 160px; min-width: 130px; max-width: 280px; order: 2; padding-bottom: 10px; }
