@@ -442,7 +442,7 @@ try {
 
     // Arrived: a scheduled stop goes en route and gets a time
     const pick = await mk({ jobType: "pickup_return", dumpsterId: free[0].id, facilityId: fac });
-    assert(stepFor(pick) === "start" && /Start driving/.test(mainLabel(pick, "start").title), "flow: a new stop starts with Start driving");
+    assert(stepFor(pick) === "start" && /Navigate & start/.test(mainLabel(pick, "start").title), "flow: a new stop starts with Navigate & start");
     const arrived = (await maria(`/api/jobs/${pick.id}`, { method: "PATCH", body: { arrived: true } })).job;
     assert(arrived.status === "en_route" && arrived.arrivedAt, "Arrived marks the stop en route with a time");
     assert(stepFor(arrived) === "photo" && stepFor(arrived, { proof: true }) === "confirm", "flow: after Arrived comes the photo, then confirm");
@@ -496,7 +496,7 @@ try {
     // pure flow helpers
     assert(mainLabel({ jobType: "dropoff", status: "en_route" }, "confirm", { full: "21-00" }).title === "Can 21-00 — tap to confirm", "flow: the preselected can is one tap");
     assert(mainLabel({ jobType: "dropoff", status: "en_route" }, "confirm", { full: "21-09", editing: true }).title === "Finish drop off", "flow: a different can turns the button into Finish drop off");
-    assert(/Finish swap/.test(mainLabel({ jobType: "swap", status: "en_route" }, "confirm", { full: "21-08", empty: "21-07" }).title), "flow: swap confirm says Finish swap");
+    assert(mainLabel({ jobType: "swap", status: "en_route" }, "confirm", { full: "21-08", empty: "21-07" }).title === "Finish site work" && /full can 21-08 picked up/.test(mainLabel({ jobType: "swap", status: "en_route" }, "confirm", { full: "21-08", empty: "21-07" }).sub) && /empty can 21-07 left/.test(mainLabel({ jobType: "swap", status: "en_route" }, "confirm", { full: "21-08", empty: "21-07" }).sub), "flow: swap confirm finishes site work and names the full can picked up and the empty can left");
     const day = [{ id: "a", status: "done", sortOrder: 1 }, { id: "b", status: "scheduled", sortOrder: 2 }, { id: "c", status: "en_route", sortOrder: 3 }];
     assert(pickFocus(day, null)?.id === "c" && pickFocus(day, "b")?.id === "b", "flow: an en-route stop is in focus unless the driver tapped another");
     assert(stepFor({ jobType: "hourly", status: "en_route", timerStatus: "running" }) === "hourly_running", "flow: hourly running step");

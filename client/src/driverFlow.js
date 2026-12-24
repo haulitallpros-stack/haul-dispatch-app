@@ -41,14 +41,17 @@ export function stepFor(job, { proof = null, requirePhotos = true } = {}) {
 export function mainLabel(job, step, { full = "", empty = "", editing = false, requirePhotos = true } = {}) {
   const word = jobWord(job?.jobType);
   switch (step) {
-    case "start": return { title: "Start driving", sub: `to this ${word}` };
+    case "start": return { title: "Navigate & start", sub: `directions to this ${word}` };
     case "arrive": return { title: "Arrived", sub: requirePhotos ? "take the proof photo" : "then confirm the can" };
     case "photo": return { title: "Take proof photo", sub: `for this ${word}` };
     case "confirm":
       if (job.jobType === "swap") {
         return full && empty
-          ? { title: `Finish swap`, sub: `${full} out · ${empty} in` }
-          : { title: "Finish swap", sub: "confirm both cans" };
+          ? { title: "Finish site work", sub: `full can ${full} picked up · empty can ${empty} left` }
+          : { title: "Finish site work", sub: "confirm the full can and the empty can" };
+      }
+      if (TICKET_TYPES.has(job.jobType)) {
+        return full ? { title: "Finish site work", sub: `can ${full} · then the dump` } : { title: "Finish site work", sub: "enter the can number" };
       }
       if (full && editing) return { title: `Finish ${word}`, sub: `can ${full}` };
       return full ? { title: `Can ${full} — tap to confirm`, sub: `finish ${word}` } : { title: `Finish ${word}`, sub: "enter the can number" };
@@ -97,10 +100,10 @@ export function doneMessage(job, effect) {
 // when the office already picked the can(s) and dump site. Navigate counts as the first tap: it also marks
 // the stop en route. The self-check walks the same steps to keep this honest.
 export const TAPS = {
-  dropoff: ["Navigate (marks en route)", "Arrived · take proof photo", "Can — tap to confirm"],
-  swap: ["Navigate (marks en route)", "Arrived · take proof photo", "Finish swap (both cans preselected)", "Take ticket photo", "Save ticket"],
-  pickup_return: ["Navigate (marks en route)", "Arrived · take proof photo", "Can — tap to confirm", "Take ticket photo", "Save ticket"],
-  straight_pickup: ["Navigate (marks en route)", "Arrived · take proof photo", "Can — tap to confirm", "Take ticket photo", "Save ticket"],
+  dropoff: ["Navigate & start", "Arrived · take proof photo", "Can — tap to confirm"],
+  swap: ["Navigate & start", "Arrived · photo, cans, and material", "Finish site work", "Take ticket photo", "Save ticket"],
+  pickup_return: ["Navigate & start", "Arrived · photo, can, and material", "Finish site work", "Take ticket photo", "Save ticket"],
+  straight_pickup: ["Navigate & start", "Arrived · photo, can, and material", "Finish site work", "Take ticket photo", "Save ticket"],
   hourly: ["Start timer", "Stop timer", "Finish hourly job"],
 };
 
