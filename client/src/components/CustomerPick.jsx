@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { applyCustomerQuery, matchCustomers } from "../customerSearch.js";
+import { applyCustomerQuery, matchCustomers, useTypedCustomerName } from "../customerSearch.js";
 
 // Text search for a saved customer. The full list can be browsed without typing.
 export default function CustomerPick({ customers = [], form, setForm, onPick }) {
@@ -7,6 +7,7 @@ export default function CustomerPick({ customers = [], form, setForm, onPick }) 
   const selected = customers.find((c) => c.id === form.customerId);
   const [query, setQuery] = useState(selected?.name || form.customerName || "");
   const [open, setOpen] = useState(false);
+  const [browseAll, setBrowseAll] = useState(false);
   const [active, setActive] = useState(0);
   const box = useRef(null);
   const input = useRef(null);
@@ -17,14 +18,26 @@ export default function CustomerPick({ customers = [], form, setForm, onPick }) 
     setQuery((cur) => (document.activeElement === input.current ? cur : next));
   }, [selected?.name, form.customerName, form.customerId]);
 
-  const matches = matchCustomers(customers, query);
-  const browsing = !query.trim();
+  const matches = matchCustomers(customers, browseAll ? "" : query);
+  const browsing = browseAll || !query.trim();
+  const typed = query.trim();
+  const exactSaved = customers.some((c) => c.name.toLowerCase() === typed.toLowerCase());
+  const canUseTyped = !!typed && !form.customerId && !exactSaved;
 
   function choose(customer) {
     onPick(customer.id);
     setQuery(customer.name);
+    setBrowseAll(false);
     setOpen(false);
     setActive(0);
+  }
+
+  function useTyped() {
+    if (!typed) return;
+    setForm((f) => useTypedCustomerName(f, typed, customers));
+    setQuery(typed);
+    setBrowseAll(false);
+    setOpen(false);
   }
 
   function commitTyped() {
@@ -32,18 +45,17 @@ export default function CustomerPick({ customers = [], form, setForm, onPick }) 
       choose(matches[0]);
       return;
     }
-    if (!matches.length && query.trim()) {
-      setForm((f) => applyCustomerQuery(f, query, customers));
-      setOpen(false);
-    }
+    if (canUseTyped) useTyped();
   }
 
   function onChange(e) {
     const text = e.target.value;
+    const previous = query;
     setQuery(text);
+    setBrowseAll(false);
     setOpen(true);
     setActive(0);
-    setForm((f) => applyCustomerQuery(f, text, customers));
+    setForm((f) => applyCustomerQuery(f, text, customers, previous));
   }
 
   function onKeyDown(e) {
@@ -91,20 +103,27 @@ export default function CustomerPick({ customers = [], form, setForm, onPick }) 
           value={query}
           onChange={onChange}
           onFocus={() => { setOpen(true); input.current?.scrollIntoView({ block: "center", behavior: "smooth" }); }}
+          onBlur={() => { if (browseAll) setBrowseAll(false); }}
           onKeyDown={onKeyDown}
         />
         {query || form.customerId ? (
           <button type="button" className="btn secondary customer-pick-clear" onClick={() => {
             setQuery("");
-            setForm((f) => ({ ...applyCustomerQuery(f, "", customers), customerName: "" }));
+            setBrowseAll(false);
+            setForm((f) => ({ ...applyCustomerQuery(f, "", customers, query), customerName: f.customerName && f.customerName !== query.trim() && f.customerName !== selected?.name ? f.customerName : "" }));
             setOpen(true);
             input.current?.focus();
           }}>Clear</button>
         ) : null}
       </div>
-      <button type="button" className="btn secondary customer-pick-browse" onClick={() => { setQuery(""); setOpen(true); input.current?.focus(); }}>
+      <button type="button" className="btn secondary customer-pick-browse" onClick={() => { setBrowseAll(true); setOpen(true); setActive(0); }}>
         Browse saved customers
       </button>
+      {canUseTyped ? (
+        <button type="button" className="btn secondary customer-pick-browse" onClick={useTyped}>
+          Use “{typed}” as a new customer
+        </button>
+      ) : null}
       {open ? (
         <ul className="customer-pick-list" id={listId} role="listbox" aria-label="Saved customers">
           {matches.map((customer, index) => (
@@ -123,7 +142,8 @@ export default function CustomerPick({ customers = [], form, setForm, onPick }) 
               </button>
             </li>
           ))}
-          {!matches.length ? <li className="customer-pick-empty" role="status">{browsing ? "No saved customers." : `No saved customer matches “${query.trim()}”. This name will be used on the stop.`}</li> : null}
+          {!matches.length ? <li className="customer-pick-empty" role="status">{browsing ? "No saved customers." : `No saved customer matches “${typed}”. This name will be used on the stop.`}</li> : null}
+          {matches.length && canUseTyped ? <li className="customer-pick-empty" role="status">Or use “{typed}” as a new customer.</li> : null}
         </ul>
       ) : null}
       {form.customerId ? <p className="muted customer-pick-chosen">Saved customer: {selected?.name || form.customerName}</p> : null}

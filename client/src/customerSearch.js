@@ -27,14 +27,31 @@ export function detachCustomer(form, customers = []) {
   };
 }
 
+// A stop name stays put only when the user typed it in Name on the stop.
+// Otherwise the name the job saves follows the Customer box.
+export function stopNameFollowsBox(form, previousQuery, customers = []) {
+  const name = String(form?.customerName || "");
+  if (!name) return true;
+  const selected = (customers || []).find((c) => c.id === form.customerId);
+  if (selected && name === selected.name) return true;
+  return name === String(previousQuery || "").trim();
+}
+
 // Typing replaces a previous selection as soon as the text is no longer that customer's name.
-// A query with no saved match becomes the name on the stop, so it does not have to be typed again.
-export function applyCustomerQuery(form, query, customers = []) {
+// The stop name follows the box unless Name on the stop was edited on purpose.
+export function applyCustomerQuery(form, query, customers = [], previousQuery = "") {
   const text = String(query || "");
   const selected = (customers || []).find((c) => c.id === form.customerId);
   if (selected && selected.name === text) return form;
+  const follows = stopNameFollowsBox(form, previousQuery, customers);
   const next = detachCustomer(form, customers);
-  const matches = matchCustomers(customers, text);
-  if (!text.trim() || !matches.length) next.customerName = text.trim();
+  if (follows) next.customerName = text.trim();
+  return next;
+}
+
+// Use the typed text as a new customer even when it is part of a saved customer's name.
+export function useTypedCustomerName(form, query, customers = []) {
+  const next = detachCustomer(form, customers);
+  next.customerName = String(query || "").trim();
   return next;
 }
