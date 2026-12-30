@@ -45,6 +45,8 @@ Office only: **Reports** in the top menu. Pick a month (it opens on the current 
 
 Notes on the numbers: a "dump" is one dump trip or ticketed job (a ticket and its trip are counted once). Tons come from the scale ticket's net pounds, or the trip's tonnage if there is no ticket. Days on site is saved on the job at the moment a can is picked up (the pickup clears the can's drop date), so jobs finished before this release have no days on site and are left out of that average.
 
+**Dumpster usage** (same period picker) shows, for each can, loads and days on site versus idle, plus the fleet share of can-days in use, average loads per can, and a breakdown by size. Least-used cans are listed first. A load is a finished swap (the full can), pickup-and-return, or straight pickup. Days use the can's end-of-day place in Pacific time. Days in the shop and at the dump are not idle. Today counts through the current status; future days are left out. From this release the app records every can status change. Earlier days are filled only from finished jobs, manual location changes, and the can's drop or yard date. Missing stretches are marked unknown and are never counted as idle. The same figures are in the period CSV and PDF. No dollar amounts.
+
 ## Backups
 
 **Download backup** is on the Settings page (office login). It downloads one `.tar.gz` with a consistent snapshot of the database (made with SQLite `VACUUM INTO`, safe while the app is running) and the whole `uploads/` folder (photos, scale tickets, signatures). Never copy a live `haul.db` file by hand: the database runs in WAL mode and a raw copy can be torn.

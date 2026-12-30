@@ -1,6 +1,7 @@
 // Monthly operations report. Read-only. No billing: fees here are the dump/ticket fees the company paid.
 import { db } from "./db.js";
 import { COMPANY, addDays, companyDate, companyToday, daysBetween, httpError } from "./util.js";
+import { dumpsterUsage } from "./usage.js";
 
 const TYPE_ORDER = ["dropoff", "swap", "pickup_return", "straight_pickup", "hourly"];
 const round2 = (n) => Math.round(n * 100) / 100;
@@ -24,7 +25,7 @@ export function monthlyReport(monthInput) {
   const month = monthInput || currentReportMonth();
   const { start, next, label } = monthBounds(month);
   const { events, ...report } = rangeReport(start, next, label);
-  return { month, ...report };
+  return { month, ...report, usage: dumpsterUsage(start, next) };
 }
 
 // Totals for any run of company (Pacific) calendar days: start inclusive, next exclusive.
@@ -368,7 +369,7 @@ export function periodWithInsights(query = {}) {
   const report = periodReport(query);
   const { events } = rangeReport(b.start, b.next, b.label);
   const ins = loadInsights(events);
-  return { ...report, byMaterial: byMaterial(events), insights: { ...ins, byLandfill: report.facilities.map((f) => ({ name: f.name, dumps: f.dumps, tons: f.tons })) } };
+  return { ...report, byMaterial: byMaterial(events), insights: { ...ins, byLandfill: report.facilities.map((f) => ({ name: f.name, dumps: f.dumps, tons: f.tons })) }, usage: dumpsterUsage(b.start, b.next) };
 }
 
 // ----- By material: net tons and loads per material hauled away. Loads with no material show as "Not recorded". -----
