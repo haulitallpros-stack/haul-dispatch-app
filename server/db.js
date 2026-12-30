@@ -1013,7 +1013,9 @@ db.exec(`CREATE TABLE IF NOT EXISTS contracts (
   sample INTEGER NOT NULL DEFAULT 0,
   FOREIGN KEY (customer_id) REFERENCES customers(id)
 )`);
+ensureColumn("contracts", "series_id", "TEXT");
 db.exec("CREATE INDEX IF NOT EXISTS idx_contracts_customer ON contracts(customer_id, created_at)");
+db.exec("CREATE INDEX IF NOT EXISTS idx_contracts_series ON contracts(series_id)");
 db.exec("CREATE INDEX IF NOT EXISTS idx_contracts_job ON contracts(job_id)");
 db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_contracts_token ON contracts(token_hash) WHERE token_hash IS NOT NULL");
 db.exec(`CREATE TABLE IF NOT EXISTS customer_documents (

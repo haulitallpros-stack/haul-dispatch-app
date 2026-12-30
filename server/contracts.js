@@ -240,11 +240,22 @@ export function createPacket({ customerId, jobId = null, customerKind = null }, 
     if (job.customer_id && job.customer_id !== customer.id) throw httpError(400, "That job belongs to a different customer.");
   }
   if (job && job.customer_id && job.customer_id !== customer.id) throw httpError(400, "That job belongs to a different customer.");
-  const open = db.prepare(
-    `SELECT * FROM contracts WHERE customer_id = ? AND status IN ('waiting_customer','needs_company')
-     AND ((? = 'contractor' AND customer_kind = 'contractor') OR (job_id IS ? OR job_id = ?))
-     ORDER BY created_at DESC LIMIT 1`,
-  ).get(customer.id, kind, job?.id || null, job?.id || null);
+  const seriesId = homeownerSeriesId(job);
+  if (kind === "homeowner" && seriesId) {
+    const covered = signedHomeownerForJob(job.id);
+    if (covered) return { contract: mapOffice(covered), reused: true, wordingUpdated: false, linkCanceled: false, warning: "" };
+  }
+  const open = kind === "homeowner" && seriesId
+    ? db.prepare(
+      `SELECT * FROM contracts WHERE customer_id = ? AND customer_kind = 'homeowner' AND status IN ('waiting_customer','needs_company')
+       AND (series_id = ? OR job_id = ? OR job_id IN (SELECT id FROM jobs WHERE series_id = ? AND ifnull(series_detached, 0) = 0))
+       ORDER BY created_at DESC LIMIT 1`,
+    ).get(customer.id, seriesId, job.id, seriesId)
+    : db.prepare(
+      `SELECT * FROM contracts WHERE customer_id = ? AND status IN ('waiting_customer','needs_company')
+       AND ((? = 'contractor' AND customer_kind = 'contractor') OR (job_id IS ? OR job_id = ?))
+       ORDER BY created_at DESC LIMIT 1`,
+    ).get(customer.id, kind, job?.id || null, job?.id || null);
   if (open) {
     // An unsigned packet picks up the latest wording. A customer signature freezes it.
     if (open.status === "waiting_customer") {
@@ -283,12 +294,12 @@ export function createPacket({ customerId, jobId = null, customerKind = null }, 
   const stamp = nowIso();
   db.prepare(
     `INSERT INTO contracts (
-      id, customer_id, job_id, customer_kind, version_id, version_number, wording, status,
+      id, customer_id, job_id, series_id, customer_kind, version_id, version_number, wording, status,
       customer_name, contact_name, phone, email, billing_address, project_address,
       created_at, created_by, sample
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'waiting_customer', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'waiting_customer', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
-    id, customer.id, job?.id || null, kind, ver.id, ver.version, ver.body,
+    id, customer.id, job?.id || null, seriesId, kind, ver.id, ver.version, ver.body,
     defaults.customerName, defaults.contactName, defaults.phone, defaults.email, defaults.billingAddress, defaults.projectAddress,
     stamp, user?.name || "Office", customer.sample ? 1 : 0,
   );
@@ -511,8 +522,25 @@ function latestSignedContractor(customerId) {
   ).get(customerId) || null;
 }
 
+function homeownerSeriesId(job) {
+  if (!job?.id && !job?.series_id) return null;
+  const row = job.id ? db.prepare("SELECT series_id, series_detached FROM jobs WHERE id = ?").get(job.id) : job;
+  if (!row?.series_id || row.series_detached) return null;
+  return row.series_id;
+}
+
 function signedHomeownerForJob(jobId) {
   if (!jobId) return null;
+  const job = db.prepare("SELECT id, series_id, series_detached FROM jobs WHERE id = ?").get(jobId);
+  const seriesId = job?.series_id && !job.series_detached ? job.series_id : null;
+  if (seriesId) {
+    const seriesHit = db.prepare(
+      `SELECT * FROM contracts WHERE customer_kind = 'homeowner' AND status = 'signed'
+       AND (series_id = ? OR job_id IN (SELECT id FROM jobs WHERE series_id = ? AND ifnull(series_detached, 0) = 0))
+       ORDER BY signed_at DESC LIMIT 1`,
+    ).get(seriesId, seriesId);
+    if (seriesHit) return seriesHit;
+  }
   return db.prepare(
     `SELECT * FROM contracts WHERE job_id = ? AND customer_kind = 'homeowner' AND status = 'signed' ORDER BY signed_at DESC LIMIT 1`,
   ).get(jobId) || null;
@@ -520,6 +548,14 @@ function signedHomeownerForJob(jobId) {
 
 function openPacket(customerId, jobId, kind) {
   if (kind === "homeowner" && jobId) {
+    const seriesId = homeownerSeriesId({ id: jobId });
+    if (seriesId) {
+      return db.prepare(
+        `SELECT * FROM contracts WHERE customer_id = ? AND customer_kind = 'homeowner' AND status IN ('waiting_customer','needs_company')
+         AND (series_id = ? OR job_id = ? OR job_id IN (SELECT id FROM jobs WHERE series_id = ? AND ifnull(series_detached, 0) = 0))
+         ORDER BY created_at DESC LIMIT 1`,
+      ).get(customerId, seriesId, jobId, seriesId) || null;
+    }
     return db.prepare(
       `SELECT * FROM contracts WHERE customer_id = ? AND job_id = ? AND status IN ('waiting_customer','needs_company') ORDER BY created_at DESC LIMIT 1`,
     ).get(customerId, jobId) || null;
@@ -576,9 +612,19 @@ export function jobContractStatus(job) {
   return { code: "not_set", label: "Not signed", current: false, kind: "not_set" };
 }
 
+function jobIsInactive(job) {
+  const status = job.status || job.jobStatus;
+  if (status === "cancelled" || status === "done") return true;
+  const seriesId = job.series_id || job.seriesId;
+  if (!seriesId || status !== "scheduled") return false;
+  const series = db.prepare("SELECT status FROM job_series WHERE id = ?").get(seriesId);
+  return series?.status === "paused" || series?.status === "stopped";
+}
+
 export function dropoffWarning(job) {
   const type = job.job_type || job.jobType;
   if (type !== "dropoff") return null;
+  if (jobIsInactive(job)) return null;
   const st = jobContractStatus(job);
   if (st.current) return null;
   return { warning: "No current contract", status: st.label, code: st.code };
@@ -605,7 +651,12 @@ export function formatContractDate(iso) {
 
 function customerHasLiveWork(customerId, today) {
   const upcoming = db.prepare(
-    `SELECT 1 FROM jobs WHERE customer_id = ? AND status IN ('scheduled','en_route') AND scheduled_date >= ? LIMIT 1`,
+    `SELECT 1 FROM jobs j WHERE j.customer_id = ? AND j.status IN ('scheduled','en_route') AND j.scheduled_date >= ?
+     AND NOT (
+       j.status = 'scheduled' AND j.series_id IS NOT NULL
+       AND EXISTS (SELECT 1 FROM job_series s WHERE s.id = j.series_id AND s.status IN ('paused','stopped'))
+     )
+     LIMIT 1`,
   ).get(customerId, today);
   if (upcoming) return true;
   return !!db.prepare(
@@ -639,8 +690,13 @@ export function statusBoard({ filter = "", q = "" } = {}) {
       });
     } else {
       const jobs = db.prepare(
-        `SELECT id, scheduled_date, address, job_type, status FROM jobs
-         WHERE customer_id = ? AND status IN ('scheduled','en_route') ORDER BY scheduled_date`,
+        `SELECT j.id, j.scheduled_date, j.address, j.job_type, j.status, j.series_id, j.series_detached FROM jobs j
+         WHERE j.customer_id = ? AND j.status IN ('scheduled','en_route')
+         AND NOT (
+           j.status = 'scheduled' AND j.series_id IS NOT NULL
+           AND EXISTS (SELECT 1 FROM job_series s WHERE s.id = j.series_id AND s.status IN ('paused','stopped'))
+         )
+         ORDER BY j.scheduled_date`,
       ).all(c.id);
       if (!jobs.length) {
         rows.push({
@@ -648,14 +704,18 @@ export function statusBoard({ filter = "", q = "" } = {}) {
           status: "not_signed", statusLabel: "Not signed", expiresOn: "", expiresLabel: "", current: false, liveWork: live, contractId: null,
         });
       }
+      const seenSeries = new Set();
       for (const job of jobs) {
+        const seriesId = job.series_id && !job.series_detached ? job.series_id : null;
+        if (seriesId && seenSeries.has(seriesId)) continue;
+        if (seriesId) seenSeries.add(seriesId);
         const st = jobContractStatus({ ...job, customer_id: c.id });
         rows.push({
           customerId: c.id,
           customerName: c.name,
           customerKind: kind,
           jobId: job.id,
-          jobLabel: `${formatContractDate(job.scheduled_date)} · ${job.address}`,
+          jobLabel: seriesId ? `Repeating job · ${job.address}` : `${formatContractDate(job.scheduled_date)} · ${job.address}`,
           status: st.code,
           statusLabel: st.label,
           expiresOn: "",

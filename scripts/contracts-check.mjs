@@ -382,6 +382,135 @@ try {
   assert(failAfter.data.contract.status === "needs_company" && !failAfter.data.contract.hasPdf, "PDF failure does not mark the contract signed");
   failBoot.child.kill();
 
+  // Repeats: one contract covers the series; paused and canceled jobs do not need one.
+  const sizes = (await admin("/api/state")).data.sizes;
+  const sizeId = (sizes.find((s) => s.yards === 20) || sizes[0]).id;
+  const today = (await admin("/api/state")).data.today;
+  const laterJob = (seriesId) => {
+    const lookup = new DatabaseSync(path.join(dir, "haul.db"));
+    const row = lookup.prepare("SELECT id, scheduled_date FROM jobs WHERE series_id = ? AND scheduled_date > ? AND status = 'scheduled' ORDER BY scheduled_date LIMIT 1").get(seriesId, today);
+    lookup.close();
+    return row;
+  };
+
+  const contractorRepeat = await admin("/api/customers", { method: "POST", body: { name: "Sample Repeat Contractor", customerKind: "contractor" } });
+  const contractorJob = (await admin("/api/jobs", { method: "POST", body: {
+    customerId: contractorRepeat.data.customer.id,
+    customerName: "Sample Repeat Contractor",
+    address: "20 Repeat Contractor St, Puyallup, WA",
+    jobType: "dropoff",
+    sizeId,
+    scheduledDate: today,
+    repeatFreq: "weekly",
+  } })).data.job;
+  assert(contractorJob.seriesId, "contractor repeat creates a series");
+  const contractorLater = laterJob(contractorJob.seriesId);
+  assert(contractorLater, "contractor repeat has a later job");
+  const unsignedLaterContractor = (await admin(`/api/jobs/${contractorLater.id}`)).data.job;
+  assert(unsignedLaterContractor.contractWarning === "No current contract", "an unsigned contractor repeat still warns on a later job");
+  const contractorPacket = await admin("/api/contracts", { method: "POST", body: { customerId: contractorRepeat.data.customer.id, customerKind: "contractor" } });
+  await admin(`/api/contracts/${contractorPacket.data.contract.id}/customer-sign`, { method: "POST", body: customerSign });
+  await admin(`/api/contracts/${contractorPacket.data.contract.id}/company-sign`, { method: "POST", body: companySign });
+  const laterContractorJob = (await admin(`/api/jobs/${contractorLater.id}`)).data.job;
+  assert(!laterContractorJob.contractWarning, "a contractor yearly contract covers a later job in the repeat");
+  const firstContractorJob = (await admin(`/api/jobs/${contractorJob.id}`)).data.job;
+  assert(!firstContractorJob.contractWarning, "a contractor yearly contract covers the first job in the repeat");
+
+  const homeRepeat = await admin("/api/customers", { method: "POST", body: { name: "Sample Repeat Homeowner", customerKind: "homeowner" } });
+  const homeJob = (await admin("/api/jobs", { method: "POST", body: {
+    customerId: homeRepeat.data.customer.id,
+    customerName: "Sample Repeat Homeowner",
+    address: "30 Repeat Home St, Puyallup, WA",
+    jobType: "dropoff",
+    sizeId,
+    scheduledDate: today,
+    repeatFreq: "weekly",
+  } })).data.job;
+  assert(homeJob.seriesId, "homeowner repeat creates a series");
+  const homeLater = laterJob(homeJob.seriesId);
+  assert(homeLater, "homeowner repeat has a later job");
+  const unsignedLaterHome = (await admin(`/api/jobs/${homeLater.id}`)).data.job;
+  assert(unsignedLaterHome.contractWarning === "No current contract", "an unsigned homeowner repeat warns on a later job");
+  const homeRepeatPacket = await admin("/api/contracts", { method: "POST", body: { customerId: homeRepeat.data.customer.id, jobId: homeJob.id, customerKind: "homeowner" } });
+  const laterReady = await admin("/api/contracts", { method: "POST", body: { customerId: homeRepeat.data.customer.id, jobId: homeLater.id, customerKind: "homeowner" } });
+  assert(laterReady.data.contract.id === homeRepeatPacket.data.contract.id, "getting a later repeat job ready reuses the same homeowner contract");
+  await admin(`/api/contracts/${homeRepeatPacket.data.contract.id}/customer-sign`, { method: "POST", body: { ...customerSign, title: "" } });
+  await admin(`/api/contracts/${homeRepeatPacket.data.contract.id}/company-sign`, { method: "POST", body: companySign });
+  const homeLaterJob = (await admin(`/api/jobs/${homeLater.id}`)).data.job;
+  assert(!homeLaterJob.contractWarning, "one homeowner contract covers the whole repeat");
+  const homeBoard = await admin("/api/contracts/status?filter=all&q=Sample%20Repeat%20Homeowner");
+  assert(homeBoard.data.rows.filter((r) => r.customerId === homeRepeat.data.customer.id).length === 1, "a homeowner repeat shows once, not once a week");
+  assert(homeBoard.data.rows.find((r) => r.customerId === homeRepeat.data.customer.id).current, "the repeat shows as covered");
+  const reusedSigned = await admin("/api/contracts", { method: "POST", body: { customerId: homeRepeat.data.customer.id, jobId: homeLater.id, customerKind: "homeowner" } });
+  assert(reusedSigned.data.contract.id === homeRepeatPacket.data.contract.id && reusedSigned.data.reused, "a signed homeowner repeat does not start a second contract");
+
+  const pausedHome = await admin("/api/customers", { method: "POST", body: { name: "Sample Paused Homeowner", customerKind: "homeowner" } });
+  const pausedHomeJob = (await admin("/api/jobs", { method: "POST", body: {
+    customerId: pausedHome.data.customer.id,
+    customerName: "Sample Paused Homeowner",
+    address: "35 Pause Home St, Puyallup, WA",
+    jobType: "dropoff",
+    sizeId,
+    scheduledDate: today,
+    repeatFreq: "weekly",
+  } })).data.job;
+  const pausedHomeLater = laterJob(pausedHomeJob.seriesId);
+  assert(pausedHomeLater, "paused homeowner repeat has a later job");
+  await admin(`/api/job-series/${pausedHomeJob.seriesId}/pause`, { method: "POST", body: {} });
+  const pausedHomeBoard = await admin("/api/contracts/status?filter=attention&q=Sample%20Paused%20Homeowner");
+  assert(!pausedHomeBoard.data.rows.some((r) => r.customerId === pausedHome.data.customer.id), "a paused homeowner repeat does not show as needing a contract");
+  const pausedHomeLaterJob = (await admin(`/api/jobs/${pausedHomeLater.id}`)).data.job;
+  assert(!pausedHomeLaterJob.contractWarning, "a paused homeowner repeat job does not warn that a contract is missing");
+
+  const pausedContractor = await admin("/api/customers", { method: "POST", body: { name: "Sample Paused Contractor", customerKind: "contractor" } });
+  const pausedContractorJob = (await admin("/api/jobs", { method: "POST", body: {
+    customerId: pausedContractor.data.customer.id,
+    customerName: "Sample Paused Contractor",
+    address: "36 Pause Contractor St, Puyallup, WA",
+    jobType: "dropoff",
+    sizeId,
+    scheduledDate: today,
+    repeatFreq: "weekly",
+  } })).data.job;
+  await admin(`/api/job-series/${pausedContractorJob.seriesId}/pause`, { method: "POST", body: {} });
+  const pausedContractorBoard = await admin("/api/contracts/status?filter=attention&q=Sample%20Paused%20Contractor");
+  assert(!pausedContractorBoard.data.rows.some((r) => r.customerId === pausedContractor.data.customer.id), "a paused contractor repeat does not show as needing a contract");
+  const pausedContractorLater = laterJob(pausedContractorJob.seriesId);
+  assert(pausedContractorLater, "paused contractor repeat has a later job");
+  assert(!(await admin(`/api/jobs/${pausedContractorLater.id}`)).data.job.contractWarning, "a paused contractor repeat job does not warn that a contract is missing");
+
+  const cancelCust = await admin("/api/customers", { method: "POST", body: { name: "Sample Canceled Job", customerKind: "homeowner" } });
+  const cancelJob = (await admin("/api/jobs", { method: "POST", body: {
+    customerId: cancelCust.data.customer.id,
+    customerName: "Sample Canceled Job",
+    address: "40 Cancel St, Puyallup, WA",
+    jobType: "dropoff",
+    sizeId,
+    scheduledDate: today,
+  } })).data.job;
+  await admin(`/api/jobs/${cancelJob.id}/cancel`, { method: "POST", body: { reason: "customer called" } });
+  const cancelBoard = await admin("/api/contracts/status?filter=attention&q=Sample%20Canceled%20Job");
+  assert(!cancelBoard.data.rows.some((r) => r.customerId === cancelCust.data.customer.id), "a canceled job does not show as needing a contract");
+  const canceled = (await admin(`/api/jobs/${cancelJob.id}`)).data.job;
+  assert(!canceled.contractWarning, "a canceled job does not warn that a contract is missing");
+
+  const cancelRepeat = await admin("/api/customers", { method: "POST", body: { name: "Sample Canceled Repeat Job", customerKind: "homeowner" } });
+  const cancelRepeatJob = (await admin("/api/jobs", { method: "POST", body: {
+    customerId: cancelRepeat.data.customer.id,
+    customerName: "Sample Canceled Repeat Job",
+    address: "41 Cancel Repeat St, Puyallup, WA",
+    jobType: "dropoff",
+    sizeId,
+    scheduledDate: today,
+    repeatFreq: "weekly",
+  } })).data.job;
+  const cancelRepeatLater = laterJob(cancelRepeatJob.seriesId);
+  assert(cancelRepeatLater, "canceled-occurrence repeat has a later job");
+  await admin(`/api/jobs/${cancelRepeatLater.id}/cancel`, { method: "POST", body: { reason: "rain", repeatScope: "this" } });
+  assert(!(await admin(`/api/jobs/${cancelRepeatLater.id}`)).data.job.contractWarning, "a canceled job in a repeat does not warn that a contract is missing");
+  const stillOpen = (await admin(`/api/jobs/${cancelRepeatJob.id}`)).data.job;
+  assert(stillOpen.contractWarning === "No current contract", "the remaining live job in that repeat still needs a contract");
+
   // Backup includes new files
   const backup = await admin("/api/admin/backup", { buffer: true });
   assert(backup.status === 200, "backup downloads");

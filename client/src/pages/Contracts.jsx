@@ -69,7 +69,7 @@ export default function Contracts({ onOpenCustomer }) {
         {(board?.rows || []).map((row) => (
           <article key={`${row.customerId}-${row.jobId || "c"}`} className="can">
             <strong>{row.customerName}</strong>
-            <div className="muted">{row.customerKind === "contractor" ? "Contractor · yearly" : row.customerKind === "homeowner" ? "Homeowner · each job" : "Type not set"}</div>
+            <div className="muted">{row.customerKind === "contractor" ? "Contractor · yearly" : row.customerKind === "homeowner" ? (String(row.jobLabel || "").startsWith("Repeating job") ? "Homeowner · this repeat" : "Homeowner · each job") : "Type not set"}</div>
             {row.jobLabel ? <div className="muted">{row.jobLabel}</div> : null}
             <div><span className={`chip status-${row.status}`}>{row.statusLabel}</span></div>
             {row.customerKind === "not_set" ? (
