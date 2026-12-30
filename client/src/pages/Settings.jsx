@@ -108,6 +108,7 @@ export default function Settings() {
           </div>
         </form>
       </section>
+      <ContractSettings onError={setError} onNote={setNote} />
       <section className="report-card">
         <h2>Backup</h2>
         <p>One file with everything: customers, jobs, cans, tickets, inspections, and every photo and signature. Download one before big changes and keep a recent copy off this computer.</p>
@@ -220,6 +221,29 @@ function DualAccess({ onError, onNote }) {
           </li>
         ))}
       </ul>
+    </section>
+  );
+}
+
+function ContractSettings({ onError, onNote }) {
+  const [data, setData] = useState(null);
+  const [wording, setWording] = useState("");
+  const load = () => api("/api/contracts/settings").then((d) => { setData(d); setWording(d.wording); }).catch((e) => onError(e.message));
+  useEffect(() => { load(); }, []);
+  if (!data) return null;
+  return (
+    <section className="report-card" aria-label="Contract wording">
+      <h2>Contract wording</h2>
+      {!data.attorneyReviewed ? <p className="banner" role="status">An attorney has not reviewed this contract yet. You can still use it. Changes are likely.</p> : <p className="muted">Marked as reviewed by an attorney.</p>}
+      <p className="muted">Saving creates a new version. Signed copies keep the wording that was signed. Leave the company street address out.</p>
+      <label className="field">Current version {data.version}
+        <textarea className="contract-edit" value={wording} onChange={(e) => setWording(e.target.value)} rows={16} />
+      </label>
+      <div className="row-actions">
+        <button className="btn" type="button" onClick={() => api("/api/contracts/settings/wording", { method: "POST", body: { wording } }).then((d) => { setData(d); setWording(d.wording); onNote("Contract wording saved as a new version."); }).catch((e) => onError(e.message))}>Save wording</button>
+        {!data.attorneyReviewed ? <button className="btn secondary" type="button" onClick={() => api("/api/contracts/settings/reviewed", { method: "POST", body: {} }).then((d) => { setData(d); onNote("Marked as reviewed."); }).catch((e) => onError(e.message))}>Mark as reviewed</button> : null}
+      </div>
+      <p className="muted">Earlier versions: {(data.versions || []).map((v) => `v${v.version}`).join(", ")}</p>
     </section>
   );
 }

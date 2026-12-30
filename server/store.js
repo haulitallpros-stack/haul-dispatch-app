@@ -10,6 +10,7 @@ import { geocode, reverseGeocode } from "./geocode.js";
 import { parsePlacement, placementAfterAddressChange } from "./placement.js";
 import { removeUpload, safeUploadPath, saveCertificateDataUrl, saveDataUrl } from "./files.js";
 import { listCustomers, mapSite } from "./customers.js";
+import { driverContractView, ensureReminders } from "./contracts.js";
 import {
   COMPANY,
   DUMPSTER_STATUSES,
@@ -458,6 +459,18 @@ function mapJob(r) {
     } : null,
   };
   if (r.job_type === "hourly") Object.assign(job, timerSummary(r.id));
+  try {
+    const view = driverContractView(r);
+    job.contractSigned = view.contractSigned;
+    job.contractLabel = view.contractLabel;
+    job.contractWarning = view.contractWarning;
+    job.siteAccessNotes = view.siteAccessNotes;
+  } catch {
+    job.contractSigned = false;
+    job.contractLabel = "Not signed";
+    job.contractWarning = r.job_type === "dropoff" ? "No current contract" : "";
+    job.siteAccessNotes = "";
+  }
   return job;
 }
 
@@ -2580,6 +2593,7 @@ export function driverRoute(driverId, date) {
         id: customer.id,
         name: customer.name,
         company: customer.company,
+        siteAccessNotes: customer.siteAccessNotes || "",
         sites: customer.sites.map((site) => ({ id: site.id, label: site.label, address: site.address })),
       })),
       canMark: {},
@@ -2645,6 +2659,7 @@ export function driverRoute(driverId, date) {
       id: customer.id,
       name: customer.name,
       company: customer.company,
+      siteAccessNotes: customer.siteAccessNotes || "",
       sites: customer.sites.map((site) => ({ id: site.id, label: site.label, address: site.address })),
     })),
     canMark: Object.fromEntries(pretrip.trucks.map((truck) => [truck.truckId, truck.status === "done"])),
@@ -3322,6 +3337,7 @@ function mapNotification(r, userId) {
 }
 
 export function listNotifications(user, limit = 50) {
+  try { ensureReminders(); } catch { /* reminders must never break the inbox */ }
   const rows = db.prepare(
     `SELECT n.*, r.read_at FROM notifications n
      LEFT JOIN notification_reads r ON r.notification_id = n.id AND r.user_id = ?

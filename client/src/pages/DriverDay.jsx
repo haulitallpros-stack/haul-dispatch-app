@@ -977,6 +977,9 @@ function NextStop({ job, index, total, tz, data, cleared, step, proof, cans, set
         </div>
       ) : null}
       {job.notes ? <p className="next-notes"><span className="k">Office notes</span>{job.notes}</p> : null}
+      {job.siteAccessNotes ? <p className="next-notes"><span className="k">Site access</span>{job.siteAccessNotes}</p> : null}
+      {job.jobType === "dropoff" ? <p className="next-notes"><span className="k">Contract</span>{job.contractSigned ? "Signed" : "Not signed"}</p> : null}
+      {job.contractWarning ? <p className="contract-warn" role="status">{job.contractWarning}. You can still run the job.</p> : null}
       {step !== "start" ? <div className="next-nav"><NavigateButton label="Navigate again" address={job.address} lat={job.lat} lng={job.lng} className="nav-big" onGo={onNavigate} /></div> : null}
       {facility && TICKET_TYPES.has(job.jobType) ? <p className="muted next-dump">Dump after site work: <strong>{facility.name}</strong>{returnYard ? <> · back to <strong>{returnYard.name}</strong></> : null}</p> : null}
 

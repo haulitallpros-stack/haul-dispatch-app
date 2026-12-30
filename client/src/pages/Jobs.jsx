@@ -34,6 +34,7 @@ export default function Jobs({ focusJobId = "", onFocusDone }) {
             <strong>{job.customerName}</strong>
             <div>{job.address}</div>
             <SiteTag job={job} />
+            {job.contractWarning ? <p className="contract-warn" role="status">{job.contractWarning}. You can still run the job.</p> : null}
             <div className="can-no">{job.dumpsterNumber || "No can"} {job.driverName ? `· ${job.driverName}` : "· Unassigned"} {job.facilityName ? `· ${job.facilityName}` : ""}</div>
             <button className="btn tiny" type="button" onClick={() => setEditing(job)}>Open</button>
             <LoadActions job={job} refresh={reload} notify={notify} />

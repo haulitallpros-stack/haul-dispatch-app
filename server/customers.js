@@ -160,6 +160,11 @@ function mapCustomer(row, sites) {
     billingAddress: row.billing_address,
     notes: row.notes,
     sample: !!row.sample,
+    customerKind: row.customer_kind || "not_set",
+    billingContactName: row.billing_contact_name || "",
+    billingContactEmail: row.billing_contact_email || "",
+    poRequired: !!row.po_required,
+    siteAccessNotes: row.site_access_notes || "",
     sites: sites.map(mapSite),
   };
 }
@@ -332,12 +337,15 @@ export function createCustomer(input, { sample = 0 } = {}) {
   const name = text(input.name || input.company, 120, { required: true, label: "Customer name" });
   const id = randomUUID();
   const stamp = nowIso();
+  const kind = ["contractor", "homeowner", "not_set"].includes(input.customerKind) ? input.customerKind : "not_set";
   db.prepare(
-    `INSERT INTO customers (id, name, company, contact, phone, mobile, email, billing_address, notes, sample, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO customers (id, name, company, contact, phone, mobile, email, billing_address, notes, sample, created_at, updated_at,
+      customer_kind, billing_contact_name, billing_contact_email, po_required, site_access_notes)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id, name, text(input.company, 120), text(input.contact, 120), text(input.phone, 40), text(input.mobile, 40),
     text(input.email, 120), text(input.billingAddress, 300), text(input.notes, 2000), sample, stamp, stamp,
+    kind, text(input.billingContactName, 120), text(input.billingContactEmail, 120), input.poRequired ? 1 : 0, text(input.siteAccessNotes, 500),
   );
   writeSites(id, input.sites);
   return getCustomer(id);
@@ -347,8 +355,12 @@ export function updateCustomer(id, input) {
   const existing = getCustomer(id);
   if (!existing) throw httpError(404, "Customer not found.");
   const name = input.name !== undefined ? text(input.name, 120, { required: true, label: "Customer name" }) : existing.name;
+  const kind = input.customerKind !== undefined
+    ? (["contractor", "homeowner", "not_set"].includes(input.customerKind) ? input.customerKind : existing.customerKind)
+    : existing.customerKind;
   db.prepare(
-    `UPDATE customers SET name=?, company=?, contact=?, phone=?, mobile=?, email=?, billing_address=?, notes=?, updated_at=? WHERE id=?`,
+    `UPDATE customers SET name=?, company=?, contact=?, phone=?, mobile=?, email=?, billing_address=?, notes=?,
+      customer_kind=?, billing_contact_name=?, billing_contact_email=?, po_required=?, site_access_notes=?, updated_at=? WHERE id=?`,
   ).run(
     name,
     input.company !== undefined ? text(input.company, 120) : existing.company,
@@ -358,6 +370,11 @@ export function updateCustomer(id, input) {
     input.email !== undefined ? text(input.email, 120) : existing.email,
     input.billingAddress !== undefined ? text(input.billingAddress, 300) : existing.billingAddress,
     input.notes !== undefined ? text(input.notes, 2000) : existing.notes,
+    kind || "not_set",
+    input.billingContactName !== undefined ? text(input.billingContactName, 120) : existing.billingContactName,
+    input.billingContactEmail !== undefined ? text(input.billingContactEmail, 120) : existing.billingContactEmail,
+    input.poRequired !== undefined ? (input.poRequired ? 1 : 0) : (existing.poRequired ? 1 : 0),
+    input.siteAccessNotes !== undefined ? text(input.siteAccessNotes, 500) : existing.siteAccessNotes,
     nowIso(),
     id,
   );
@@ -457,7 +474,7 @@ export function commitImport(buffer, mapping, decisions = []) {
 }
 
 export function customersCsv() {
-  const lines = [["Name", "Company", "Contact", "Phone", "Mobile", "Email", "Billing address", "Sites", "Notes"]];
+  const lines = [["Name", "Company", "Contact", "Phone", "Mobile", "Email", "Billing address", "Billing contact", "Billing email", "Customer type", "PO required", "Site access notes", "Sites", "Notes"]];
   for (const customer of listCustomers()) {
     lines.push([
       customer.name,
@@ -467,6 +484,11 @@ export function customersCsv() {
       customer.mobile,
       customer.email,
       customer.billingAddress,
+      customer.billingContactName,
+      customer.billingContactEmail,
+      customer.customerKind === "contractor" ? "Contractor" : customer.customerKind === "homeowner" ? "Homeowner" : "Not set",
+      customer.poRequired ? "Yes" : "No",
+      customer.siteAccessNotes,
       customer.sites.map((site) => `${site.label}: ${site.address}${site.poNumber ? ` (${/^p\.?\s*o\b|^po#/i.test(site.poNumber) ? site.poNumber : `PO ${site.poNumber}`})` : ""}${site.status === "closed" ? " [closed]" : ""}`).join(" | "),
       customer.notes,
     ]);

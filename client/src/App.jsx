@@ -21,6 +21,8 @@ import BookingRequest from "./pages/BookingRequest.jsx";
 import Requests from "./pages/Requests.jsx";
 import TruckLog from "./pages/TruckLog.jsx";
 import Calendar from "./pages/Calendar.jsx";
+import Contracts from "./pages/Contracts.jsx";
+import SignContract from "./pages/SignContract.jsx";
 import JobDrawer from "./components/JobDrawer.jsx";
 import Shell from "./components/Shell.jsx";
 import { useYard } from "./yard.jsx";
@@ -58,6 +60,8 @@ export default function App() {
   if (path.startsWith("/r/")) return <CustomerRequest token={path.split("/")[2]} />;
   // Public booking request page. Never loads app data.
   if (path === "/request" || path === "/request/") return <BookingRequest />;
+  // Private signing link. Shows only this contract. No office data.
+  if (path.startsWith("/sign/")) return <SignContract token={path.split("/")[2]} />;
   if (user === undefined) return <div className="boot">Loading the yard…</div>;
   if (!user) return <Login onLogin={setUser} />;
   if (path.startsWith("/dvir/")) return <DvirPrint id={path.split("/")[2]} />;
@@ -85,6 +89,7 @@ export default function App() {
     : path.startsWith("/truck-log") ? <TruckLog />
     : path.startsWith("/calendar") ? <Calendar navigate={navigate} onOpenJob={({ jobId }) => { setFocus({ jobId }); navigate("/jobs"); }} />
     : path.startsWith("/customers") ? <Customers focusCustomerId={focus?.customerId || ""} onFocusDone={() => setFocus(null)} onOpenJob={({ jobId }) => { setFocus({ jobId }); navigate("/jobs"); }} />
+    : path.startsWith("/contracts") ? <Contracts onOpenCustomer={(customerId) => { setFocus({ customerId }); navigate("/customers"); }} />
     : <Dispatch navigate={navigate} onOpenJob={({ jobId }) => { setFocus({ jobId }); navigate("/jobs"); }} onOpenTrip={(tripId) => { setFocus({ tripId }); navigate("/facilities"); }} />;
   return (
     <YardProvider>

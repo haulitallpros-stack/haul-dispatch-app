@@ -5,6 +5,7 @@ import { api, fileToDataUrl } from "../api.js";
 import { useYard } from "../yard.jsx";
 import { Drawer, Field } from "../components/Shell.jsx";
 import { SiteDialog } from "../components/Sites.jsx";
+import CustomerPaperwork from "../components/CustomerPaperwork.jsx";
 
 const FIELDS = [
   ["name", "Customer name"],
@@ -35,6 +36,7 @@ export default function Customers({ focusCustomerId = "", onFocusDone, onOpenJob
   const [q, setQ] = useState("");
   const [history, setHistory] = useState(null);
   const [siteDlg, setSiteDlg] = useState(null); // { customer, site? }
+  const [paper, setPaper] = useState(null);
   useEffect(() => {
     if (!focusCustomerId || !data) return;
     const c = (data.customers || []).find((x) => x.id === focusCustomerId);
@@ -84,10 +86,13 @@ export default function Customers({ focusCustomerId = "", onFocusDone, onOpenJob
             <div>{customer.company} {customer.contact ? `· ${customer.contact}` : ""}</div>
             <div>{customer.phone} {customer.mobile ? `· ${customer.mobile}` : ""} {customer.email ? `· ${customer.email}` : ""}</div>
             <div className="muted">{customer.billingAddress}</div>
+            <div className="muted">{customer.customerKind === "contractor" ? "Contractor" : customer.customerKind === "homeowner" ? "Homeowner" : "Type not set"}{customer.poRequired ? " · PO required" : ""}</div>
+            {customer.siteAccessNotes ? <div className="muted">Site access: {customer.siteAccessNotes}</div> : null}
             <SiteList customer={customer} cans={data.dumpsters || []} tz={data.company?.tz} onEdit={(site) => setSiteDlg({ customer, site })} />
             <div className="row-actions">
               <button className="btn tiny" type="button" onClick={() => setSiteDlg({ customer })}>Add site</button>
               <button className="btn tiny" type="button" onClick={() => setHistory(customer)}>History</button>
+              <button className="btn tiny" type="button" onClick={() => setPaper(customer)}>Paperwork</button>
               <button className="btn tiny secondary" type="button" onClick={() => setEditing(customer)}>Edit</button>
             </div>
           </article>
@@ -103,6 +108,11 @@ export default function Customers({ focusCustomerId = "", onFocusDone, onOpenJob
         />
       ) : null}
       {creating || editing ? <CustomerForm customer={editing} onClose={() => { setCreating(false); setEditing(null); }} /> : null}
+      {paper ? (
+        <Drawer title={paper.name} onClose={() => setPaper(null)}>
+          <CustomerPaperwork customer={paper} onChanged={() => reload()} />
+        </Drawer>
+      ) : null}
       {preview ? (
         <Drawer title="Import preview" onClose={() => setPreview(null)}>
           <p>Match the columns, then skip or merge anyone already on the list. Sub-customers like Parent:Job become a site under the parent.</p>
@@ -143,7 +153,7 @@ export default function Customers({ focusCustomerId = "", onFocusDone, onOpenJob
 
 function CustomerForm({ customer, onClose }) {
   const { reload, notify } = useYard();
-  const [form, setForm] = useState(customer || { name: "", company: "", contact: "", phone: "", mobile: "", email: "", billingAddress: "", notes: "", sites: [{ label: "Job site", address: "", poNumber: "" }] });
+  const [form, setForm] = useState(customer || { name: "", company: "", contact: "", phone: "", mobile: "", email: "", billingAddress: "", notes: "", customerKind: "not_set", billingContactName: "", billingContactEmail: "", poRequired: false, siteAccessNotes: "", sites: [{ label: "Job site", address: "", poNumber: "" }] });
   const set = (key) => (e) => setForm((f) => ({ ...f, [key]: e.target.value }));
   async function save(e) {
     e.preventDefault();
@@ -158,9 +168,20 @@ function CustomerForm({ customer, onClose }) {
   return (
     <Drawer title={customer ? customer.name : "New customer"} onClose={onClose}>
       <form onSubmit={save}>
-        {["name", "company", "contact", "phone", "mobile", "email", "billingAddress", "notes"].map((key) => (
-          <Field key={key} label={key}><input value={form[key] || ""} onChange={set(key)} required={key === "name"} /></Field>
+        {[["name", "Customer name"], ["company", "Company"], ["contact", "Contact"], ["phone", "Phone"], ["mobile", "Mobile"], ["email", "Email"], ["billingAddress", "Billing address"], ["billingContactName", "Billing contact name"], ["billingContactEmail", "Billing contact email"], ["siteAccessNotes", "Site access notes"], ["notes", "Notes"]].map(([key, label]) => (
+          <Field key={key} label={label}><input value={form[key] || ""} onChange={set(key)} required={key === "name"} /></Field>
         ))}
+        <Field label="Customer type" hint="Existing customers start as Not set. Contractors sign once a year. Homeowners sign for each job.">
+          <select value={form.customerKind || "not_set"} onChange={set("customerKind")}>
+            <option value="not_set">Not set</option>
+            <option value="contractor">Contractor</option>
+            <option value="homeowner">Homeowner</option>
+          </select>
+        </Field>
+        <label className="toggle-row">
+          <input type="checkbox" checked={!!form.poRequired} onChange={(e) => setForm((f) => ({ ...f, poRequired: e.target.checked }))} />
+          <span>PO number required</span>
+        </label>
         {customer ? <p className="muted">Job sites, PO #s and site contacts are edited from the customer card (Add site or Edit next to a site).</p> : (
           <>
             <strong>First job site</strong>

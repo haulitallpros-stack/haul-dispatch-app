@@ -1,0 +1,326 @@
+// Contract signing, yearly dates, reminders, paperwork, access, and backup of the new files.
+import { spawn, spawnSync } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import zlib from "node:zlib";
+import { fileURLToPath } from "node:url";
+import { APPROVED_CONTRACT_WORDING } from "../shared/contractWording.js";
+
+function addOneYear(isoDate) {
+  const [y, m, d] = String(isoDate).split("-").map(Number);
+  const nextY = y + 1;
+  const last = new Date(Date.UTC(nextY, m, 0)).getUTCDate();
+  const day = Math.min(d, last);
+  return `${nextY}-${String(m).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+}
+
+const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+function crc32(buf) {
+  let c = ~0;
+  for (const b of buf) {
+    c ^= b;
+    for (let k = 0; k < 8; k += 1) c = (c >>> 1) ^ (0xedb88320 & -(c & 1));
+  }
+  return ~c >>> 0;
+}
+function chunk(type, data) {
+  const body = Buffer.concat([Buffer.from(type), data]);
+  const out = Buffer.alloc(12 + data.length);
+  out.writeUInt32BE(data.length, 0);
+  body.copy(out, 4);
+  out.writeUInt32BE(crc32(body), 8 + data.length);
+  return out;
+}
+function makePng() {
+  const w = 8, h = 8;
+  const raw = Buffer.alloc((w * 3 + 1) * h);
+  for (let y = 0; y < h; y += 1) {
+    raw[y * (w * 3 + 1)] = 0;
+    for (let x = 0; x < w; x += 1) {
+      const i = y * (w * 3 + 1) + 1 + x * 3;
+      raw[i] = 20; raw[i + 1] = 20; raw[i + 2] = 20;
+    }
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 2;
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    chunk("IHDR", ihdr),
+    chunk("IDAT", zlib.deflateSync(raw)),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+const SIG = `data:image/png;base64,${makePng().toString("base64")}`;
+const PDF = Buffer.from("%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n");
+const pdfUrl = `data:application/pdf;base64,${PDF.toString("base64")}`;
+
+function startServer(dir, extra = {}) {
+  const child = spawn(process.execPath, ["server/index.js"], {
+    cwd: root,
+    env: { ...process.env, DATA_DIR: dir, PORT: "0", GEOCODE_DISABLED: "1", ROUTING_DISABLED: "1", NODE_ENV: "test", SEED_SAMPLE_DATA: "1", ...extra },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let logs = "";
+  child.stdout.on("data", (b) => { logs += b; });
+  child.stderr.on("data", (b) => { logs += b; });
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error("server did not start\n" + logs)), 20000);
+    child.stdout.on("data", () => {
+      const m = logs.match(/LISTENING (\d+)/);
+      if (m) { clearTimeout(t); resolve({ child, port: m[1], logs: () => logs }); }
+    });
+    child.on("exit", (c) => reject(new Error("server exited " + c + "\n" + logs)));
+  });
+}
+
+function client(base) {
+  let cookie = "";
+  return async (pathname, opts = {}) => {
+    const res = await fetch(base + pathname, {
+      method: opts.method || "GET",
+      headers: { ...(opts.body ? { "Content-Type": "application/json" } : {}), ...(cookie ? { Cookie: cookie } : {}), ...(opts.headers || {}) },
+      body: opts.body ? JSON.stringify(opts.body) : undefined,
+    });
+    const set = res.headers.getSetCookie?.() || [];
+    if (set[0]) cookie = set[0].split(";")[0];
+    if (opts.buffer) return { status: res.status, headers: res.headers, buf: Buffer.from(await res.arrayBuffer()) };
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { data = { raw: text }; }
+    return { status: res.status, data, headers: res.headers };
+  };
+}
+
+let passed = 0;
+function assert(c, m) { if (!c) throw new Error("FAIL " + m); passed += 1; console.log("  ok " + m); }
+
+const customerSign = {
+  customerName: "Sample Builders LLC",
+  contactName: "Alex Sample",
+  phone: "253-555-0100",
+  email: "alex@example.com",
+  billingAddress: "100 Sample St, Tacoma, WA",
+  projectAddress: "200 Sample Ave, Puyallup, WA",
+  customerInitials11: "AS",
+  customerInitials12: "AS",
+  printedName: "Alex Sample",
+  title: "Owner",
+  esignConsent: true,
+  signature: SIG,
+};
+const companySign = { companyInitials11: "HA", printedName: "Harrison Sample", title: "Owner", signature: SIG };
+
+async function readyContractor(admin, customerId) {
+  await admin(`/api/customers/${customerId}`, { method: "PATCH", body: { customerKind: "contractor" } });
+  const made = await admin("/api/contracts", { method: "POST", body: { customerId, customerKind: "contractor" } });
+  assert(made.status === 201, "contractor packet created");
+  return made.data.contract;
+}
+
+try {
+  assert(addOneYear("2028-02-29") === "2029-02-28", "Feb 29 plus one year lands on Feb 28");
+  assert(addOneYear("2027-02-28") === "2028-02-28", "Feb 28 plus one year stays Feb 28");
+  assert(APPROVED_CONTRACT_WORDING.startsWith("MASTER DUMPSTER SERVICE AGREEMENT"), "approved wording is seeded");
+  assert(!/11314|Mundy Loss/.test(APPROVED_CONTRACT_WORDING), "approved wording has no company street address");
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "haul-contracts-"));
+  const boot = await startServer(dir, { CONTRACT_NOW: "2028-03-01T07:30:00.000Z" });
+  const base = `http://127.0.0.1:${boot.port}`;
+  const anon = client(base);
+  const driver = client(base);
+  const admin = client(base);
+  await driver("/api/auth/login", { method: "POST", body: { driverId: "driver-maria", pin: "1234" } });
+  const login = await admin("/api/auth/login", { method: "POST", body: { username: "admin", password: process.env.ADMIN_PASSWORD || "dispatch" } });
+  assert(login.status === 200, "office login");
+
+  const settings = await admin("/api/contracts/settings");
+  assert(settings.data.wording === APPROVED_CONTRACT_WORDING, "settings wording matches the approved contract word for word");
+  assert(settings.data.attorneyReviewed === false, "attorney review starts unmarked");
+
+  const state = await admin("/api/state");
+  const drop = (state.data.jobs || []).find((j) => j.jobType === "dropoff" && j.customerId);
+  assert(drop, "sample drop-off exists");
+  const customerId = drop.customerId;
+  const before = await admin(`/api/customers`);
+  const cust = before.data.customers.find((c) => c.id === customerId);
+  assert(cust.customerKind === "not_set", "existing customers start as not set");
+
+  const officeRoutes = [
+    ["GET", "/api/contracts/status"],
+    ["GET", "/api/contracts/settings"],
+    ["POST", "/api/contracts"],
+    ["GET", `/api/customers/${customerId}/documents`],
+    ["POST", `/api/customers/${customerId}/documents`],
+  ];
+  for (const [method, ep] of officeRoutes) {
+    assert((await anon(ep, { method, body: method === "POST" ? {} : undefined })).status === 401, `signed-out ${method} ${ep} -> 401`);
+    assert((await driver(ep, { method, body: method === "POST" ? {} : undefined })).status === 403, `driver ${method} ${ep} -> 403`);
+  }
+
+  const route = await driver("/api/my/route");
+  const driverJob = (route.data.jobs || []).find((j) => j.id === drop.id) || (route.data.jobs || []).find((j) => j.jobType === "dropoff");
+  if (driverJob) {
+    assert(driverJob.contractLabel === "Not signed" || driverJob.contractSigned === false, "driver sees signed or not signed");
+    assert(!("documents" in (route.data.customers?.[0] || {})), "driver customer list has no paperwork");
+  }
+
+  // Guessed / missing links
+  assert((await anon("/api/public/contracts/" + "ab".repeat(32))).status === 404, "guessed signing link refused");
+  assert((await anon("/api/public/contracts/not-a-token")).status === 404, "short signing link refused");
+
+  const packet = await readyContractor(admin, customerId);
+  const issued = await admin(`/api/contracts/${packet.id}/link`, { method: "POST", body: {} });
+  assert(issued.status === 200 && /^[a-f0-9]{64}$/.test(issued.data.token), "long random signing token");
+  const token = issued.data.token;
+  const pub = await anon(`/api/public/contracts/${token}`);
+  assert(pub.status === 200 && pub.data.packet.wording === APPROVED_CONTRACT_WORDING, "signing link shows the contract");
+  assert(!pub.data.packet.jobs && !pub.data.packet.documents && !pub.data.packet.emailList, "signing link does not reveal other records");
+  assert(Object.keys(pub.data.packet).sort().join(",") === ["billingAddress", "contactName", "customerKind", "customerName", "email", "expiresAt", "phone", "projectAddress", "status", "wording"].sort().join(","), "signing link returns only signing fields");
+
+  const signed = await anon(`/api/public/contracts/${token}/sign`, { method: "POST", body: customerSign });
+  assert(signed.status === 200 && signed.data.copyToken, "customer can sign from the link");
+  assert((await anon(`/api/public/contracts/${token}`)).status === 404, "used signing link refused");
+  assert((await anon(`/api/public/contracts/${token}/sign`, { method: "POST", body: customerSign })).status === 404, "used signing link cannot sign again");
+  const copy = await anon(`/api/public/contracts/copy/${signed.data.copyToken}`, { buffer: true });
+  assert(copy.status === 200 && copy.buf.subarray(0, 4).toString() === "%PDF", "customer can download a copy right after signing");
+  assert((await anon(`/api/public/contracts/copy/${signed.data.copyToken}`)).status === 404, "copy link works once");
+
+  const waiting = await admin(`/api/contracts/${packet.id}`);
+  assert(waiting.data.contract.status === "needs_company", "after customer signs, company still needs to sign");
+  const company = await admin(`/api/contracts/${packet.id}/company-sign`, { method: "POST", body: companySign });
+  assert(company.status === 200 && company.data.contract.status === "signed", "company signature finishes the contract");
+  assert(company.data.contract.signedOn === "2028-02-29", "Pacific date uses Feb 29 when UTC is already March 1");
+  assert(company.data.contract.expiresOn === "2029-02-28", "yearly coverage from Feb 29 ends Feb 28 next year");
+
+  const pdf1 = await admin(`/api/contracts/${packet.id}/pdf`, { buffer: true });
+  assert(pdf1.status === 200 && pdf1.buf.subarray(0, 4).toString() === "%PDF", "office can open the signed PDF");
+  const pdfText = pdf1.buf.toString("latin1");
+  assert(pdfText.includes("MASTER DUMPSTER SERVICE AGREEMENT"), "PDF keeps the signed wording");
+  assert(pdfText.includes("Signing record"), "PDF includes a signing record");
+  const sha1 = company.data.contract.pdfUrl;
+
+  const edited = APPROVED_CONTRACT_WORDING + "\nOffice note: later wording change.";
+  const saved = await admin("/api/contracts/settings/wording", { method: "POST", body: { wording: edited } });
+  assert(saved.data.version === 2, "saving wording creates a new version");
+  const pdf2 = await admin(`/api/contracts/${packet.id}/pdf`, { buffer: true });
+  assert(Buffer.compare(pdf1.buf, pdf2.buf) === 0, "signed PDF stays the same after wording changes");
+  const frozen = await admin(`/api/contracts/${packet.id}`);
+  assert(frozen.data.contract.wording === APPROVED_CONTRACT_WORDING, "signed packet keeps the wording that was signed");
+
+  // Renewal keeps the earlier copy
+  const renew = await admin("/api/contracts", { method: "POST", body: { customerId, customerKind: "contractor" } });
+  assert(renew.data.contract.id !== packet.id, "renewal starts a new packet");
+  const history = await admin(`/api/customers/${customerId}/contracts`);
+  assert(history.data.contracts.some((c) => c.id === packet.id && c.status === "signed"), "renewal keeps the earlier signed copy");
+
+  // In-person path on a homeowner job
+  const home = (state.data.jobs || []).find((j) => j.customerId && j.customerId !== customerId && j.jobType === "dropoff")
+    || (state.data.jobs || []).find((j) => j.customerId && j.id !== drop.id);
+  assert(home?.customerId, "second sample customer/job exists");
+  await admin(`/api/customers/${home.customerId}`, { method: "PATCH", body: { customerKind: "homeowner" } });
+  const homePacket = await admin("/api/contracts", { method: "POST", body: { customerId: home.customerId, jobId: home.id, customerKind: "homeowner" } });
+  assert(homePacket.status === 201, "homeowner packet is tied to the job");
+  const inPerson = await admin(`/api/contracts/${homePacket.data.contract.id}/customer-sign`, { method: "POST", body: { ...customerSign, customerName: "Sample Homeowner" } });
+  assert(inPerson.status === 200 && inPerson.data.contract.status === "needs_company", "in-person customer signing works");
+  const homeDone = await admin(`/api/contracts/${homePacket.data.contract.id}/company-sign`, { method: "POST", body: companySign });
+  assert(homeDone.data.contract.status === "signed" && !homeDone.data.contract.expiresOn, "homeowner contract covers that job, not a year");
+
+  // Cancel and expire links
+  const other = (state.data.customers || []).find((c) => c.id !== customerId && c.id !== home.customerId);
+  await admin(`/api/customers/${other.id}`, { method: "PATCH", body: { customerKind: "contractor" } });
+  const p3 = await admin("/api/contracts", { method: "POST", body: { customerId: other.id, customerKind: "contractor" } });
+  const link3 = await admin(`/api/contracts/${p3.data.contract.id}/link`, { method: "POST", body: {} });
+  await admin(`/api/contracts/${p3.data.contract.id}/link/cancel`, { method: "POST", body: {} });
+  assert((await anon(`/api/public/contracts/${link3.data.token}`)).status === 404, "canceled signing link refused");
+
+  const p4cust = (state.data.customers || []).find((c) => ![customerId, home.customerId, other.id].includes(c.id));
+  await admin(`/api/customers/${p4cust.id}`, { method: "PATCH", body: { customerKind: "contractor" } });
+  const p4 = await admin("/api/contracts", { method: "POST", body: { customerId: p4cust.id, customerKind: "contractor" } });
+  const link4 = await admin(`/api/contracts/${p4.data.contract.id}/link`, { method: "POST", body: {} });
+  const db = new DatabaseSync(path.join(dir, "haul.db"));
+  db.prepare("UPDATE contracts SET token_expires_at = ? WHERE id = ?").run("2020-01-01T00:00:00.000Z", p4.data.contract.id);
+  db.close();
+  assert((await anon(`/api/public/contracts/${link4.data.token}`)).status === 404, "expired signing link refused");
+
+  // Drop-off warning does not block
+  const state2 = await admin("/api/state");
+  const warned = (state2.data.jobs || []).find((j) => j.id === drop.id);
+  assert(!warned.contractWarning, "signed contractor drop-off has no warning");
+  const unsignedDrop = (state2.data.jobs || []).find((j) => j.jobType === "dropoff" && j.customerId && j.customerId !== customerId && j.customerId !== home.customerId);
+  if (unsignedDrop) assert(unsignedDrop.contractWarning === "No current contract", "unsigned drop-off shows a warning");
+
+  // Documents
+  const add = await admin(`/api/customers/${customerId}/documents`, { method: "POST", body: { docType: "reseller_permit", docNumber: "A123456728", expiresOn: "2028-12-31", lastVerifiedOn: "2027-01-01", notes: "Sample permit", file: pdfUrl, originalName: "sample-permit.pdf" } });
+  assert(add.status === 201 && add.data.document.docType === "reseller_permit", "reseller permit upload");
+  const listed = await admin(`/api/customers/${customerId}/documents`);
+  assert(listed.data.documents.length === 1, "document list shows the current permit");
+  assert(listed.data.reseller.verifyUrl.includes("dor.wa.gov"), "reseller verify link is present");
+  const w9 = await admin(`/api/customers/${customerId}/documents`, { method: "POST", body: { docType: "w9", docNumber: "should-not-list", notes: "secret", file: pdfUrl, originalName: "w9.pdf" } });
+  assert(w9.status === 201 && w9.data.document.docNumber === "" && w9.data.document.notes === "" && w9.data.document.hideContents, "W-9 list hides contents");
+  const badType = await admin(`/api/customers/${customerId}/documents`, { method: "POST", body: { docType: "other", file: "data:text/plain;base64,aaaa" } });
+  assert(badType.status === 400, "document upload rejects other file types");
+  const huge = Buffer.alloc(8_000_001, 1);
+  const hugeUrl = `data:application/pdf;base64,${Buffer.concat([Buffer.from("%PDF"), huge]).toString("base64")}`;
+  const tooBig = await admin(`/api/customers/${customerId}/documents`, { method: "POST", body: { docType: "other", file: hugeUrl } });
+  assert(tooBig.status === 400, "document upload rejects files over 8 MB");
+  const replaced = await admin(`/api/customer-documents/${add.data.document.id}/replace`, { method: "POST", body: { file: pdfUrl, originalName: "sample-permit-2.pdf", expiresOn: "2030-12-31" } });
+  assert(replaced.status === 200 && replaced.data.document.id !== add.data.document.id, "replace keeps a new current file");
+  const hist = await admin(`/api/customers/${customerId}/documents?history=1`);
+  assert(hist.data.documents.some((d) => d.id === add.data.document.id && !d.current), "replaced permit stays in history");
+  await admin(`/api/customer-documents/${replaced.data.document.id}/remove`, { method: "POST", body: {} });
+  const afterRemove = await admin(`/api/customers/${customerId}/documents?history=1`);
+  assert(afterRemove.data.documents.some((d) => d.id === replaced.data.document.id), "removed paperwork is kept");
+
+  // Reminders do not repeat
+  const db2 = new DatabaseSync(path.join(dir, "haul.db"));
+  db2.prepare("UPDATE contracts SET expires_on = ? WHERE id = ?").run("2028-03-10", packet.id);
+  db2.close();
+  const n1 = await admin("/api/notifications");
+  const first = n1.data.notifications.filter((n) => n.kind === "contract_expiring" && n.customerId === customerId);
+  assert(first.length === 1, "expiring contract creates one reminder");
+  const n2 = await admin("/api/notifications");
+  const second = n2.data.notifications.filter((n) => n.kind === "contract_expiring" && n.customerId === customerId);
+  assert(second.length === 1, "the same contract reminder is not repeated");
+  const db3 = new DatabaseSync(path.join(dir, "haul.db"));
+  db3.prepare("UPDATE contracts SET expires_on = ? WHERE id = ?").run("2028-02-01", packet.id);
+  db3.close();
+  const n3 = await admin("/api/notifications");
+  assert(n3.data.notifications.filter((n) => n.kind === "contract_expired" && n.customerId === customerId).length === 1, "expired contract creates one reminder");
+  const n4 = await admin("/api/notifications");
+  assert(n4.data.notifications.filter((n) => n.kind === "contract_expired" && n.customerId === customerId).length === 1, "expired reminder is not repeated");
+
+  // Rate limit
+  let limited = false;
+  for (let i = 0; i < 35; i += 1) {
+    const r = await anon("/api/public/contracts/" + "cd".repeat(32));
+    if (r.status === 429) { limited = true; break; }
+  }
+  assert(limited, "signing link is rate limited");
+
+  // Backup includes new files
+  const backup = await admin("/api/admin/backup", { buffer: true });
+  assert(backup.status === 200, "backup downloads");
+  const restoreDir = fs.mkdtempSync(path.join(os.tmpdir(), "haul-contracts-restore-"));
+  fs.writeFileSync(path.join(restoreDir, "b.tar.gz"), backup.buf);
+  const untar = spawnSync("tar", ["-xzf", "b.tar.gz"], { cwd: restoreDir, encoding: "utf8" });
+  assert(untar.status === 0, "backup extracts");
+  const uploads = fs.readdirSync(path.join(restoreDir, "uploads"));
+  assert(uploads.some((n) => n.startsWith("contract-") && n.endsWith(".pdf")), "backup includes signed contract PDFs");
+  assert(uploads.some((n) => n.startsWith("cdoc-")), "backup includes customer paperwork files");
+  const restoredDb = new DatabaseSync(path.join(restoreDir, "haul.db"), { readOnly: true });
+  assert(restoredDb.prepare("SELECT COUNT(*) AS n FROM contracts WHERE status = 'signed'").get().n >= 2, "backup keeps signed contracts");
+  restoredDb.close();
+  const target = fs.mkdtempSync(path.join(os.tmpdir(), "haul-contracts-target-"));
+  const cli = spawnSync(process.execPath, ["scripts/restore-backup.mjs", path.join(restoreDir, "b.tar.gz"), `--data-dir=${target}`], { cwd: root, encoding: "utf8" });
+  assert(cli.status === 0, `restore script: ${cli.stderr}${cli.stdout}`);
+  assert(fs.readdirSync(path.join(target, "uploads")).some((n) => n.startsWith("cdoc-")), "restore brings paperwork files back");
+
+  boot.child.kill();
+  console.log(`contracts-check: ${passed} passed`);
+} catch (err) {
+  console.error(err);
+  process.exit(1);
+}
