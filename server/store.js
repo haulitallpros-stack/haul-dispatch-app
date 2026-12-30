@@ -5,6 +5,7 @@ import { listMaterials, checkMaterial } from "./materials.js";
 // Loads that haul material away: pickups and swaps. Drops leave an empty can; hourly jobs haul nothing.
 const MATERIAL_TYPES = new Set(["swap", "pickup_return", "straight_pickup"]);
 import { snapshotBeforeEffect, clearSnapshots, listCanChanges, logCompletionCanChange } from "./canfix.js";
+import { recordDumpsterStatus } from "./cantrack.js";
 import { geocode, reverseGeocode } from "./geocode.js";
 import { removeUpload, safeUploadPath, saveCertificateDataUrl, saveDataUrl } from "./files.js";
 import { listCustomers, mapSite } from "./customers.js";
@@ -939,6 +940,8 @@ export async function createDumpster(input) {
       id, number, size.id, status, saved.customerName, saved.address, saved.lat, saved.lng,
       saved.facilityId, saved.locationSince, saved.notes, saved.yardId, nowIso(),
     );
+    db.prepare("UPDATE dumpsters SET created_at = ? WHERE id = ?").run(nowIso(), id);
+    recordDumpsterStatus(id, "create");
   } catch (err) {
     uniqueOr(err, `Dumpster ${number} is already in the fleet.`);
   }
@@ -973,6 +976,7 @@ export async function updateDumpster(id, input) {
       const started = input.rentalStartedAt ? new Date(input.rentalStartedAt).toISOString() : existing.rental_started_at;
       db.prepare("UPDATE dumpsters SET dropped_at=?, rental_started_at=?, location_since=? WHERE id=?").run(droppedAt, started, since, id);
     }
+    recordDumpsterStatus(id, "edit");
   } catch (err) {
     uniqueOr(err, `Dumpster ${number} is already in the fleet.`);
   }
@@ -984,6 +988,7 @@ export function setDumpsterRetired(id, retired) {
   const existing = db.prepare("SELECT id FROM dumpsters WHERE id = ?").get(id);
   if (!existing) throw httpError(404, "Dumpster not found.");
   db.prepare("UPDATE dumpsters SET retired = ?, updated_at = ? WHERE id = ?").run(retired ? 1 : 0, nowIso(), id);
+  recordDumpsterStatus(id, "retire");
   changed();
   return dumpsterById(id);
 }
@@ -1305,7 +1310,7 @@ export async function updateJob(id, input, user) {
     if (becomingDone && fields.jobType !== "hourly") {
       snapshotBeforeEffect(id, fields);
       recordDaysOnSite(id, fields, completedAt);
-      applyEffect(fields);
+      applyEffect({ ...fields, id });
       // A driver who typed a different can at "Confirm can" changed the office's can: keep an audit entry.
       if (user.role === "driver") {
         logCompletionCanChange(id, "main", existing.dumpster_id, fields.dumpsterId, user, "done");
@@ -1517,19 +1522,24 @@ function applyEffect(fields) {
   const stamp = nowIso();
   if (fields.jobType === "dropoff") {
     placeOnSite(fields.dumpsterId, fields, stamp, today, false);
+    recordDumpsterStatus(fields.dumpsterId, "job", { jobId: fields.id, at: stamp });
     return;
   }
   if (fields.jobType === "pickup_return") {
     placeOnSite(fields.dumpsterId, fields, stamp, today, true);
+    recordDumpsterStatus(fields.dumpsterId, "job", { jobId: fields.id, at: stamp });
     return;
   }
   if (fields.jobType === "straight_pickup") {
     returnToYard(fields.dumpsterId, stamp, today, resolveReturnYard(fields.returnYardId, fields.truckId));
+    recordDumpsterStatus(fields.dumpsterId, "job", { jobId: fields.id, at: stamp });
     return;
   }
   if (fields.jobType === "swap") {
     returnToYard(fields.dumpsterId, stamp, today, resolveReturnYard(fields.returnYardId, fields.truckId));
     placeOnSite(fields.emptyDumpsterId, fields, stamp, today, false);
+    recordDumpsterStatus(fields.dumpsterId, "job", { jobId: fields.id, at: stamp });
+    recordDumpsterStatus(fields.emptyDumpsterId, "job", { jobId: fields.id, at: stamp });
   }
 }
 
@@ -1633,6 +1643,7 @@ export function createDumpTrip(input, user) {
       db.prepare(
         `UPDATE dumpsters SET status='at_dump', yard_id=NULL, customer_name='', address=?, lat=?, lng=?, facility_id=?, location_since=?, updated_at=?, site_id=NULL WHERE id=?`,
       ).run(facility.address, facility.lat, facility.lng, facility.id, tripDate, nowIso(), dumpsterId);
+      recordDumpsterStatus(dumpsterId, "trip", { jobId });
     }
     if (user.role === "driver") {
       recordDumpNotification({ jobId, dumpTripId: id, dumpsterId, facilityId: facility.id, driverId: user.driverId, tons: tonnage });
@@ -3080,6 +3091,7 @@ export async function updateDumpsterLocation(id, input, user) {
       customerId, customerName, facilityId, address, lat, lng, note, dropReset, kind === "site" ? droppedAt : null,
       existing.status, existing.customer_name || "", existing.address || "", newYardId, yardRow?.name || "",
     );
+    recordDumpsterStatus(id, "location");
     db.exec("COMMIT");
   } catch (err) {
     db.exec("ROLLBACK");
