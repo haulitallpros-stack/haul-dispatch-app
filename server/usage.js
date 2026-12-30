@@ -7,6 +7,32 @@ import { trackingStartedAt } from "./cantrack.js";
 const LOAD_TYPES = new Set(["swap", "pickup_return", "straight_pickup"]);
 const round1 = (n) => Math.round(n * 10) / 10;
 const round2 = (n) => Math.round(n * 100) / 100;
+// Show an in-use percentage only when at least 70% of counted can-days are known.
+// Below that, a headline percent looks more certain than the records allow.
+export const KNOWN_SHARE_MIN = 0.7;
+
+function historyEnough(known, unknown) {
+  const total = known + unknown;
+  return total > 0 && known / total >= KNOWN_SHARE_MIN;
+}
+
+function knownSharePct(known, unknown) {
+  const total = known + unknown;
+  return total ? round1((known / total) * 100) : null;
+}
+
+function placeWording(can) {
+  if (can.unknownDays && can.unknownDays >= can.knownDays) {
+    return `${can.loads} recorded ${can.loads === 1 ? "load" : "loads"} · ${can.unknownDays} ${can.unknownDays === 1 ? "day" : "days"} unknown`;
+  }
+  if (can.idleDays > can.onSiteDays) {
+    return `${can.loads} recorded ${can.loads === 1 ? "load" : "loads"} · ${can.idleDays} ${can.idleDays === 1 ? "day" : "days"} in the yard · ${can.onSiteDays} on site`;
+  }
+  if (can.onSiteDays > can.idleDays) {
+    return `${can.loads} recorded ${can.loads === 1 ? "load" : "loads"} · out ${can.onSiteDays} ${can.onSiteDays === 1 ? "day" : "days"} · ${can.idleDays} in the yard`;
+  }
+  return `${can.loads} recorded ${can.loads === 1 ? "load" : "loads"} · ${can.onSiteDays} on site · ${can.idleDays} in the yard`;
+}
 
 export const USAGE_DEFINITIONS = [
   { id: "loads", label: "Loads", text: "How many times this can was hauled in the period: a swap (the full can), a pickup-and-return, or a straight pickup. A drop-off is not a load. A dump trip with no job counts only when that can is not already counted on a finished job the same day. Canceled loads are left out." },
@@ -15,8 +41,8 @@ export const USAGE_DEFINITIONS = [
   { id: "shop", label: "Days in the shop", text: "Company calendar days whose end-of-day status was needs repair." },
   { id: "atDump", label: "Days at the dump", text: "Company calendar days whose end-of-day status was at a dump facility." },
   { id: "unknown", label: "Days unknown", text: "Days we cannot place from saved jobs, manual location changes, the can's drop or yard date at the time, or status tracking. These days are not counted as idle, and they are left out of the in-use share." },
-  { id: "inUse", label: "Share of can-days in use", text: "On-site can-days divided by known can-days (on site + idle + shop + at the dump). Unknown days are left out. If any day is unknown, the share is only for the days we can account for." },
-  { id: "avgLoads", label: "Average loads per can", text: "Total loads in the period divided by the number of cans that were in the fleet for at least one counted day." },
+  { id: "inUse", label: "Share of can-days in use", text: "On-site can-days divided by known can-days (on site + idle + shop + at the dump). Unknown days are left out. A percentage is shown only when at least 70% of the period's can-days are known. Below that, the report says there is not enough history yet." },
+  { id: "avgLoads", label: "Average recorded loads per can", text: "Recorded loads in the period divided by the number of cans counted. Loads come from finished jobs. A low average does not mean a can sat unused on days with no records. The average is hidden when too little of the period is known." },
   { id: "today", label: "Today and future days", text: "Today is counted through the can's status right now. Days after today are not counted. A period that is entirely in the future has no can-days." },
   { id: "added", label: "Cans added partway", text: "A can added during the period is counted from the day it was added. Cans already in the fleet before this report was added are treated as in the fleet for the whole period." },
   { id: "repair", label: "Cans in repair", text: "A can in the shop is still in the fleet. Those days count as shop days, not idle and not on site." },
@@ -247,9 +273,11 @@ export function dumpsterUsage(start, next, today = companyToday()) {
       sizeYards: size?.yards ?? null,
       retired: !!can.retired,
       addedOn: added,
+      statusNow: can.status,
       loads: loadsByCan.get(can.id) || 0,
       ...bucket,
       historyComplete: bucket.unknownDays === 0 && bucket.countedDays > 0,
+      historyEnough: historyEnough(bucket.knownDays, bucket.unknownDays),
     });
   }
 
@@ -264,7 +292,12 @@ export function dumpsterUsage(start, next, today = companyToday()) {
   const loads = fleetCans.reduce((s, c) => s + c.loads, 0);
   const canCount = fleetCans.length;
   const historyComplete = unknownDays === 0 && days.length > 0;
-  const inUseShare = knownDays ? round1((onSiteDays / knownDays) * 100) : null;
+  const enough = historyEnough(knownDays, unknownDays);
+  const inUseShare = enough && knownDays ? round1((onSiteDays / knownDays) * 100) : null;
+  const trackingDay = trackedAt ? companyDate(trackedAt) : null;
+  const notEnoughText = trackingDay
+    ? `Not enough history yet. Day-by-day tracking started ${trackingDay}. ${knownDays} of ${knownDays + unknownDays} can-days are known.`
+    : `Not enough history yet. ${knownDays} of ${knownDays + unknownDays} can-days are known.`;
 
   const bySizeMap = new Map();
   for (const can of fleetCans) {
@@ -284,43 +317,53 @@ export function dumpsterUsage(start, next, today = companyToday()) {
     bySizeMap.set(key, row);
   }
   const bySize = [...bySizeMap.values()]
-    .map((r) => ({
-      ...r,
-      avgLoads: r.cans ? round2(r.loads / r.cans) : null,
-      inUseShare: r.knownDays ? round1((r.onSiteDays / r.knownDays) * 100) : null,
-    }))
+    .map((r) => {
+      const sizeEnough = historyEnough(r.knownDays, r.unknownDays);
+      return {
+        ...r,
+        historyEnough: sizeEnough,
+        avgLoads: sizeEnough && r.cans ? round2(r.loads / r.cans) : null,
+        inUseShare: sizeEnough && r.knownDays ? round1((r.onSiteDays / r.knownDays) * 100) : null,
+        inUseLabel: sizeEnough && r.knownDays ? `${round1((r.onSiteDays / r.knownDays) * 100)}%` : "Not enough history yet",
+      };
+    })
     .sort((a, b) => (a.yards ?? 1e9) - (b.yards ?? 1e9) || a.label.localeCompare(b.label));
 
-  const leastUsed = [...fleetCans]
-    .filter((c) => !c.retired)
-    .sort((a, b) => a.loads - b.loads || a.onSiteDays - b.onSiteDays || b.idleDays - a.idleDays || String(a.number).localeCompare(String(b.number)))
-    .slice(0, 5)
-    .map((c) => ({
-      id: c.id, number: c.number, sizeLabel: c.sizeLabel, loads: c.loads,
-      onSiteDays: c.onSiteDays, idleDays: c.idleDays, unknownDays: c.unknownDays,
-    }));
+  const leastUsed = enough
+    ? [...fleetCans]
+      .filter((c) => !c.retired && c.historyEnough)
+      .sort((a, b) => b.idleDays - a.idleDays || a.loads - b.loads || a.onSiteDays - b.onSiteDays || String(a.number).localeCompare(String(b.number)))
+      .slice(0, 5)
+      .map((c) => ({
+        id: c.id, number: c.number, sizeLabel: c.sizeLabel, loads: c.loads,
+        onSiteDays: c.onSiteDays, idleDays: c.idleDays, unknownDays: c.unknownDays,
+        statusNow: c.statusNow, wording: placeWording(c),
+      }))
+    : [];
 
   const notes = [];
   if (!days.length) notes.push(start > today ? "This period is after today, so no can-days are counted yet." : "No days to count in this period.");
-  if (includesToday) notes.push("Today is counted through each can's status right now.");
-  if (includesFuture && days.length) notes.push("Days after today are not counted.");
-  if (trackedAt) {
-    notes.push(`Reliable day-by-day tracking started ${companyDate(trackedAt)}. Days before that are filled only from finished jobs, manual location changes, and each can's drop or yard date at that time.`);
-  }
-  if (unknownDays) {
-    notes.push(`${unknownDays} can-day${unknownDays === 1 ? " is" : "s are"} unknown because location history is missing. Those days are not counted as idle, and the in-use share uses only known days.`);
-  } else if (historyComplete) {
-    notes.push("Every counted can-day in this period has a known place.");
-  }
+  if (!enough && days.length) notes.push(notEnoughText);
+  else if (unknownDays) notes.push(`${unknownDays} can-day${unknownDays === 1 ? " is" : "s are"} unknown and left out of the in-use share.`);
+  else if (historyComplete) notes.push("Every counted can-day in this period has a known place.");
 
   return {
     start,
     end: addDays(next, -1),
     countedThrough: days.length ? days[days.length - 1] : null,
     today,
-    trackedFrom: trackedAt ? companyDate(trackedAt) : null,
+    trackedFrom: trackingDay,
     trackedAt,
     historyComplete,
+    historyEnough: enough,
+    knownShareMin: KNOWN_SHARE_MIN,
+    knownShare: knownSharePct(knownDays, unknownDays),
+    headline: enough
+      ? (inUseShare == null ? "No data" : `${inUseShare.toFixed(1)}%`)
+      : "Not enough history yet",
+    headlineNote: enough
+      ? (unknownDays ? `${knownDays} known can-days · ${unknownDays} unknown` : "of known can-days")
+      : (trackingDay ? `Tracking started ${trackingDay}. ${knownDays} of ${knownDays + unknownDays} can-days known.` : `${knownDays} of ${knownDays + unknownDays} can-days known.`),
     includesToday,
     includesFuture,
     countedDays: days.length,
@@ -330,7 +373,8 @@ export function dumpsterUsage(start, next, today = companyToday()) {
     fleet: {
       cans: canCount,
       loads,
-      avgLoads: canCount ? round2(loads / canCount) : null,
+      avgLoads: enough && canCount ? round2(loads / canCount) : null,
+      avgLoadsNote: enough ? "recorded loads per can" : "Average hidden until more of this period is known",
       onSiteDays,
       idleDays,
       shopDays,
@@ -338,10 +382,15 @@ export function dumpsterUsage(start, next, today = companyToday()) {
       unknownDays,
       knownDays,
       inUseShare,
-      inUseShareNote: unknownDays ? "of days we can account for" : "of known can-days",
+      inUseShareNote: enough ? (unknownDays ? "of known can-days" : "of known can-days") : "Not enough history yet",
     },
     bySize,
     leastUsed,
-    cans: canRows.sort((a, b) => a.loads - b.loads || a.onSiteDays - b.onSiteDays || b.idleDays - a.idleDays || String(a.number).localeCompare(String(b.number))),
+    leastUsedNote: enough
+      ? "Cans that sat in the yard on the days we can account for. A can that stayed out on a job is not treated as unused."
+      : "Not enough history yet to tell which cans sat unused.",
+    cans: canRows
+      .map((c) => ({ ...c, wording: placeWording(c) }))
+      .sort((a, b) => b.idleDays - a.idleDays || a.loads - b.loads || a.onSiteDays - b.onSiteDays || String(a.number).localeCompare(String(b.number))),
   };
 }

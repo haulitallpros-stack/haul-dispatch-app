@@ -75,7 +75,10 @@ try {
   const c2110 = can(march, "21-10");
   assert(c2110.loads === 1, "March loads for 21-10: drop is not a load, pickup is 1: " + JSON.stringify(c2110));
   assert(c2110.onSiteDays === 4 && c2110.idleDays === 27 && c2110.unknownDays === 0, "March 21-10: 4 on site, 27 idle: " + JSON.stringify(c2110));
-  assert(c2110.countedDays === 31 && c2110.historyComplete, "March has 31 counted days and complete history for 21-10");
+  assert(c2110.countedDays === 31 && c2110.historyComplete && c2110.historyEnough, "March has 31 counted days and complete history for 21-10");
+  assert(march.historyEnough === false && march.fleet.inUseShare == null && march.headline === "Not enough history yet", "a thin March fleet does not show a confident in-use percent: " + JSON.stringify({ enough: march.historyEnough, share: march.fleet.inUseShare, headline: march.headline, known: march.fleet.knownDays, unknown: march.fleet.unknownDays }));
+  assert(march.fleet.avgLoads == null && /not enough history/i.test(march.leastUsedNote), "thin history hides the average and the least-used ranking");
+  assert(march.bySize.every((x) => x.historyEnough || x.inUseShare == null), "by-size percents follow the same history rule");
 
   // ---- Incomplete history: drop + pickup, but no yard date covering the rest of the month ----
   raw.prepare(
@@ -92,8 +95,9 @@ try {
   assert(c2111.loads === 1 && c2111.onSiteDays === 4 && c2111.idleDays === 1, "gap can: pickup day is idle, later days are not invented as idle: " + JSON.stringify(c2111));
   assert(c2111.unknownDays === 26, "gap can: Mar 6-31 unknown (26 days): " + c2111.unknownDays);
   assert(marchGap.historyComplete === false && marchGap.fleet.unknownDays >= 26, "fleet flags incomplete history");
-  assert(marchGap.notes.some((n) => /unknown/i.test(n) && /not counted as idle/i.test(n)), "note says unknown days are not idle");
-  assert(marchGap.fleet.inUseShareNote.includes("account for"), "in-use share is labeled as known days only");
+  assert(marchGap.historyEnough === false && marchGap.headline === "Not enough history yet", "gap month does not show a confident percent");
+  assert(marchGap.notes.some((n) => /not enough history/i.test(n) && /tracking started/i.test(n)), "note says there is not enough history yet and when tracking started");
+  assert(marchGap.fleet.inUseShare == null && marchGap.fleet.avgLoads == null, "gap month hides percent and average loads");
 
   // ---- Swap Mar 10: full 21-12 on site since Mar 8, empty 21-13 arrives; pickup-and-return Mar 12 on 21-13 ----
   raw.prepare(
@@ -167,6 +171,8 @@ try {
   await admin(`/api/jobs/${drop.job.id}`, { method: "PATCH", body: { status: "done" } });
   const todayDrop = can(await usage(`period=day&date=${today}`), "21-00");
   assert(todayDrop.loads === 0 && todayDrop.onSiteDays === 1 && todayDrop.unknownDays === 0, "today drop: 0 loads, 1 on-site day: " + JSON.stringify(todayDrop));
+  const todayUsage = await usage(`period=day&date=${today}`);
+  assert(todayUsage.historyEnough && todayUsage.fleet.inUseShare != null && /%$/.test(todayUsage.headline), "a fully known day still shows an in-use percent: " + todayUsage.headline);
 
   const pick = await admin("/api/jobs", { method: "POST", body: { customerName: "Today Drop", address: "10 Sample St", jobType: "straight_pickup", sizeId: "size-20", scheduledDate: today, dumpsterId: "dump-21-00", facilityId: "fac-east" } });
   await admin(`/api/jobs/${pick.job.id}`, { method: "PATCH", body: { status: "done" } });
@@ -205,21 +211,41 @@ try {
   const futureMonth = await usage(`period=month&month=${nextYear}-01`);
   assert(futureMonth.countedDays === 0 && futureMonth.fleet.knownDays === 0, "a future month has no can-days");
 
-  // Least used is sorted first; definitions are on the payload.
+  // Low-history month: no confident percent, average, or least-used ranking.
   const live = await usage("period=month");
   assert(live.definitions.length >= 8 && live.definitions.some((x) => x.id === "unknown"), "plain definitions are included");
-  assert(live.cans[0].loads <= live.cans[live.cans.length - 1].loads, "cans are listed least used first");
-  assert(live.leastUsed.length > 0 && live.bySize.length >= 3, "least-used list and size breakdown");
-  assert(live.fleet.avgLoads != null && live.trackedFrom === today, "fleet averages and tracking date");
+  assert(live.knownShareMin === 0.7, "known-share threshold is 70%");
+  if (!live.historyEnough) {
+    assert(live.fleet.inUseShare == null && live.headline === "Not enough history yet", "low-history month hides the percent: " + JSON.stringify({ headline: live.headline, share: live.fleet.inUseShare, known: live.fleet.knownDays, unknown: live.fleet.unknownDays }));
+    assert(live.fleet.avgLoads == null && live.leastUsed.length === 0, "low-history month hides average loads and least-used ranking");
+    assert(live.headlineNote.includes(today) || live.headlineNote.includes("Tracking started"), "low-history headline says when tracking started: " + live.headlineNote);
+    assert(live.bySize.every((x) => x.inUseShare == null || x.historyEnough), "low-history sizes do not show a percent");
+  }
+  const dayLive = await usage(`period=day&date=${today}`);
+  assert(dayLive.historyEnough && dayLive.fleet.inUseShare != null, "today has enough history for a percent");
+  assert(dayLive.leastUsed.every((c) => /in the yard|on site|unknown|recorded/.test(c.wording)), "least-used wording names yard vs on-site days: " + JSON.stringify(dayLive.leastUsed));
+  const outCan = dayLive.cans.find((c) => c.onSiteDays > c.idleDays && c.loads === 0);
+  const yardCan = dayLive.cans.find((c) => c.idleDays > c.onSiteDays);
+  if (outCan) assert(/out \d+ days?/.test(outCan.wording), "a can that stayed out is worded as out, not idle: " + outCan.wording);
+  if (yardCan) assert(/in the yard/.test(yardCan.wording), "a yard can is worded as in the yard: " + yardCan.wording);
+  assert(live.bySize.length >= 3 && live.trackedFrom === today, "size breakdown and tracking date");
 
   const monthly = (await admin("/api/reports/monthly")).report;
   assert(monthly.usage && monthly.usage.fleet.cans === live.fleet.cans, "monthly report carries the same usage section");
 
   const csv = await admin("/api/reports/export.csv?period=month", { raw: true });
   const csvText = csv.buf.toString();
-  assert(csv.status === 200 && csvText.includes("Dumpster usage") && csvText.includes("least used first") && !/\$\d/.test(csvText.split("Dumpster usage")[1] || ""), "CSV includes dumpster usage and no dollar figures in that section");
+  assert(csv.status === 200 && csvText.includes("Dumpster usage") && csvText.includes("Dumpster usage by can") && !/\$\d/.test(csvText.split("Dumpster usage")[1] || ""), "CSV includes dumpster usage and no dollar figures in that section");
+  if (!live.historyEnough) {
+    const usageCsv = csvText.split("Dumpster usage")[1] || "";
+    assert(usageCsv.includes("Not enough history yet") && !/Share of can-days in use %,\d/.test(usageCsv), "CSV does not print a confident percent when history is thin");
+  }
   const pdf = await admin("/api/reports/export.pdf?period=month", { raw: true });
-  assert(pdf.status === 200 && pdf.buf.subarray(0, 5).toString() === "%PDF-" && pdf.buf.toString("latin1").includes("Dumpster usage"), "PDF includes dumpster usage");
+  const pdfText = pdf.buf.toString("latin1");
+  assert(pdf.status === 200 && pdf.buf.subarray(0, 5).toString() === "%PDF-" && pdfText.includes("Dumpster usage"), "PDF includes dumpster usage");
+  if (!live.historyEnough) assert(pdfText.includes("Not enough history yet"), "PDF says there is not enough history yet");
+  const dayCsv = await admin(`/api/reports/export.csv?period=day&date=${today}`, { raw: true });
+  assert(dayCsv.buf.toString().includes("Share of can-days in use") && /Share of can-days in use,\d/.test(dayCsv.buf.toString()), "CSV still prints a percent when the day is fully known");
 
   let driverStatus = 0;
   try { await maria("/api/reports/period?period=month"); } catch (err) { driverStatus = err.status; }

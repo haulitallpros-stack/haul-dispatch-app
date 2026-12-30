@@ -634,9 +634,8 @@ th { font-weight: 600; color: var(--muted); font-size: 14px; }
 .bar i { display: block; height: 100%; background: var(--brand); border-radius: 4px; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
 .dumpster-usage h3 { font-family: var(--display); text-transform: uppercase; letter-spacing: 0.02em; font-size: 18px; margin: 16px 0 6px; }
 .usage-totals { margin-top: 10px; }
-.usage-notes { margin: 0 0 12px; padding-left: 18px; color: var(--muted); font-size: 14px; }
-.usage-notes li { margin: 4px 0; }
 .usage-warn { margin: 8px 0 12px; }
+.usage-need-history { font-size: 22px !important; line-height: 1.2; }
 .usage-least { background: #f7f4ef; border-radius: 12px; padding: 10px 12px; margin: 8px 0 4px; }
 .usage-least h3 { margin-top: 0; }
 .usage-least ol { margin: 6px 0 0; padding-left: 20px; }

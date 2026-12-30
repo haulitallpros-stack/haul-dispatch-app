@@ -101,42 +101,39 @@ function LoadInsights({ insights, label, fileKey }) {
   );
 }
 
-const dayCount = (n, unknown) => (unknown ? `${n}*` : String(n));
-
 function DumpsterUsage({ usage, label, fileKey }) {
   if (!usage) return null;
-  const { fleet, bySize, leastUsed, cans, notes, definitions } = usage;
-  const share = fleet.inUseShare == null ? "No data" : `${Number(fleet.inUseShare).toFixed(1)}%`;
+  const { fleet, bySize, leastUsed, cans, definitions } = usage;
+  const enough = !!usage.historyEnough;
   return (
     <section className="report-card dumpster-usage" aria-label="Dumpster usage">
       <div className="report-card-head">
         <h2>Dumpster usage</h2>
-        <button className="btn secondary tiny no-print" type="button" disabled={!cans.length} onClick={() => downloadCsv(`haul-dumpster-usage-${fileKey}.csv`, ["Can", "Size", "Loads", "Days on site", "Days idle", "Days in shop", "Days at dump", "Days unknown"], cans.map((c) => [c.number, c.sizeLabel, c.loads, c.onSiteDays, c.idleDays, c.shopDays, c.dumpDays, c.unknownDays]))}>Export CSV</button>
+        <button className="btn secondary tiny no-print" type="button" disabled={!cans.length} onClick={() => downloadCsv(`haul-dumpster-usage-${fileKey}.csv`, ["Can", "Size", "Recorded loads", "Days on site", "Days idle", "Days in shop", "Days at dump", "Days unknown"], cans.map((c) => [c.number, c.sizeLabel, c.loads, c.onSiteDays, c.idleDays, c.shopDays, c.dumpDays, c.unknownDays]))}>Export CSV</button>
       </div>
       <p className="muted">Whether the cans are working hard enough to turn faster, or sitting idle · {label}</p>
-      {!usage.historyComplete ? (
+      {!enough ? (
         <p className="banner usage-warn" role="status">
-          Some location history is missing for this period. Unknown days are not counted as idle, and the in-use share uses only days we can account for.
+          {usage.headlineNote || "Not enough history yet."} Unknown days are not counted as idle.
         </p>
       ) : null}
       <div className="report-totals usage-totals" aria-label="Fleet usage">
-        <div className="stat"><span>Can-days in use</span><strong>{share}</strong><small>{fleet.inUseShareNote}{fleet.unknownDays ? ` · ${fleet.unknownDays} unknown` : ""}</small></div>
-        <div className="stat"><span>Avg loads per can</span><strong>{fleet.avgLoads == null ? "—" : Number(fleet.avgLoads).toFixed(2)}</strong><small>{fleet.loads} loads · {fleet.cans} cans</small></div>
-        <div className="stat"><span>On site / idle days</span><strong>{fleet.onSiteDays} / {fleet.idleDays}</strong><small>{fleet.shopDays} shop · {fleet.dumpDays} at dump</small></div>
+        <div className="stat"><span>Can-days in use</span><strong className={enough ? "" : "usage-need-history"}>{usage.headline || "No data"}</strong><small>{usage.headlineNote}</small></div>
+        <div className="stat"><span>Recorded loads</span><strong>{fleet.avgLoads == null ? fleet.loads : Number(fleet.avgLoads).toFixed(2)}</strong><small>{fleet.avgLoads == null ? `${fleet.loads} loads · ${fleet.cans} cans` : `${fleet.avgLoadsNote} · ${fleet.loads} loads`}</small></div>
+        <div className="stat"><span>On site / idle days</span><strong>{fleet.onSiteDays} / {fleet.idleDays}</strong><small>{fleet.knownDays} known · {fleet.unknownDays} unknown</small></div>
       </div>
-      {notes?.length ? <ul className="usage-notes">{notes.map((n) => <li key={n}>{n}</li>)}</ul> : null}
 
-      {leastUsed.length ? (
-        <div className="usage-least">
-          <h3>Least used cans</h3>
-          <p className="muted">Fewest loads first, then fewest days on site. These are the cans to turn faster before buying more.</p>
+      <div className="usage-least">
+        <h3>Cans that sat in the yard</h3>
+        <p className="muted">{usage.leastUsedNote}</p>
+        {leastUsed.length ? (
           <ol>
             {leastUsed.map((c) => (
-              <li key={c.id}><strong>{c.number}</strong> · {c.sizeLabel} · {c.loads} {c.loads === 1 ? "load" : "loads"} · {c.onSiteDays} on site · {c.idleDays} idle{c.unknownDays ? ` · ${c.unknownDays} unknown` : ""}</li>
+              <li key={c.id}><strong>{c.number}</strong> · {c.sizeLabel} · {c.wording}</li>
             ))}
           </ol>
-        </div>
-      ) : null}
+        ) : null}
+      </div>
 
       <h3>By can size</h3>
       {bySize.length ? (
@@ -144,25 +141,25 @@ function DumpsterUsage({ usage, label, fileKey }) {
           {bySize.map((x) => (
             <li key={x.sizeId || "none"}>
               <strong>{x.label}</strong>
-              <span>{x.cans} {x.cans === 1 ? "can" : "cans"} · {x.loads} {x.loads === 1 ? "load" : "loads"} · avg {x.avgLoads == null ? "—" : x.avgLoads.toFixed(2)}</span>
-              <span>{dayCount(x.onSiteDays, x.unknownDays)} on site · {dayCount(x.idleDays, x.unknownDays)} idle · {x.inUseShare == null ? "—" : `${x.inUseShare.toFixed(1)}%`} in use{x.unknownDays ? ` · ${x.unknownDays} unknown` : ""}</span>
+              <span>{x.cans} {x.cans === 1 ? "can" : "cans"} · {x.loads} recorded {x.loads === 1 ? "load" : "loads"}{x.avgLoads == null ? "" : ` · avg ${x.avgLoads.toFixed(2)}`}</span>
+              <span>{x.onSiteDays} on site · {x.idleDays} in the yard · {x.inUseLabel}{x.unknownDays ? ` · ${x.unknownDays} unknown` : ""}</span>
             </li>
           ))}
         </ul>
       ) : <p className="muted">No cans counted in this period.</p>}
 
       <h3>Each can</h3>
-      <p className="muted">Least used first. Days on site and idle are end-of-day counts. Unknown days are listed when history is missing.</p>
+      <p className="muted">Yard days first. A can that stayed out on a job is not treated as unused. Unknown days are not idle.</p>
       {cans.length ? (
         <ul className="usage-can-list">
           {cans.map((c) => (
-            <li key={c.id} className={c.loads === 0 ? "least-used" : ""}>
+            <li key={c.id} className={c.idleDays > c.onSiteDays ? "least-used" : ""}>
               <strong>{c.number}</strong> <span className="muted">{c.sizeLabel}</span>{c.retired ? <span className="muted"> · retired</span> : null}
               {c.addedOn ? <div className="muted">Added {c.addedOn}</div> : null}
               <div className="usage-can-metrics">
-                <span><b>{c.loads}</b> {c.loads === 1 ? "load" : "loads"}</span>
+                <span><b>{c.loads}</b> recorded {c.loads === 1 ? "load" : "loads"}</span>
                 <span><b>{c.onSiteDays}</b> on site</span>
-                <span><b>{c.idleDays}</b> idle</span>
+                <span><b>{c.idleDays}</b> in the yard</span>
                 {c.shopDays ? <span><b>{c.shopDays}</b> shop</span> : null}
                 {c.dumpDays ? <span><b>{c.dumpDays}</b> at dump</span> : null}
                 {c.unknownDays ? <span><b>{c.unknownDays}</b> unknown</span> : null}

@@ -597,15 +597,16 @@ function usageCsvRows(usage) {
     ["Dumpster usage"],
     ["How counted", "Loads = swap (full can), pickup-and-return, or straight pickup. Days on site / idle / shop / at dump use end-of-day status. Unknown days are not counted as idle."],
     ...(usage.notes || []).map((n) => ["Note", n]),
-    ["Cans counted", f.cans], ["Loads", f.loads], ["Average loads per can", f.avgLoads == null ? "" : f.avgLoads],
+    ["Cans counted", f.cans], ["Recorded loads", f.loads], ["Average recorded loads per can", f.avgLoads == null ? (f.avgLoadsNote || "") : f.avgLoads],
     ["On-site can-days", f.onSiteDays], ["Idle can-days", f.idleDays], ["Shop can-days", f.shopDays], ["At-dump can-days", f.dumpDays],
     ["Unknown can-days", f.unknownDays], ["Known can-days", f.knownDays],
-    ["Share of can-days in use %", f.inUseShare == null ? "" : f.inUseShare], ["In-use share note", f.inUseShareNote || ""],
+    ["Share of can-days in use", usage.historyEnough && f.inUseShare != null ? `${f.inUseShare}%` : (usage.headline || "Not enough history yet")],
+    ["In-use share note", usage.headlineNote || f.inUseShareNote || ""],
     ["Tracking started", usage.trackedFrom || ""], [],
-    ["Dumpster usage by size"], ["Can size", "Cans", "Loads", "Avg loads", "On site days", "Idle days", "Shop days", "At dump days", "Unknown days", "In use %"],
-    ...(usage.bySize || []).map((x) => [x.label, x.cans, x.loads, x.avgLoads == null ? "" : x.avgLoads, x.onSiteDays, x.idleDays, x.shopDays, x.dumpDays, x.unknownDays, x.inUseShare == null ? "" : x.inUseShare]), [],
-    ["Dumpster usage by can (least used first)"], ["Can", "Size", "Loads", "On site days", "Idle days", "Shop days", "At dump days", "Unknown days", "History complete"],
-    ...(usage.cans || []).map((x) => [x.number, x.sizeLabel, x.loads, x.onSiteDays, x.idleDays, x.shopDays, x.dumpDays, x.unknownDays, x.historyComplete ? "yes" : "no"]),
+    ["Dumpster usage by size"], ["Can size", "Cans", "Recorded loads", "Avg recorded loads", "On site days", "Idle days", "Shop days", "At dump days", "Unknown days", "In use"],
+    ...(usage.bySize || []).map((x) => [x.label, x.cans, x.loads, x.avgLoads == null ? "" : x.avgLoads, x.onSiteDays, x.idleDays, x.shopDays, x.dumpDays, x.unknownDays, x.historyEnough && x.inUseShare != null ? `${x.inUseShare}%` : "Not enough history yet"]), [],
+    ["Dumpster usage by can"], ["Can", "Size", "Recorded loads", "On site days", "Idle days", "Shop days", "At dump days", "Unknown days", "Place on known days"],
+    ...(usage.cans || []).map((x) => [x.number, x.sizeLabel, x.loads, x.onSiteDays, x.idleDays, x.shopDays, x.dumpDays, x.unknownDays, x.wording || ""]),
   ];
 }
 
@@ -614,14 +615,15 @@ function usagePdfSections(usage) {
   const f = usage.fleet || {};
   return [
     { heading: "Dumpster usage", columns: ["Item", "Value"], rows: [
-      ["Cans counted", f.cans], ["Loads", f.loads], ["Average loads per can", f.avgLoads == null ? "No data" : f.avgLoads],
+      ["Cans counted", f.cans], ["Recorded loads", f.loads], ["Average recorded loads per can", f.avgLoads == null ? (f.avgLoadsNote || "No data") : f.avgLoads],
       ["On-site can-days", f.onSiteDays], ["Idle can-days (in the yard)", f.idleDays], ["Shop can-days", f.shopDays], ["At-dump can-days", f.dumpDays],
-      ["Unknown can-days", f.unknownDays], ["Share of can-days in use", f.inUseShare == null ? "No data" : `${f1(f.inUseShare)}% ${f.inUseShareNote || ""}`.trim()],
+      ["Unknown can-days", f.unknownDays], ["Share of can-days in use", usage.historyEnough && f.inUseShare != null ? `${f1(f.inUseShare)}%` : (usage.headline || "Not enough history yet")],
+      ["History", usage.headlineNote || ""],
       ["Tracking started", usage.trackedFrom || ""],
       ...(usage.notes || []).map((n) => ["Note", n]),
     ] },
-    { heading: "Dumpster usage by size", columns: ["Can size", "Cans", "Loads", "On site", "Idle", "Unknown", "In use %"], rows: (usage.bySize || []).map((x) => [x.label, x.cans, x.loads, x.onSiteDays, x.idleDays, x.unknownDays, x.inUseShare == null ? "" : f1(x.inUseShare)]) },
-    { heading: "Dumpster usage by can (least used first)", columns: ["Can", "Loads", "On site", "Idle", "Unknown"], rows: (usage.cans || []).map((x) => [`${x.number} ${x.sizeLabel}`, x.loads, x.onSiteDays, x.idleDays, x.unknownDays]), empty: "No cans counted in this period." },
+    { heading: "Dumpster usage by size", columns: ["Can size", "Cans", "Loads", "On site", "Idle", "Unknown", "In use"], rows: (usage.bySize || []).map((x) => [x.label, x.cans, x.loads, x.onSiteDays, x.idleDays, x.unknownDays, x.historyEnough && x.inUseShare != null ? `${f1(x.inUseShare)}%` : "Not enough history yet"]) },
+    { heading: "Dumpster usage by can", columns: ["Can", "Loads", "On site", "Idle", "Unknown"], rows: (usage.cans || []).map((x) => [`${x.number} ${x.sizeLabel}`, x.loads, x.onSiteDays, x.idleDays, x.unknownDays]), empty: "No cans counted in this period." },
   ];
 }
 
