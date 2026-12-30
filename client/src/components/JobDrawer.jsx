@@ -115,19 +115,26 @@ export default function JobDrawer({ job, defaultDate, onClose, prefill = null, o
   const [localSites, setLocalSites] = useState([]); // sites added offline, not on the server yet
   const [lookupNonce, setLookupNonce] = useState(0);
   const [pinClearedNotice, setPinClearedNotice] = useState("");
-  const lastAddress = useRef(form.address);
+  const pinAddress = useRef(form.address);
+  const siteKey = useRef(`${form.customerId || ""}|${form.siteId || ""}`);
   const set = (key) => (e) => setForm((f) => ({ ...f, [key]: e.target.value }));
-  useEffect(() => {
-    const prev = lastAddress.current;
-    lastAddress.current = form.address;
-    if (prev === form.address) return;
+  function settlePin(nextAddress = form.address) {
     setForm((f) => {
-      const next = clearPinIfAddressMoved(prev, f.address, f);
-      if (next.cleared) setPinClearedNotice("The placement pin was cleared because the address changed. The note is still here.");
-      else setPinClearedNotice("");
-      return next.cleared ? { ...f, placementLat: null, placementLng: null, placementNote: next.placementNote } : f;
+      const next = clearPinIfAddressMoved(pinAddress.current, nextAddress, f);
+      if (next.cleared) {
+        pinAddress.current = nextAddress;
+        setPinClearedNotice("The placement pin was cleared because the address changed. The note is still here.");
+        return { ...f, address: nextAddress, placementLat: null, placementLng: null, placementNote: next.placementNote };
+      }
+      return f;
     });
-  }, [form.address]);
+  }
+  useEffect(() => {
+    const nextKey = `${form.customerId || ""}|${form.siteId || ""}`;
+    if (siteKey.current === nextKey) return;
+    siteKey.current = nextKey;
+    settlePin(form.address);
+  }, [form.customerId, form.siteId, form.address]);
 
   useEffect(() => {
     if (!job) return;
@@ -179,7 +186,14 @@ export default function JobDrawer({ job, defaultDate, onClose, prefill = null, o
     setBusy(true);
     setError("");
     try {
-      const body = { ...form, customerId: form.customerId || null, siteId: form.siteId || null, poNumber: form.poNumber || "", sizeId: form.jobType === "junk" ? null : form.sizeId, dumpsterId: form.dumpsterId || null, emptyDumpsterId: form.jobType === "swap" ? form.emptyDumpsterId || null : null, facilityId: dumping ? form.facilityId || null : null, returnYardId: yardBound ? form.returnYardId || null : null, driverId: form.driverId || null, truckId: form.truckId || null, ...placementPayload(form) };
+      const settled = clearPinIfAddressMoved(pinAddress.current, form.address, form);
+      if (settled.cleared) {
+        pinAddress.current = form.address;
+        setPinClearedNotice("The placement pin was cleared because the address changed. The note is still here.");
+        setForm((f) => ({ ...f, placementLat: null, placementLng: null, placementNote: settled.placementNote }));
+      }
+      const placed = settled.cleared ? { ...form, placementLat: null, placementLng: null, placementNote: settled.placementNote } : form;
+      const body = { ...placed, customerId: placed.customerId || null, siteId: placed.siteId || null, poNumber: placed.poNumber || "", sizeId: placed.jobType === "junk" ? null : placed.sizeId, dumpsterId: placed.dumpsterId || null, emptyDumpsterId: placed.jobType === "swap" ? placed.emptyDumpsterId || null : null, facilityId: dumping ? placed.facilityId || null : null, returnYardId: yardBound ? placed.returnYardId || null : null, driverId: placed.driverId || null, truckId: placed.truckId || null, ...placementPayload(placed) };
       const result = job
         ? await sendOrQueue(`/api/jobs/${job.id}`, "PATCH", body)
         : await sendOrQueue("/api/jobs", "POST", body);
@@ -262,7 +276,7 @@ export default function JobDrawer({ job, defaultDate, onClose, prefill = null, o
         ) : null}
         <Field label="Name on the stop"><input value={form.customerName} onChange={set("customerName")} required /></Field>
         <Field label="Phone"><input value={form.customerPhone || ""} onChange={set("customerPhone")} /></Field>
-        <Field label="Address"><input value={form.address} onChange={set("address")} onBlur={() => setLookupNonce((n) => n + 1)} required /></Field>
+        <Field label="Address"><input value={form.address} onChange={set("address")} onBlur={() => { settlePin(form.address); setLookupNonce((n) => n + 1); }} required /></Field>
         {job?.siteId && job.siteStatus === "closed" ? <p className="muted">This site is closed. The load keeps it for history.</p> : null}
         {job && form.address ? <div className="nav-row" style={{ marginTop: -6, marginBottom: 14 }}><NavigateButton address={form.address} lat={form.address === job.address ? job.lat : null} lng={form.address === job.address ? job.lng : null} label="Navigate to stop" /></div> : null}
         <PlacementPicker
@@ -274,7 +288,10 @@ export default function JobDrawer({ job, defaultDate, onClose, prefill = null, o
           knownLng={job && form.address === job.address ? job.lng : null}
           lookupNonce={lookupNonce}
           pinClearedNotice={pinClearedNotice}
-          onChange={(next) => setForm((f) => ({ ...f, ...next }))}
+          onChange={(next) => {
+            if (next.placementLat != null && next.placementLng != null) pinAddress.current = form.address;
+            setForm((f) => ({ ...f, ...next }));
+          }}
         />
         <Field label="Job type"><div className="seg big">{JOB_TYPES.map((t) => <button type="button" key={t.id} aria-pressed={form.jobType === t.id} onClick={() => setForm((f) => ({ ...f, jobType: t.id }))}>{t.label}</button>)}</div></Field>
         {form.jobType !== "junk" ? (

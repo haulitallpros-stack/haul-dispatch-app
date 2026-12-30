@@ -41,12 +41,20 @@ export function placementFromRow(row = {}) {
   };
 }
 
+function trailingZip(address) {
+  const raw = String(address || "").trim();
+  const comma = raw.match(/^(.*\S),\s*(\d{5})(?:-\d{4})?\s*$/);
+  if (comma) return { body: comma[1], zip: comma[2] };
+  const state = raw.match(/^(.*\b[A-Za-z]{2})\s+(\d{5})(?:-\d{4})?\s*$/);
+  if (state) return { body: state[1], zip: state[2] };
+  return { body: raw, zip: "" };
+}
+
 export function placementAddressKey(address) {
-  return String(address || "")
+  return trailingZip(address).body
     .toLowerCase()
     .replace(/\b(?:apt|apartment|unit|ste|suite|bldg|building|lot|spc|space)\.?\s*[a-z0-9-]+/gi, " ")
     .replace(/#\s*[a-z0-9-]+/gi, " ")
-    .replace(/\b\d{5}(?:-\d{4})?\b/g, " ")
     .replace(/[^a-z0-9]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
@@ -55,7 +63,11 @@ export function placementAddressKey(address) {
 export function samePlacementAddress(a, b) {
   const left = placementAddressKey(a);
   const right = placementAddressKey(b);
-  return !!left && left === right;
+  if (!left || left !== right) return false;
+  const zipA = trailingZip(a).zip;
+  const zipB = trailingZip(b).zip;
+  if (zipA && zipB && zipA !== zipB) return false;
+  return true;
 }
 
 export function placementAfterAddressChange(existing, nextAddress, parsed) {

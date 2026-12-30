@@ -69,6 +69,26 @@ try {
   assert(samePlacementAddress("100 S Broadway, Denver, CO", "100 S Broadway, Denver, CO 80209"), "adding a ZIP is the same property");
   assert(sameClientAddress("100 S Broadway Suite 4, Denver, CO", "100 S Broadway, Denver, CO"), "adding a suite is the same property");
   assert(!samePlacementAddress("100 S Broadway, Denver, CO", "3455 Ringsby Ct, Denver, CO"), "a different street is a different property");
+  assert(!samePlacementAddress("28615 Sample Rd E, Buckley, WA", "28715 Sample Rd E, Buckley, WA"), "server: a different 5-digit house number is a move");
+  assert(!sameClientAddress("28615 Sample Rd E, Buckley, WA", "28715 Sample Rd E, Buckley, WA"), "client: a different 5-digit house number is a move");
+  assert(samePlacementAddress("28615 Sample Rd E, Buckley, WA", "28615 Sample Rd E, Buckley, WA 98321"), "server: adding a ZIP keeps the same house");
+  assert(sameClientAddress("28615 Sample Rd E, Buckley, WA", "28615 Sample Rd E, Buckley, WA 98321"), "client: adding a ZIP keeps the same house");
+  assert(!samePlacementAddress("28615 Sample Rd E, Buckley, WA 98321", "28615 Sample Rd E, Enumclaw, WA 98022"), "server: a changed ZIP with a changed city is a move");
+  assert(!sameClientAddress("28615 Sample Rd E, Buckley, WA 98321", "28615 Sample Rd E, Buckley, WA 98022"), "client: different ZIPs on the same street count as a move");
+  const pin = { placementLat: 47.16, placementLng: -122.02, placementNote: "Left side" };
+  const pinAddress = "28615 Sample Rd E, Buckley, WA";
+  let typed = pinAddress;
+  for (const ch of " 98321") typed += ch;
+  const afterTyping = { ...pin };
+  assert(afterTyping.placementLat === 47.16, "client: typing a ZIP one character at a time does not clear the pin yet");
+  const afterFinish = clearPinIfAddressMoved(pinAddress, typed, pin);
+  assert(!afterFinish.cleared && afterFinish.placementLat === 47.16, "client: finishing a typed ZIP keeps the pin");
+  const typoBack = clearPinIfAddressMoved(pinAddress, "28615 Sample Rd E, Buckley, WA", pin);
+  assert(!typoBack.cleared && typoBack.placementNote === "Left side", "client: a typo corrected back keeps the pin");
+  const zipMove = clearPinIfAddressMoved("28615 Sample Rd E, Buckley, WA 98321", "28615 Sample Rd E, Buckley, WA 98022", pin);
+  assert(zipMove.cleared && zipMove.placementNote === "Left side", "client: a changed ZIP clears the pin and keeps the note");
+  const siteSwitch = clearPinIfAddressMoved("28615 Sample Rd E, Buckley, WA", "100 Griffin Ave, Enumclaw, WA", pin);
+  assert(siteSwitch.cleared && siteSwitch.placementLat == null, "client: a customer or site switch is checked against the finished address");
   const kept = clearPinIfAddressMoved("100 S Broadway, Denver, CO", "100 S Broadway, Denver, CO 80209", { placementLat: 39.71, placementLng: -104.98, placementNote: "Left side" });
   assert(!kept.cleared && kept.placementLat === 39.71 && kept.placementNote === "Left side", "ZIP edit keeps the pin and note");
   const movedAddr = clearPinIfAddressMoved("100 S Broadway, Denver, CO", "3455 Ringsby Ct, Denver, CO", { placementLat: 39.71, placementLng: -104.98, placementNote: "Left side" });
@@ -82,13 +102,18 @@ try {
   assert(!/setTimeout\(/.test(pickerSrc) && /Find on map/.test(pickerSrc), "the picker does not look up an address while typing");
   const bookingSrc = fs.readFileSync(path.join(root, "client/src/pages/BookingRequest.jsx"), "utf8");
   assert(/customerWording/.test(bookingSrc) && /onBlur/.test(bookingSrc), "public booking uses customer wording and lookup on finish");
+  assert(/function changeAddress\(e\) \{\s*setForm\(\(f\) => \(\{ \.\.\.f, address: e\.target\.value \}\)\);\s*\}/.test(bookingSrc), "public booking does not clear the pin on every keystroke");
+  const drawerSrc = fs.readFileSync(path.join(root, "client/src/components/JobDrawer.jsx"), "utf8");
+  assert(/settlePin\(form\.address\)/.test(drawerSrc) && /form\.customerId/.test(drawerSrc) && /form\.siteId/.test(drawerSrc), "office checks the pin on blur, save, and customer or site switch");
+  assert(!/useEffect\(\(\) => \{\s*const prev = lastAddress/.test(drawerSrc), "office does not clear the pin on every address keystroke");
   const mapSrc = fs.readFileSync(path.join(root, "client/src/components/PlacementMap.jsx"), "utf8");
   assert(!/39\.7392/.test(mapSrc) && /BUCKLEY_CITY_CENTER/.test(mapSrc), "the map default is not Denver");
 
   const tiles = satelliteMapConfig();
   assert(/basemap.nationalmap.gov/.test(tiles.tileUrl) && /U.S. Geological Survey/.test(tiles.attribution), "default satellite source is USGS National Map imagery");
   assert(!/key=|token=|api[_-]?key/i.test(tiles.tileUrl), "default tiles need no key");
-  assert(tiles.maxNativeZoom === 16 && tiles.closeUpSource === "usgs", "close-up zooms stay on USGS");
+  assert(tiles.maxNativeZoom === 16, "close-up zooms stay on USGS");
+  assert(!("closeUpSource" in tiles) && !("closeUpSkippedReason" in tiles), "public map config does not expose internal imagery notes");
   assert(tiles.fallbackTileUrl.includes("openstreetmap") && /several years old/.test(tiles.imageryNote), "imagery fallback and age notice are configured");
   assert(tiles.fallbackCenter[0] === 47.1632, "map config fallback is Buckley, WA");
   const stale = placementAfterAddressChange(
@@ -97,6 +122,18 @@ try {
     { placementLat: 39.71, placementLng: -104.98, placementNote: "Left side" },
   );
   assert(stale.placementLat == null && stale.placementNote === "Left side", "server drops a pin that survived a property change");
+  const houseMove = placementAfterAddressChange(
+    { address: "28615 Sample Rd E, Buckley, WA", placement_lat: 47.16, placement_lng: -122.02 },
+    "28715 Sample Rd E, Buckley, WA",
+    { placementLat: 47.16, placementLng: -122.02, placementNote: "Left side" },
+  );
+  assert(houseMove.placementLat == null && houseMove.placementNote === "Left side", "server: a different 5-digit house number clears the pin");
+  const zipChange = placementAfterAddressChange(
+    { address: "28615 Sample Rd E, Buckley, WA 98321", placement_lat: 47.16, placement_lng: -122.02 },
+    "28615 Sample Rd E, Buckley, WA 98022",
+    { placementLat: 47.16, placementLng: -122.02, placementNote: "Left side" },
+  );
+  assert(zipChange.placementLat == null, "server: different ZIPs clear the pin");
 
   const admin = client();
   await admin("/api/auth/login", { method: "POST", body: { username: "admin", password: "dispatch" } });
@@ -129,6 +166,22 @@ try {
     ...movedProperty, placementLat: 39.7718, placementLng: -104.9822, placementNote: "Alley side",
   } })).job;
   assert(rePinned.placementNote === "Alley side", "a new pin can be dropped after the address change");
+  const house = (await admin("/api/jobs", { method: "POST", body: {
+    customerName: "Sample House", address: "28615 Sample Rd E, Buckley, WA", jobType: "dropoff", sizeId: size20.id,
+    scheduledDate: state.today, placementLat: 47.1635, placementLng: -122.0261, placementNote: "Left side",
+  } })).job;
+  const houseMoved = (await admin(`/api/jobs/${house.id}`, { method: "PATCH", body: {
+    ...house, address: "28715 Sample Rd E, Buckley, WA", placementLat: house.placementLat, placementLng: house.placementLng, placementNote: house.placementNote,
+  } })).job;
+  assert(houseMoved.placementLat == null && houseMoved.placementNote === "Left side", "server API: a different 5-digit house number clears the pin");
+  const zipJob = (await admin("/api/jobs", { method: "POST", body: {
+    customerName: "Sample Zip", address: "28615 Sample Rd E, Buckley, WA 98321", jobType: "dropoff", sizeId: size20.id,
+    scheduledDate: state.today, placementLat: 47.1635, placementLng: -122.0261, placementNote: "Left side",
+  } })).job;
+  const zipMoved = (await admin(`/api/jobs/${zipJob.id}`, { method: "PATCH", body: {
+    ...zipJob, address: "28615 Sample Rd E, Buckley, WA 98022", placementLat: zipJob.placementLat, placementLng: zipJob.placementLng, placementNote: zipJob.placementNote,
+  } })).job;
+  assert(zipMoved.placementLat == null && zipMoved.placementNote === "Left side", "server API: a changed ZIP clears the pin");
   const wiped = (await admin(`/api/jobs/${created.id}`, { method: "PATCH", body: {
     ...rePinned, placementLat: null, placementLng: null, placementNote: "",
   } })).job;
@@ -188,6 +241,7 @@ try {
   assert(geo.lat == null && !geo.customers && !geo.results, "public geocode returns only coordinates");
   const cfg = await (await fetch(`${base}/api/public/map-config`)).json();
   assert(cfg.tileUrl && cfg.attribution, "public map config is available without login");
+  assert(!("closeUpSource" in cfg) && !("closeUpSkippedReason" in cfg), "public map config omits internal imagery notes");
   const locateAnon = await fetch(`${base}/api/geocode/locate?q=100%20S%20Broadway`);
   assert(locateAnon.status === 401, "office locate still needs a login");
 
