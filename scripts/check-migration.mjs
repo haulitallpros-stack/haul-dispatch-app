@@ -23,7 +23,7 @@ if (!process.argv[2] || !fs.existsSync(path.join(src, "haul.db"))) {
 
 const NEW_COLUMNS = {
   customer_sites: ["po_number", "contact_name", "contact_phone", "status", "lat", "lng", "created_at", "updated_at"],
-  jobs: ["site_id", "site_label", "po_number", "arrived_at", "issue_reason", "issue_note", "issue_at", "issue_by", "issue_photo_id", "issue_client_id"],
+  jobs: ["site_id", "site_label", "po_number", "arrived_at", "issue_reason", "issue_note", "issue_at", "issue_by", "issue_photo_id", "issue_client_id", "series_id", "occurrence_date", "series_detached"],
   dumpsters: ["site_id"],
   job_requests: ["po_number"],
   attachments: ["client_id"],
@@ -41,7 +41,9 @@ try {
   if (downgrade) {
     const db = new DatabaseSync(dbPath);
     db.prepare("DELETE FROM settings WHERE key = ?").run(MARKER);
-    for (const name of ["idx_jobs_site", "idx_jobs_po", "idx_attachments_client"]) db.exec(`DROP INDEX IF EXISTS ${name}`);
+    for (const name of ["idx_jobs_site", "idx_jobs_po", "idx_attachments_client", "idx_jobs_series_occurrence", "idx_jobs_series"]) db.exec(`DROP INDEX IF EXISTS ${name}`);
+    db.exec("DROP TABLE IF EXISTS job_series_skips");
+    db.exec("DROP TABLE IF EXISTS job_series");
     for (const [table, cols] of Object.entries(NEW_COLUMNS)) {
       const have = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name));
       for (const col of cols) if (have.has(col)) db.exec(`ALTER TABLE ${table} DROP COLUMN ${col}`);

@@ -1430,3 +1430,11 @@ th { font-weight: 600; color: var(--muted); font-size: 14px; }
 .chip.status-expired, .chip.status-not_signed, .chip.status-not_set { background: var(--red-bg); color: var(--red); }
 .chip.status-expiring, .chip.status-waiting_customer, .chip.status-needs_company { background: var(--amber-bg); color: var(--amber-ink); }
 .chip.status-signed { background: var(--green-bg); color: var(--green-ink); }
+
+/* Repeating jobs */
+.chip.repeat-chip { background: #e8f1ff; color: #1d4f91; font-weight: 600; white-space: nowrap; }
+.chip.repeat-chip.paused { background: #f3efe4; color: #6b5313; }
+.repeat-card .row-actions { flex-wrap: wrap; }
+.repeat-scope-actions { flex-wrap: wrap; }
+.repeat-job-list { margin: 8px 0 0; padding-left: 18px; }
+.repeat-stopped-head { margin: 18px 0 8px; font-size: 22px; }

@@ -12,12 +12,20 @@ import { CanceledBadge, LoadActions } from "./CancelDelete.jsx";
 import { SiteDialog, SiteTag, activeSites } from "./Sites.jsx";
 import { canChangeText } from "./CanFix.jsx";
 import CustomerPick from "./CustomerPick.jsx";
+import { RepeatBadge, RepeatScopeDialog } from "./RepeatBits.jsx";
 import PlacementPicker from "./PlacementPicker.jsx";
 import { clearPinIfAddressMoved, placementPayload } from "../placement.js";
 import { PacketSheet } from "../pages/Contracts.jsx";
 
+const REPEAT_CHOICES = [
+  { id: "", label: "Does not repeat" },
+  { id: "weekly", label: "Every week" },
+  { id: "biweekly", label: "Every 2 weeks" },
+  { id: "monthly", label: "Every month" },
+];
+
 // Fields kept in a draft. Photos are never part of this form, so nothing binary is stored.
-const DRAFT_FIELDS = ["customerName", "customerPhone", "address", "jobType", "sizeId", "dumpsterId", "emptyDumpsterId", "facilityId", "returnYardId", "scheduledDate", "driverId", "truckId", "notes", "status", "customerId", "siteId", "poNumber", "materialId"];
+const DRAFT_FIELDS = ["customerName", "customerPhone", "address", "jobType", "sizeId", "dumpsterId", "emptyDumpsterId", "facilityId", "returnYardId", "scheduledDate", "driverId", "truckId", "notes", "status", "customerId", "siteId", "poNumber", "materialId", "repeatFreq", "repeatEndDate"];
 const pickFields = (f) => ({
   ...Object.fromEntries(DRAFT_FIELDS.filter((k) => f[k] !== undefined).map((k) => [k, f[k] ?? ""])),
   placementLat: f.placementLat ?? null,
@@ -36,18 +44,20 @@ function writeDraft(key, value) {
 const empty = (date) => ({
   customerName: "", customerPhone: "", address: "", jobType: "dropoff", sizeId: "", dumpsterId: "",
   facilityId: "", scheduledDate: date, driverId: "", truckId: "", notes: "", status: "scheduled", customerId: "", siteId: "", poNumber: "",
+  repeatFreq: "", repeatEndDate: "",
   placementLat: null, placementLng: null, placementNote: "",
 });
 
 export default function JobDrawer({ job, defaultDate, onClose, prefill = null, onSaved = null }) {
   const { data, reload, notify } = useYard();
   // Draft: the unsaved form is kept on this device as it is typed, so closing the drawer never loses it.
-  const baseline = useRef(job ? { ...job } : empty(defaultDate)).current;
+  const baseline = useRef(job ? { ...job, repeatFreq: job.repeatFreq || "", repeatEndDate: job.seriesEndDate || "" } : empty(defaultDate)).current;
+  const newJobId = useRef(job ? job.id : (globalThis.crypto?.randomUUID?.() || `job-${Date.now()}`)).current;
   const [draftUser, setDraftUser] = useState(null); // null until the signed-in user is known
   const [restored, setRestored] = useState(false);
   const [askDiscard, setAskDiscard] = useState(false);
   const [form, setForm] = useState(() => {
-    const start = job ? { ...job } : empty(defaultDate);
+    const start = job ? { ...job, repeatFreq: job.repeatFreq || "", repeatEndDate: job.seriesEndDate || "" } : empty(defaultDate);
     if (!job && prefill) {
       for (const k of ["customerName", "customerPhone", "address", "notes", "scheduledDate", "sizeId"]) if (prefill[k]) start[k] = prefill[k];
       if (prefill.placementLat != null && prefill.placementLng != null) {
@@ -114,6 +124,8 @@ export default function JobDrawer({ job, defaultDate, onClose, prefill = null, o
   const [files, setFiles] = useState([]);
   const [siteDialog, setSiteDialog] = useState(false);
   const [localSites, setLocalSites] = useState([]); // sites added offline, not on the server yet
+  const [askScope, setAskScope] = useState(false);
+  const pendingSave = useRef(null);
   const [lookupNonce, setLookupNonce] = useState(0);
   const [pinClearedNotice, setPinClearedNotice] = useState("");
   const pinAddress = useRef(form.address);
@@ -182,8 +194,27 @@ export default function JobDrawer({ job, defaultDate, onClose, prefill = null, o
   const truck = data.trucks.find((t) => t.id === form.truckId);
   const fallbackYard = (truck?.yardId && yardList.find((y) => y.id === truck.yardId)) || yardList.find((y) => y.isDefault);
 
-  async function save(event) {
-    event.preventDefault();
+  function jobBody(scope) {
+    return {
+      ...form,
+      customerId: form.customerId || null,
+      siteId: form.siteId || null,
+      poNumber: form.poNumber || "",
+      sizeId: form.jobType === "junk" ? null : form.sizeId,
+      dumpsterId: form.dumpsterId || null,
+      emptyDumpsterId: form.jobType === "swap" ? form.emptyDumpsterId || null : null,
+      facilityId: dumping ? form.facilityId || null : null,
+      returnYardId: yardBound ? form.returnYardId || null : null,
+      driverId: form.driverId || null,
+      truckId: form.truckId || null,
+      repeatFreq: form.repeatFreq || "none",
+      repeatEndDate: form.repeatEndDate || "",
+      ...(job ? {} : { id: newJobId }),
+      ...(scope ? { repeatScope: scope } : {}),
+    };
+  }
+
+  async function persist(scope) {
     setBusy(true);
     setError("");
     try {
@@ -194,7 +225,25 @@ export default function JobDrawer({ job, defaultDate, onClose, prefill = null, o
         setForm((f) => ({ ...f, placementLat: null, placementLng: null, placementNote: settled.placementNote }));
       }
       const placed = settled.cleared ? { ...form, placementLat: null, placementLng: null, placementNote: settled.placementNote } : form;
-      const body = { ...placed, customerId: placed.customerId || null, siteId: placed.siteId || null, poNumber: placed.poNumber || "", sizeId: placed.jobType === "junk" ? null : placed.sizeId, dumpsterId: placed.dumpsterId || null, emptyDumpsterId: placed.jobType === "swap" ? placed.emptyDumpsterId || null : null, facilityId: dumping ? placed.facilityId || null : null, returnYardId: yardBound ? placed.returnYardId || null : null, driverId: placed.driverId || null, truckId: placed.truckId || null, ...placementPayload(placed) };
+      const body = {
+        ...jobBody(scope),
+        ...placed,
+        customerId: placed.customerId || null,
+        siteId: placed.siteId || null,
+        poNumber: placed.poNumber || "",
+        sizeId: placed.jobType === "junk" ? null : placed.sizeId,
+        dumpsterId: placed.dumpsterId || null,
+        emptyDumpsterId: placed.jobType === "swap" ? placed.emptyDumpsterId || null : null,
+        facilityId: dumping ? placed.facilityId || null : null,
+        returnYardId: yardBound ? placed.returnYardId || null : null,
+        driverId: placed.driverId || null,
+        truckId: placed.truckId || null,
+        ...placementPayload(placed),
+        repeatFreq: placed.repeatFreq || form.repeatFreq || "none",
+        repeatEndDate: placed.repeatEndDate || form.repeatEndDate || "",
+        ...(job ? {} : { id: newJobId }),
+        ...(scope ? { repeatScope: scope } : {}),
+      };
       const result = job
         ? await sendOrQueue(`/api/jobs/${job.id}`, "PATCH", body)
         : await sendOrQueue("/api/jobs", "POST", body);
@@ -206,6 +255,12 @@ export default function JobDrawer({ job, defaultDate, onClose, prefill = null, o
       await reload().catch(() => {});
       onClose();
     } catch (err) {
+      if (err.data?.needsRepeatScope) {
+        pendingSave.current = true;
+        setAskScope(true);
+        setBusy(false);
+        return;
+      }
       // Show it next to the Save button and as a toast, so it is seen even when the drawer is scrolled.
       setError(err.message);
       notify(err.message);
@@ -214,9 +269,26 @@ export default function JobDrawer({ job, defaultDate, onClose, prefill = null, o
     }
   }
 
+  function seriesFieldsChanged() {
+    const keys = ["customerName", "customerPhone", "address", "jobType", "sizeId", "scheduledDate", "notes", "customerId", "siteId", "poNumber", "returnYardId", "repeatFreq", "repeatEndDate", "placementLat", "placementLng", "placementNote"];
+    return keys.some((k) => String(form[k] ?? "") !== String(baseline[k] ?? ""));
+  }
+
+  async function save(event) {
+    event.preventDefault();
+    const needsAsk = job?.seriesId && job.status !== "done" && !job.effectApplied && seriesFieldsChanged();
+    if (needsAsk) {
+      pendingSave.current = true;
+      setAskScope(true);
+      return;
+    }
+    await persist(job?.seriesId ? "this" : undefined);
+  }
+
   return (
     <Drawer title={job ? job.customerName : "New job"} onClose={closePressed} onBackdrop={closeKeepDraft}>
       {job && (job.siteLabel || job.poNumber) ? <p className="drawer-site"><SiteTag job={job} /></p> : null}
+      {job?.seriesId ? <p className="drawer-site"><RepeatBadge job={job} />{job.seriesEndDate ? <span className="muted"> · ends {job.seriesEndDate}</span> : null}</p> : null}
       {job?.canChanges?.length ? (
         <div className="can-change-admin">
           <span className="flag-chip can-changed">Can changed</span>
@@ -334,6 +406,18 @@ export default function JobDrawer({ job, defaultDate, onClose, prefill = null, o
           </Field>
         ) : null}
         <Field label="Date"><input type="date" value={form.scheduledDate} onChange={set("scheduledDate")} required /></Field>
+        {(!job || job.status !== "done") ? (
+          <>
+            <Field label="Repeat" hint="Upcoming jobs show on Dispatch, Jobs, and Calendar. Only the office can start a repeat.">
+              <div className="seg">{REPEAT_CHOICES.map((c) => <button type="button" key={c.id || "none"} aria-pressed={(form.repeatFreq || "") === c.id} onClick={() => setForm((f) => ({ ...f, repeatFreq: c.id }))}>{c.label}</button>)}</div>
+            </Field>
+            {form.repeatFreq ? (
+              <Field label="Repeat until" hint="Optional. Leave blank to keep going.">
+                <input type="date" value={form.repeatEndDate || ""} onChange={set("repeatEndDate")} />
+              </Field>
+            ) : null}
+          </>
+        ) : null}
         <Field label="Driver"><select value={form.driverId || ""} onChange={(e) => { const driver = data.drivers.find((d) => d.id === e.target.value); setForm((f) => ({ ...f, driverId: e.target.value, truckId: driver?.truckId || f.truckId })); }}><option value="">Unassigned</option>{data.drivers.filter((d) => d.active).map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}</select></Field>
         <Field label="Truck"><select value={form.truckId || ""} onChange={set("truckId")}><option value="">No truck</option>{data.trucks.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}</select></Field>
         {job ? <Field label="Status"><select value={form.status} onChange={set("status")}><option value="scheduled">Scheduled</option><option value="en_route">En route</option><option value="done">Done</option><option value="cancelled">Cancelled</option></select></Field> : null}
@@ -371,6 +455,15 @@ export default function JobDrawer({ job, defaultDate, onClose, prefill = null, o
             <button className="btn danger" type="button" onClick={() => { writeDraft(key, null); setAskDiscard(false); onClose(); }}>Discard</button>
           </div>
         </Modal>
+      ) : null}
+      {askScope && job ? (
+        <RepeatScopeDialog
+          title="This job repeats"
+          job={job}
+          actionLabel="change"
+          onClose={() => { setAskScope(false); pendingSave.current = null; }}
+          onPick={(scope) => { setAskScope(false); persist(scope); }}
+        />
       ) : null}
       {siteDialog ? (
         <SiteDialog
