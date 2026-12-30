@@ -269,7 +269,7 @@ export default function JobDrawer({ job, defaultDate, onClose, prefill = null, o
   }
 
   function seriesFieldsChanged() {
-    const keys = ["customerName", "customerPhone", "address", "jobType", "sizeId", "scheduledDate", "notes", "customerId", "siteId", "poNumber", "returnYardId", "repeatFreq", "repeatEndDate"];
+    const keys = ["customerName", "customerPhone", "address", "jobType", "sizeId", "scheduledDate", "notes", "customerId", "siteId", "poNumber", "returnYardId", "repeatFreq", "repeatEndDate", "placementLat", "placementLng", "placementNote"];
     return keys.some((k) => String(form[k] ?? "") !== String(baseline[k] ?? ""));
   }
 

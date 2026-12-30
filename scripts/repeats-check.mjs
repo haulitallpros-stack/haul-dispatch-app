@@ -311,6 +311,31 @@ try {
   await admin("/api/state");
   assert(!(await admin(`/api/jobs/${clearJob.id}`)).job.dumpsterId, "clearing today's can is not filled back in");
 
+  const pinned = (await admin("/api/jobs", { method: "POST", body: {
+    customerName: "Sample Pin", address: "100 S Broadway, Denver, CO 80209", jobType: "dropoff", sizeId: size.id,
+    scheduledDate: "2027-01-05", repeatFreq: "weekly",
+    placementLat: 39.7146, placementLng: -104.9874, placementNote: "Left of the gate",
+  } })).job;
+  const pinRows = () => db.prepare("SELECT id, scheduled_date, address, placement_lat, placement_lng, placement_note, status FROM jobs WHERE series_id = ? ORDER BY scheduled_date").all(pinned.seriesId);
+  const laterPin = pinRows().find((r) => r.scheduled_date > "2027-01-05" && r.status === "scheduled");
+  assert(laterPin && laterPin.placement_lat === 39.7146 && laterPin.placement_note === "Left of the gate", "generated repeat jobs carry the placement pin and note");
+  const pinAsk = await admin(`/api/jobs/${laterPin.id}`, { method: "PATCH", body: { placementLat: 39.7150, placementLng: -104.9870, placementNote: "By the shed" }, raw: true });
+  assert(pinAsk.status === 409 && pinAsk.data.needsRepeatScope, "changing the placement spot asks this vs future");
+  await admin(`/api/jobs/${laterPin.id}`, { method: "PATCH", body: { placementLat: 39.7150, placementLng: -104.9870, placementNote: "By the shed", repeatScope: "this" } });
+  const afterThis = pinRows();
+  assert(afterThis.find((r) => r.id === laterPin.id).placement_note === "By the shed", "this-only placement change stays on that job");
+  assert(afterThis.filter((r) => r.scheduled_date > laterPin.scheduled_date && r.status === "scheduled").every((r) => r.placement_note === "Left of the gate"), "this-only placement change leaves later jobs alone");
+  await admin(`/api/jobs/${laterPin.id}`, { method: "PATCH", body: { placementLat: 39.7160, placementLng: -104.9860, placementNote: "Back lot", repeatScope: "future" } });
+  const afterFuture = pinRows().filter((r) => r.scheduled_date >= laterPin.scheduled_date && r.status === "scheduled");
+  assert(afterFuture.every((r) => r.placement_note === "Back lot" && r.placement_lat === 39.7160), "future placement change updates this job and the ones after it");
+  await admin(`/api/jobs/${laterPin.id}`, { method: "PATCH", body: {
+    address: "200 Other St, Denver, CO 80209", placementLat: 39.7160, placementLng: -104.9860, placementNote: "Back lot", repeatScope: "future",
+  } });
+  const movedAddr = pinRows().filter((r) => r.scheduled_date >= laterPin.scheduled_date && r.status === "scheduled");
+  assert(movedAddr.every((r) => r.address === "200 Other St, Denver, CO 80209"), "future address change updates later jobs");
+  assert(movedAddr.every((r) => r.placement_lat == null && r.placement_lng == null), "a later address change does not keep the old property pin");
+  assert(movedAddr.every((r) => r.placement_note === "Back lot"), "the placement note stays when the old pin is cleared");
+
   db.close();
   srv.child.kill();
   srv = await startServer(dir);

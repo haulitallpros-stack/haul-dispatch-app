@@ -989,5 +989,8 @@ db.exec(`CREATE TABLE IF NOT EXISTS job_series_skips (
 ensureColumn("jobs", "series_id", "TEXT");
 ensureColumn("jobs", "occurrence_date", "TEXT");
 ensureColumn("jobs", "series_detached", "INTEGER NOT NULL DEFAULT 0");
+ensureColumn("job_series", "placement_lat", "REAL");
+ensureColumn("job_series", "placement_lng", "REAL");
+ensureColumn("job_series", "placement_note", "TEXT NOT NULL DEFAULT ''");
 db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_series_occurrence ON jobs(series_id, occurrence_date) WHERE series_id IS NOT NULL AND occurrence_date IS NOT NULL");
 db.exec("CREATE INDEX IF NOT EXISTS idx_jobs_series ON jobs(series_id)");

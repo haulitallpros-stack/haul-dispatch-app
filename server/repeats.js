@@ -14,6 +14,7 @@ import {
   nowIso,
   text,
 } from "./util.js";
+import { placementAfterAddressChange } from "./placement.js";
 
 export const REPEAT_FREQS = ["weekly", "biweekly", "monthly"];
 export const HORIZON_DAYS = 84; // 12 weeks ahead of company today
@@ -170,6 +171,9 @@ function templateFromJob(job) {
     poNumber: job.po_number || job.poNumber || "",
     returnYardId: job.return_yard_id || job.returnYardId || null,
     hourlyRate: job.hourly_rate ?? job.hourlyRate ?? null,
+    placementLat: job.placement_lat ?? job.placementLat ?? null,
+    placementLng: job.placement_lng ?? job.placementLng ?? null,
+    placementNote: job.placement_note || job.placementNote || "",
   };
 }
 
@@ -177,11 +181,11 @@ function writeSeriesTemplate(id, t, stamp) {
   db.prepare(
     `UPDATE job_series SET customer_name=?, customer_phone=?, address=?, lat=?, lng=?, job_type=?, size_id=?, notes=?,
       driver_id=?, truck_id=?, facility_id=?, customer_id=?, site_id=?, site_label=?, po_number=?, return_yard_id=?,
-      hourly_rate=?, updated_at=? WHERE id=?`,
+      hourly_rate=?, placement_lat=?, placement_lng=?, placement_note=?, updated_at=? WHERE id=?`,
   ).run(
     t.customerName, t.customerPhone, t.address, t.lat, t.lng, t.jobType, t.sizeId, t.notes,
     t.driverId, t.truckId, t.facilityId, t.customerId, t.siteId, t.siteLabel, t.poNumber, t.returnYardId,
-    t.hourlyRate, stamp, id,
+    t.hourlyRate, t.placementLat ?? null, t.placementLng ?? null, t.placementNote || "", stamp, id,
   );
 }
 
@@ -311,10 +315,12 @@ function insertOccurrence(series, date, today) {
   }
   db.prepare(
     `UPDATE jobs SET request_token = ?, customer_id = ?, site_id = ?, site_label = ?, po_number = ?, empty_dumpster_id = NULL,
-      return_yard_id = ?, hourly_rate = ?, series_id = ?, occurrence_date = ?, series_detached = 0 WHERE id = ?`,
+      return_yard_id = ?, hourly_rate = ?, series_id = ?, occurrence_date = ?, series_detached = 0,
+      placement_lat = ?, placement_lng = ?, placement_note = ? WHERE id = ?`,
   ).run(
     randomBytes(9).toString("hex"), series.customer_id, series.site_id, series.site_label || "", series.po_number || "",
-    series.return_yard_id, series.hourly_rate, series.id, date, id,
+    series.return_yard_id, series.hourly_rate, series.id, date,
+    series.placement_lat ?? null, series.placement_lng ?? null, series.placement_note || "", id,
   );
   return id;
 }
@@ -393,12 +399,13 @@ export function startSeriesFromJob(jobRow, input) {
   db.prepare(
     `INSERT INTO job_series (
       id, status, freq, anchor_date, end_date, customer_name, customer_phone, address, lat, lng, job_type, size_id, notes,
-      driver_id, truck_id, facility_id, customer_id, site_id, site_label, po_number, return_yard_id, hourly_rate, sample, created_at, updated_at
-    ) VALUES (?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      driver_id, truck_id, facility_id, customer_id, site_id, site_label, po_number, return_yard_id, hourly_rate,
+      placement_lat, placement_lng, placement_note, sample, created_at, updated_at
+    ) VALUES (?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id, parsed.freq, parsed.anchorDate, parsed.endDate || null, t.customerName, t.customerPhone, t.address, t.lat, t.lng,
     t.jobType, t.sizeId, t.notes, t.driverId, t.truckId, t.facilityId, t.customerId, t.siteId, t.siteLabel, t.poNumber,
-    t.returnYardId, t.hourlyRate, jobRow.sample ? 1 : 0, stamp, stamp,
+    t.returnYardId, t.hourlyRate, t.placementLat, t.placementLng, t.placementNote || "", jobRow.sample ? 1 : 0, stamp, stamp,
   );
   attachJobToSeries(jobRow.id, id, parsed.anchorDate);
   generateRepeats();
@@ -435,11 +442,11 @@ function applyTemplateToJob(job, series) {
   db.prepare(
     `UPDATE jobs SET customer_name=?, customer_phone=?, address=?, lat=?, lng=?, job_type=?, size_id=?, notes=?,
       driver_id=?, truck_id=?, facility_id=?, customer_id=?, site_id=?, site_label=?, po_number=?, return_yard_id=?,
-      hourly_rate=?, updated_at=? WHERE id=?`,
+      hourly_rate=?, placement_lat=?, placement_lng=?, placement_note=?, updated_at=? WHERE id=?`,
   ).run(
     series.customer_name, series.customer_phone, series.address, series.lat, series.lng, series.job_type, series.size_id, series.notes,
     series.driver_id, series.truck_id, series.facility_id, series.customer_id, series.site_id, series.site_label || "", series.po_number || "",
-    series.return_yard_id, series.hourly_rate, nowIso(), job.id,
+    series.return_yard_id, series.hourly_rate, series.placement_lat ?? null, series.placement_lng ?? null, series.placement_note || "", nowIso(), job.id,
   );
 }
 
@@ -532,6 +539,9 @@ function seriesFieldsChanged(existing, input) {
     ["siteId", existing.site_id],
     ["poNumber", existing.po_number],
     ["returnYardId", existing.return_yard_id],
+    ["placementLat", existing.placement_lat],
+    ["placementLng", existing.placement_lng],
+    ["placementNote", existing.placement_note],
   ];
   if (pairs.some(([key, current]) => input[key] !== undefined && textOf(input[key]) !== textOf(current))) return true;
   if (input.repeatFreq !== undefined) {
@@ -751,7 +761,18 @@ export function updateSeries(id, input = {}) {
     poNumber: input.poNumber !== undefined ? text(input.poNumber, 60, { label: "PO #" }) : row.po_number,
     returnYardId: input.returnYardId !== undefined ? input.returnYardId || null : row.return_yard_id,
     hourlyRate: input.hourlyRate !== undefined ? input.hourlyRate : row.hourly_rate,
+    placementLat: input.placementLat !== undefined ? input.placementLat : row.placement_lat,
+    placementLng: input.placementLng !== undefined ? input.placementLng : row.placement_lng,
+    placementNote: input.placementNote !== undefined ? input.placementNote : (row.placement_note || ""),
   };
+  const placed = placementAfterAddressChange(row, t.address, {
+    placementLat: t.placementLat == null || t.placementLat === "" ? null : Number(t.placementLat),
+    placementLng: t.placementLng == null || t.placementLng === "" ? null : Number(t.placementLng),
+    placementNote: t.placementNote || "",
+  });
+  t.placementLat = placed.placementLat;
+  t.placementLng = placed.placementLng;
+  t.placementNote = placed.placementNote;
   const today = companyToday();
   db.exec("BEGIN IMMEDIATE");
   try {
