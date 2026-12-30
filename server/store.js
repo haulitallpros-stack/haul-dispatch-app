@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { db } from "./db.js";
-import { appSettings, requirePhotos } from "./features.js";
+import { appSettings, requirePhotos, siteAgeLimits } from "./features.js";
 import { listMaterials, checkMaterial } from "./materials.js";
 // Loads that haul material away: pickups and swaps. Drops leave an empty can; hourly jobs haul nothing.
 const MATERIAL_TYPES = new Set(["swap", "pickup_return", "straight_pickup"]);
@@ -2418,7 +2418,7 @@ export function state(date) {
     today,
     date: day,
     materials: listMaterials(),
-    settings: { requirePhotos: requirePhotos() },
+    settings: { requirePhotos: requirePhotos(), ...siteAgeLimits() },
     company: companyInfo(),
     yards: listYards(),
     yardStock: yardStock(),

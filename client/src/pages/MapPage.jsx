@@ -5,6 +5,8 @@ import { byNumber, sitLabel, statusLabel } from "../model.js";
 import { useYard } from "../yard.jsx";
 import { api } from "../api.js";
 import LocationSheet from "../components/LocationSheet.jsx";
+import { SiteAgeBar, SiteAgeChip, canPassesSiteAgeFilter } from "../components/SiteAge.jsx";
+import { siteAgeDaysLabel, siteAgeLimitsFromSettings, siteAgePinColor } from "../siteAge.js";
 
 const COLORS = { in_yard: "#5a9a59", on_site: "#6f8aa1", at_dump: "#c9a24a", needs_repair: "#b61b00" };
 
@@ -16,6 +18,7 @@ export default function MapPage() {
   const fitted = useRef(false);
   const [focus, setFocus] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
+  const [ageFilter, setAgeFilter] = useState("all");
   const lastFocusedRef = useRef("");
   const [locating, setLocating] = useState(null);
   const [pinning, setPinning] = useState(null); // can whose pin is being moved by hand
@@ -77,10 +80,12 @@ export default function MapPage() {
       layer.addLayer(marker);
       points.push([y.lat, y.lng]);
     }
-    const placed = spread(data.dumpsters.filter((c) => !c.retired && c.lat != null && c.lng != null && (statusFilter === "all" || c.status === statusFilter)));
+    const limits = siteAgeLimitsFromSettings(data.settings);
+    const placed = spread(data.dumpsters.filter((c) => !c.retired && c.lat != null && c.lng != null && (statusFilter === "all" || c.status === statusFilter) && canPassesSiteAgeFilter(c, ageFilter, data.settings)));
     for (const can of placed) {
-      const marker = L.circleMarker([can.lat, can.lng], { radius: 9, color: "#231f20", weight: 1, fillColor: COLORS[can.status], fillOpacity: 0.95 });
-      marker.bindPopup(`<strong>${escapeHtml(can.number)}</strong> · ${escapeHtml(can.sizeLabel)}<br>${escapeHtml(statusLabel(can.status))}${can.yardName && ["in_yard", "needs_repair"].includes(can.status) ? ` · ${escapeHtml(can.yardName)}` : ""}<br>${escapeHtml(can.address || "")}${can.status === "on_site" && can.customerName ? `<br>Customer: <strong>${escapeHtml(can.customerName)}</strong>` : ""}${can.status === "on_site" && can.siteLabel ? `<br>Site: ${escapeHtml(can.siteLabel)}` : ""}${can.status === "on_site" ? `<br>Dropped: ${escapeHtml(dropDate(can))}` : ""}${can.pinManual ? "<br><em>Pin placed by hand</em>" : ""}<br>${escapeHtml(sitLabel(can))}<br><button type="button" class="btn tiny map-loc-btn" data-loc-id="${escapeHtml(can.id)}">Update location</button> <button type="button" class="btn tiny secondary map-loc-btn" data-pin-id="${escapeHtml(can.id)}">Fix pin</button>`);
+      const marker = L.circleMarker([can.lat, can.lng], { radius: 9, color: "#231f20", weight: 1, fillColor: siteAgePinColor(can, limits, COLORS), fillOpacity: 0.95 });
+      const ageText = siteAgeDaysLabel(can);
+      marker.bindPopup(`<strong>${escapeHtml(can.number)}</strong> · ${escapeHtml(can.sizeLabel)}<br>${escapeHtml(statusLabel(can.status))}${can.yardName && ["in_yard", "needs_repair"].includes(can.status) ? ` · ${escapeHtml(can.yardName)}` : ""}<br>${escapeHtml(can.address || "")}${can.status === "on_site" && can.customerName ? `<br>Customer: <strong>${escapeHtml(can.customerName)}</strong>` : ""}${can.status === "on_site" && can.siteLabel ? `<br>Site: ${escapeHtml(can.siteLabel)}` : ""}${can.status === "on_site" ? `<br>Dropped: ${escapeHtml(dropDate(can))}` : ""}${can.pinManual ? "<br><em>Pin placed by hand</em>" : ""}<br>${escapeHtml(sitLabel(can))}${ageText ? `<br>${escapeHtml(ageText)}` : ""}<br><button type="button" class="btn tiny map-loc-btn" data-loc-id="${escapeHtml(can.id)}">Update location</button> <button type="button" class="btn tiny secondary map-loc-btn" data-pin-id="${escapeHtml(can.id)}">Fix pin</button>`);
       marker.on("click", () => { lastFocusedRef.current = can.id; setFocus(can.id); });
       layer.addLayer(marker);
       points.push([can.lat, can.lng]);
@@ -92,7 +97,7 @@ export default function MapPage() {
       }
     }
     if (!fitted.current && points.length) { map.fitBounds(points, { padding: [28, 28], maxZoom: 12 }); fitted.current = true; }
-  }, [data, focus, statusFilter]);
+  }, [data, focus, statusFilter, ageFilter]);
   useEffect(() => {
     const node = el.current;
     if (!node) return undefined;
@@ -129,6 +134,7 @@ export default function MapPage() {
             </div>
           );
         })()}
+        <SiteAgeBar data={data} filter={ageFilter} onFilter={setAgeFilter} />
         <div className="row-actions"><button className="btn secondary tiny" type="button" onClick={geocodeMissing}>Find missing locations</button></div>
         {pinning ? (
           <div className="panel pin-fix">
@@ -139,12 +145,13 @@ export default function MapPage() {
           </div>
         ) : null}
         {pinNote ? <p className="muted" role="status">{pinNote}</p> : null}
-        {data.dumpsters.filter((c) => !c.retired && (statusFilter === "all" || c.status === statusFilter)).slice().sort(byNumber).map((c) => {
+        {data.dumpsters.filter((c) => !c.retired && (statusFilter === "all" || c.status === statusFilter) && canPassesSiteAgeFilter(c, ageFilter, data.settings)).slice().sort(byNumber).map((c) => {
           const unpinned = c.lat == null || c.lng == null;
           return (
             <div key={c.id} className={`map-list-row${unpinned ? " map-row-unpinned" : ""}`}>
               <button className="btn secondary" type="button" onClick={() => { if (unpinned) { setPinning(c); setPinNote(""); } else { lastFocusedRef.current = ""; setFocus(c.id); } }}>
                 <span>{c.number} · {statusLabel(c.status)}{c.yardName && c.status === "in_yard" && (data.yards || []).filter((y) => y.active).length > 1 ? ` · ${c.yardName}` : ""}</span>
+                <SiteAgeChip can={c} settings={data.settings} />
                 {unpinned ? <span className="chip fac-no-chip">No pin</span> : null}
                 {unpinned && c.address ? <span className="muted map-row-addr">{c.address}</span> : null}
               </button>

@@ -729,6 +729,7 @@ app.patch("/api/settings", requireAdmin, (req, res) => {
   const body = { ...(req.body || {}) };
   features.updateSettings(body);
   if (body.googleMapsApiKey !== undefined) routing.saveGoogleKey(body.googleMapsApiKey);
+  store.changed();
   res.json({ settings: settingsOut() });
 });
 
