@@ -12,6 +12,11 @@ function tonsText(n) {
 // Two kinds: a dump finished, and a driver's "Couldn't complete" flag.
 export function notifTitle(n) {
   if (n.kind === "job_issue") return `Couldn't complete${n.customerName ? ` · ${n.customerName}` : ""}`;
+  if (n.kind === "contract_expiring") return `Contract expiring soon${n.customerName ? ` · ${n.customerName}` : ""}`;
+  if (n.kind === "contract_expired") return `Contract expired${n.customerName ? ` · ${n.customerName}` : ""}`;
+  if (n.kind === "document_expiring") return `Paperwork expiring soon${n.customerName ? ` · ${n.customerName}` : ""}`;
+  if (n.kind === "document_expired") return `Paperwork expired${n.customerName ? ` · ${n.customerName}` : ""}`;
+  if (n.kind === "permit_verify") return `Verify reseller permit${n.customerName ? ` · ${n.customerName}` : ""}`;
   return `Dump completed${n.canNumber ? ` · Can ${n.canNumber}` : ""}`;
 }
 
@@ -65,7 +70,7 @@ export function NotificationPanel({ notifications, unread, onClose, onOpen, onRe
         <div className="sheet-head">
           <div>
             <h2>Notifications</h2>
-            <p className="muted">{unread ? `${unread} unread` : "All caught up"} · dumps and driver flags</p>
+            <p className="muted">{unread ? `${unread} unread` : "All caught up"} · dumps, driver flags, and yearly reminders</p>
           </div>
           <button className="btn secondary tiny" type="button" onClick={onClose}>Close</button>
         </div>
@@ -82,9 +87,9 @@ export function NotificationPanel({ notifications, unread, onClose, onOpen, onRe
                 <strong>{notifTitle(n)}</strong>
                 {!n.read ? <span className="notif-dot" aria-label="Unread" /> : null}
               </div>
-              <div>{n.driverName ? `${n.driverName}` : "Driver"}{n.facilityName ? ` · ${n.facilityName}` : ""}</div>
-              {n.kind === "job_issue" && n.detail ? <div>{n.detail}</div> : null}
-              {n.customerName && n.kind !== "job_issue" ? <div>Customer: {n.customerName}</div> : null}
+              {n.kind === "dump_completed" || n.kind === "job_issue" ? <div>{n.driverName ? `${n.driverName}` : "Driver"}{n.facilityName ? ` · ${n.facilityName}` : ""}</div> : null}
+              {(n.kind === "job_issue" || String(n.kind || "").includes("contract") || String(n.kind || "").includes("document") || n.kind === "permit_verify") && n.detail ? <div>{n.detail}</div> : null}
+              {n.customerName && n.kind !== "job_issue" && !String(n.kind || "").includes("contract") && !String(n.kind || "").includes("document") && n.kind !== "permit_verify" ? <div>Customer: {n.customerName}</div> : null}
               {n.ticketNumber || tonsText(n) ? <div className="muted">{n.ticketNumber ? `Ticket #${n.ticketNumber}` : ""}{n.ticketNumber && tonsText(n) ? " · " : ""}{tonsText(n)}</div> : null}
               <div className="muted">{formatStamp(n.occurredAt)}</div>
             </button>
@@ -106,7 +111,7 @@ export function NotificationToast({ item, onOpen, onClose }) {
     <div className="notif-toast" role="status">
       <button type="button" className="notif-toast-body" onClick={() => onOpen(item)}>
         <strong>{notifTitle(item)}</strong>
-        <span>{item.kind === "job_issue" ? [item.driverName, item.detail].filter(Boolean).join(" · ") : [item.driverName, item.facilityName].filter(Boolean).join(" · ")}</span>
+        <span>{item.kind === "job_issue" || String(item.kind || "").includes("contract") || String(item.kind || "").includes("document") || item.kind === "permit_verify" ? [item.customerName, item.detail].filter(Boolean).join(" · ") : [item.driverName, item.facilityName].filter(Boolean).join(" · ")}</span>
       </button>
       <button type="button" className="notif-toast-close" onClick={onClose} aria-label="Dismiss">×</button>
     </div>

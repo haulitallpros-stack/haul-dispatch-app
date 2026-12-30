@@ -15,6 +15,7 @@ import CustomerPick from "./CustomerPick.jsx";
 import { RepeatBadge, RepeatScopeDialog } from "./RepeatBits.jsx";
 import PlacementPicker from "./PlacementPicker.jsx";
 import { clearPinIfAddressMoved, placementPayload } from "../placement.js";
+import { PacketSheet } from "../pages/Contracts.jsx";
 
 const REPEAT_CHOICES = [
   { id: "", label: "Does not repeat" },
@@ -434,6 +435,8 @@ export default function JobDrawer({ job, defaultDate, onClose, prefill = null, o
         ) : null}
         {job?.status === "cancelled" && job.cancelReason ? <p className="muted">Cancel reason: {job.cancelReason}{job.cancelledBy ? ` (by ${job.cancelledBy})` : ""}</p> : null}
         {job?.requestToken ? <p>Customer link (copy and send it yourself): {window.location.origin}/r/{job.requestToken}</p> : null}
+        {job?.contractWarning ? <p className="contract-warn" role="status">{job.contractWarning}. You can still run the job.</p> : null}
+        {job?.customerId ? <JobContractButton job={job} /> : null}
       </form>
       {job ? (
         <>
@@ -476,5 +479,30 @@ export default function JobDrawer({ job, defaultDate, onClose, prefill = null, o
         />
       ) : null}
     </Drawer>
+  );
+}
+
+function JobContractButton({ job }) {
+  const { data } = useYard();
+  const [packet, setPacket] = useState(null);
+  const [error, setError] = useState("");
+  const customer = (data?.customers || []).find((c) => c.id === job.customerId);
+  async function ready() {
+    setError("");
+    try {
+      if (!customer || customer.customerKind === "not_set") {
+        setError("Mark this customer as a contractor or a homeowner first.");
+        return;
+      }
+      const out = await api("/api/contracts", { method: "POST", body: { customerId: job.customerId, jobId: job.id, customerKind: customer.customerKind } });
+      setPacket(out.contract);
+    } catch (e) { setError(e.message); }
+  }
+  return (
+    <div>
+      {error ? <p className="error">{error}</p> : null}
+      <button className="btn tiny" type="button" onClick={ready}>Get contract ready</button>
+      {packet ? <PacketSheet contract={packet} onClose={() => setPacket(null)} /> : null}
+    </div>
   );
 }

@@ -83,7 +83,7 @@ export default function SignaturePad({ onChange, label = "Sign here with your fi
         onPointerCancel={up}
         onPointerLeave={up}
       />
-      <div className="sigpad-foot"><span className="muted">{signed ? "Your signature is saved with this report." : "Draw your signature in the box."}</span><button type="button" className="btn tiny secondary" onClick={clear}>Clear</button></div>
+      <div className="sigpad-foot"><span className="muted">{signed ? "Signature captured." : "Draw your signature in the box."}</span><button type="button" className="btn tiny secondary" onClick={clear}>Clear</button></div>
     </div>
   );
 }

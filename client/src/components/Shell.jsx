@@ -18,6 +18,7 @@ const LINKS = [
   ["/truck-log", "Truck log"],
   ["/drivers", "Drivers"],
   ["/customers", "Customers"],
+  ["/contracts", "Contracts"],
   ["/requests", "Requests"],
   ["/reports", "Reports"],
 ];

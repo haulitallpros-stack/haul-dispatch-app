@@ -194,6 +194,7 @@ export default function Dispatch({ navigate, onOpenJob, onOpenTrip }) {
           <button className="stop-name" type="button" aria-label={`Edit stop for ${job.customerName}`} onClick={() => setEditing(job)}>{job.customerName}</button>
           <div className="stop-addr">{shortAddress(job.address)}</div>
           <SiteTag job={job} />
+          {job.contractWarning ? <p className="contract-warn" role="status">{job.contractWarning}. You can still run the job.</p> : null}
           {job.issue ? (
             <div className="stop-flag" role="status">
               <strong>⚑ Couldn't complete · {job.issue.reasonLabel}</strong>

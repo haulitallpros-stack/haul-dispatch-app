@@ -951,6 +951,103 @@ if (
 // Can status tracking for the dumpster usage report. Additive only.
 startCanTracking();
 
+// Contract signing and customer paperwork. Additive only: new tables and columns, existing rows stay.
+ensureColumn("customers", "customer_kind", "TEXT NOT NULL DEFAULT 'not_set'");
+ensureColumn("customers", "billing_contact_name", "TEXT NOT NULL DEFAULT ''");
+ensureColumn("customers", "billing_contact_email", "TEXT NOT NULL DEFAULT ''");
+ensureColumn("customers", "po_required", "INTEGER NOT NULL DEFAULT 0");
+ensureColumn("customers", "site_access_notes", "TEXT NOT NULL DEFAULT ''");
+db.exec(`CREATE TABLE IF NOT EXISTS contract_versions (
+  id TEXT PRIMARY KEY,
+  version INTEGER NOT NULL UNIQUE,
+  body TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  created_by TEXT NOT NULL DEFAULT '',
+  attorney_reviewed INTEGER NOT NULL DEFAULT 0,
+  reviewed_at TEXT,
+  reviewed_by TEXT NOT NULL DEFAULT ''
+)`);
+db.exec(`CREATE TABLE IF NOT EXISTS contracts (
+  id TEXT PRIMARY KEY,
+  customer_id TEXT NOT NULL,
+  job_id TEXT,
+  customer_kind TEXT NOT NULL,
+  version_id TEXT NOT NULL,
+  version_number INTEGER NOT NULL DEFAULT 1,
+  wording TEXT NOT NULL,
+  status TEXT NOT NULL,
+  customer_name TEXT NOT NULL DEFAULT '',
+  contact_name TEXT NOT NULL DEFAULT '',
+  phone TEXT NOT NULL DEFAULT '',
+  email TEXT NOT NULL DEFAULT '',
+  billing_address TEXT NOT NULL DEFAULT '',
+  project_address TEXT NOT NULL DEFAULT '',
+  customer_initials_11 TEXT NOT NULL DEFAULT '',
+  customer_initials_12 TEXT NOT NULL DEFAULT '',
+  customer_esign_at TEXT,
+  customer_printed_name TEXT NOT NULL DEFAULT '',
+  customer_title TEXT NOT NULL DEFAULT '',
+  customer_signature_file TEXT,
+  customer_signed_at TEXT,
+  customer_signed_via TEXT NOT NULL DEFAULT '',
+  company_initials_11 TEXT NOT NULL DEFAULT '',
+  company_printed_name TEXT NOT NULL DEFAULT '',
+  company_title TEXT NOT NULL DEFAULT '',
+  company_signature_file TEXT,
+  company_signed_at TEXT,
+  signed_at TEXT,
+  signed_on TEXT NOT NULL DEFAULT '',
+  expires_on TEXT NOT NULL DEFAULT '',
+  pdf_file TEXT,
+  pdf_sha256 TEXT,
+  customer_pdf_file TEXT,
+  token_hash TEXT,
+  token_expires_at TEXT,
+  token_used_at TEXT,
+  token_canceled_at TEXT,
+  copy_token_hash TEXT,
+  copy_token_expires_at TEXT,
+  copy_token_used_at TEXT,
+  created_at TEXT NOT NULL,
+  created_by TEXT NOT NULL DEFAULT '',
+  sample INTEGER NOT NULL DEFAULT 0,
+  FOREIGN KEY (customer_id) REFERENCES customers(id)
+)`);
+ensureColumn("contracts", "series_id", "TEXT");
+db.exec("CREATE INDEX IF NOT EXISTS idx_contracts_customer ON contracts(customer_id, created_at)");
+db.exec("CREATE INDEX IF NOT EXISTS idx_contracts_series ON contracts(series_id)");
+db.exec("CREATE INDEX IF NOT EXISTS idx_contracts_job ON contracts(job_id)");
+db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_contracts_token ON contracts(token_hash) WHERE token_hash IS NOT NULL");
+db.exec(`CREATE TABLE IF NOT EXISTS customer_documents (
+  id TEXT PRIMARY KEY,
+  customer_id TEXT NOT NULL,
+  doc_type TEXT NOT NULL,
+  doc_number TEXT NOT NULL DEFAULT '',
+  expires_on TEXT NOT NULL DEFAULT '',
+  last_verified_on TEXT NOT NULL DEFAULT '',
+  notes TEXT NOT NULL DEFAULT '',
+  filename TEXT NOT NULL,
+  original_name TEXT NOT NULL DEFAULT '',
+  mime TEXT NOT NULL,
+  byte_size INTEGER NOT NULL DEFAULT 0,
+  replaced_by TEXT,
+  superseded_at TEXT,
+  removed_at TEXT,
+  created_by TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  sample INTEGER NOT NULL DEFAULT 0,
+  FOREIGN KEY (customer_id) REFERENCES customers(id)
+)`);
+db.exec("CREATE INDEX IF NOT EXISTS idx_customer_documents_customer ON customer_documents(customer_id, created_at)");
+db.exec(`CREATE TABLE IF NOT EXISTS reminder_log (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  subject_id TEXT NOT NULL,
+  stage TEXT NOT NULL,
+  sent_at TEXT NOT NULL,
+  UNIQUE (kind, subject_id, stage)
+)`);
+
 // Repeating jobs. Additive only: new tables plus nullable columns on jobs. Existing rows stay as they are.
 db.exec(`CREATE TABLE IF NOT EXISTS job_series (
   id TEXT PRIMARY KEY,

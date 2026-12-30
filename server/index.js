@@ -21,6 +21,8 @@ import * as routing from "./routing.js";
 import * as leed from "./leed.js";
 import * as leedDocs from "./leedDocs.js";
 import * as calendar from "./calendar.js";
+import * as contracts from "./contracts.js";
+import * as customerDocs from "./customerDocs.js";
 import * as repeats from "./repeats.js";
 import * as weather from "./weather.js";
 import * as materials from "./materials.js";
@@ -869,6 +871,139 @@ function clientIp(req) {
   const fwd = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
   return fwd || req.socket.remoteAddress || "unknown";
 }
+const publicSignHits = new Map();
+function publicSignOk(ip) {
+  const now = Date.now();
+  const list = (publicSignHits.get(ip) || []).filter((t) => now - t < 15 * 60 * 1000);
+  if (list.length >= 30) { publicSignHits.set(ip, list); return false; }
+  list.push(now);
+  publicSignHits.set(ip, list);
+  if (publicSignHits.size > 5000) publicSignHits.clear();
+  return true;
+}
+function requirePublicSign(req, res) {
+  if (!publicSignOk(clientIp(req))) {
+    res.status(429).json({ error: "Too many tries. Please wait and try again." });
+    return false;
+  }
+  return true;
+}
+
+app.get("/api/public/contracts/copy/:copyToken", (req, res, next) => {
+  try {
+    if (!requirePublicSign(req, res)) return;
+    const file = contracts.publicCopy(req.params.copyToken);
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `attachment; filename="${file.filename}"`);
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.sendFile(file.filePath);
+  } catch (err) { next(err); }
+});
+app.get("/api/public/contracts/:token", (req, res, next) => {
+  try {
+    if (!requirePublicSign(req, res)) return;
+    res.json({ packet: contracts.publicPacket(req.params.token) });
+  } catch (err) { next(err); }
+});
+app.post("/api/public/contracts/:token/sign", (req, res, next) => {
+  try {
+    if (!requirePublicSign(req, res)) return;
+    const out = contracts.customerSignByToken(req.params.token, req.body || {});
+    store.changed();
+    res.json(out);
+  } catch (err) { next(err); }
+});
+
+app.get("/api/contracts/status", requireAdmin, (req, res) => {
+  contracts.ensureReminders();
+  res.json(contracts.statusBoard({ filter: String(req.query.filter || ""), q: String(req.query.q || "") }));
+});
+app.get("/api/contracts/settings", requireAdmin, (_req, res) => res.json(contracts.getContractSettings()));
+app.post("/api/contracts/settings/wording", requireAdmin, (req, res) => {
+  const out = contracts.saveWording(req.body?.wording, req.user);
+  store.changed();
+  res.json(out);
+});
+app.post("/api/contracts/settings/reviewed", requireAdmin, (req, res) => {
+  const out = contracts.markAttorneyReviewed(req.user);
+  store.changed();
+  res.json(out);
+});
+app.post("/api/contracts", requireAdmin, (req, res) => {
+  const out = contracts.createPacket(req.body || {}, req.user);
+  store.changed();
+  res.status(201).json(out);
+});
+app.get("/api/contracts/:id", requireAdmin, (req, res) => res.json({ contract: contracts.getOfficeContract(req.params.id) }));
+app.get("/api/customers/:id/contracts", requireAdmin, (req, res) => res.json({ contracts: contracts.listCustomerContracts(req.params.id) }));
+app.post("/api/contracts/:id/link", requireAdmin, (req, res) => {
+  const out = contracts.issueLink(req.params.id);
+  store.changed();
+  res.json(out);
+});
+app.post("/api/contracts/:id/link/cancel", requireAdmin, (req, res) => {
+  const out = contracts.cancelLink(req.params.id);
+  store.changed();
+  res.json(out);
+});
+app.post("/api/contracts/:id/cancel", requireAdmin, (req, res) => {
+  const out = contracts.cancelPacket(req.params.id);
+  store.changed();
+  res.json(out);
+});
+app.get("/api/contracts/:id/in-person", requireAdmin, (req, res) => res.json({ packet: contracts.inPersonView(req.params.id) }));
+app.post("/api/contracts/:id/customer-sign", requireAdmin, (req, res) => {
+  const out = contracts.customerSignInPerson(req.params.id, req.body || {});
+  store.changed();
+  res.json(out);
+});
+app.post("/api/contracts/:id/company-sign", requireAdmin, (req, res) => {
+  const out = contracts.companySign(req.params.id, req.body || {}, req.user);
+  store.changed();
+  res.json(out);
+});
+app.get("/api/contracts/:id/pdf", requireAdmin, (req, res) => {
+  const file = contracts.officePdf(req.params.id);
+  res.setHeader("Content-Type", "application/pdf");
+  res.setHeader("Content-Disposition", `inline; filename="${file.filename}"`);
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.sendFile(file.filePath);
+});
+
+app.get("/api/customers/:id/documents", requireAdmin, (req, res) => {
+  res.json({
+    documents: customerDocs.listDocuments(req.params.id, { history: req.query.history === "1" }),
+    reseller: customerDocs.resellerHint(""),
+  });
+});
+app.post("/api/customers/:id/documents", requireAdmin, (req, res) => {
+  const document = customerDocs.addDocument(req.params.id, req.body || {}, req.user);
+  store.changed();
+  res.status(201).json({ document });
+});
+app.patch("/api/customer-documents/:id", requireAdmin, (req, res) => {
+  const document = customerDocs.updateDocument(req.params.id, req.body || {});
+  store.changed();
+  res.json({ document });
+});
+app.post("/api/customer-documents/:id/replace", requireAdmin, (req, res) => {
+  const out = customerDocs.replaceDocument(req.params.id, req.body || {}, req.user);
+  store.changed();
+  res.json(out);
+});
+app.post("/api/customer-documents/:id/remove", requireAdmin, (req, res) => {
+  const out = customerDocs.removeDocument(req.params.id);
+  store.changed();
+  res.json(out);
+});
+app.get("/api/customer-documents/:id/file", requireAdmin, (req, res) => {
+  const file = customerDocs.documentFile(req.params.id);
+  res.setHeader("Content-Type", file.mime);
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Content-Disposition", `inline; filename="${String(file.filename).replace(/"/g, "")}"`);
+  res.sendFile(file.filePath);
+});
+
 app.post("/api/public/booking-requests", (req, res) => {
   if (!features.bookingRateOk(clientIp(req))) return res.status(429).json({ error: "Too many requests. Please try again later or call us." });
   const out = features.createBookingRequest(req.body || {}); store.changed(); res.status(201).json(out);
@@ -909,6 +1044,8 @@ export function start() {
     console.log(`LISTENING ${addr.port}`);
   });
   startNightlyBackups();
+  try { contracts.seedContractWording(); contracts.ensureReminders(); } catch (err) { console.error("Contract setup:", err.message); }
+  setInterval(() => { try { contracts.ensureReminders(); } catch { /* keep serving */ } }, 60 * 60 * 1000).unref();
   repeats.startRepeatScheduler();
   if ((process.env.GEOCODE_DISABLED !== "1" && process.env.NODE_ENV !== "test") || process.env.GEOCODE_MOCK_JSON) {
     setTimeout(() => {

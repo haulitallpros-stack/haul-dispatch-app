@@ -33,6 +33,16 @@ Set `COMPANY_TZ` (default `America/Los_Angeles`, stored in the `settings` table 
 
 The Customers page stores name, company, contact, phones, email, billing address, job sites, and notes. Stops can be tied to a customer, and Add stop can pick that customer and a saved site.
 
+## Contracts and paperwork
+
+Mark each customer as a contractor, a homeowner, or leave the type as **Not set**. Contractors sign once a year; that yearly contract covers all of their jobs. Homeowners sign for each job. From a customer or a job, **Get contract ready**, then share a private signing link yourself or hand over the phone so the customer can sign in person. The customer reads the full agreement, fills in their details, initials sections 11 and 12, agrees to sign electronically, and signs. The office then signs for the company, including the company initials in section 11. Neither signature is filled in unless that person signs.
+
+A signed copy is saved as a PDF with the wording that was signed, both signatures and initials, Pacific dates and times, and a short signing record. Editing the contract later in Settings does not change a signed copy. The year runs from the Pacific date both sides signed. Renewing keeps the earlier copies.
+
+**Contracts** lists who needs attention. Reminders appear in the office bell starting 30 days before a yearly contract expires, and again when it has expired. The same reminders cover expiring reseller permits, insurance, and licenses. The app never messages a customer.
+
+On each customer you can add paperwork by phone photo or PDF: reseller permit, certificate of insurance, contractor license, tax exemption, W-9, signed quote or price list, or other. Removing or replacing a file keeps the older copy. W-9 lists never show the file contents. Drivers see only whether a drop-off is signed, plus site access notes. A missing contract warns on Dispatch and in the driver view and does not block the job.
+
 Import a QuickBooks customer list (.csv, .xls, or .xlsx) from QuickBooks Online (Customer list, Export to Excel) or QuickBooks Desktop (Customer Contact List). The importer skips title lines, maps common column names, and turns `Parent:Job` into a site under the parent. Review the preview, fix the column mapping, then skip or merge duplicates. Export is Customers → Export CSV. There is no invoicing.
 
 ## Navigate
