@@ -96,9 +96,6 @@ export function saveWording(body, user) {
   const wording = String(body || "").replace(/\r\n/g, "\n").trim();
   if (wording.length < 200) throw httpError(400, "The contract wording is too short.");
   if (wording.length > 40000) throw httpError(400, "The contract wording is too long.");
-  if (/11314 Mundy Loss|street address of the company/i.test(wording)) {
-    throw httpError(400, "Leave the company street address out of the contract.");
-  }
   const current = currentVersion();
   if (current.body === wording) return getContractSettings();
   const next = (current.version || 0) + 1;
@@ -248,7 +245,34 @@ export function createPacket({ customerId, jobId = null, customerKind = null }, 
      AND ((? = 'contractor' AND customer_kind = 'contractor') OR (job_id IS ? OR job_id = ?))
      ORDER BY created_at DESC LIMIT 1`,
   ).get(customer.id, kind, job?.id || null, job?.id || null);
-  if (open) return { contract: mapOffice(open), reused: true };
+  if (open) {
+    // An unsigned packet picks up the latest wording. A customer signature freezes it.
+    if (open.status === "waiting_customer") {
+      const ver = currentVersion();
+      const wordingChanged = open.wording !== ver.body;
+      const linkWasOut = tokenAlive(open);
+      if (wordingChanged) {
+        db.prepare(
+          `UPDATE contracts SET wording = ?, version_id = ?, version_number = ?,
+             token_canceled_at = CASE WHEN ? THEN ? ELSE token_canceled_at END
+           WHERE id = ? AND status = 'waiting_customer'`,
+        ).run(ver.body, ver.id, ver.version, linkWasOut ? 1 : 0, clockIso(), open.id);
+      }
+      const next = packetRow(open.id);
+      return {
+        contract: mapOffice(next),
+        reused: true,
+        wordingUpdated: wordingChanged,
+        linkCanceled: wordingChanged && linkWasOut,
+        warning: wordingChanged && linkWasOut
+          ? "The contract wording changed. The old signing link was canceled. Make a new link."
+          : wordingChanged
+            ? "The contract wording changed. This unsigned copy now uses the latest wording."
+            : "",
+      };
+    }
+    return { contract: mapOffice(open), reused: true, wordingUpdated: false, linkCanceled: false, warning: "" };
+  }
   const ver = currentVersion();
   const defaults = fillDefaults(customer, job);
   if (!defaults.projectAddress) {
@@ -314,7 +338,7 @@ function applyCustomerSign(row, input, via) {
   const initials11 = requireInitials(input.customerInitials11, "Customer initials for section 11");
   const initials12 = requireInitials(input.customerInitials12, "Customer initials for section 12");
   const printed = text(input.printedName, 120, { required: true, label: "Printed name" });
-  const title = text(input.title, 80, { required: true, label: "Title" });
+  const title = text(input.title, 80, { required: row.customer_kind !== "homeowner", label: "Title" });
   if (!input.signature) throw httpError(400, "Sign with a finger in the box.");
   const saved = saveDataUrl(input.signature, "csign");
   const stamp = clockIso();
@@ -410,15 +434,34 @@ export function companySign(id, input, user) {
   const stamp = clockIso();
   const signedOn = companyDate(stamp, clockNow());
   const expiresOn = row.customer_kind === "contractor" ? addOneYear(signedOn) : "";
+  const preview = {
+    ...row,
+    company_initials_11: initials11,
+    company_printed_name: printed,
+    company_title: title,
+    company_signature_file: saved.filename,
+    company_signed_at: stamp,
+    signed_at: stamp,
+    signed_on: signedOn,
+    expires_on: expiresOn,
+    status: "signed",
+  };
+  let pdf;
+  try {
+    if (process.env.CONTRACT_PDF_FAIL === "1") throw new Error("pdf failed");
+    pdf = writePdf(preview, { partial: false });
+  } catch (err) {
+    throw httpError(500, "The signed PDF could not be saved. The contract was not marked signed.");
+  }
   db.prepare(
     `UPDATE contracts SET company_initials_11=?, company_printed_name=?, company_title=?,
-      company_signature_file=?, company_signed_at=?, signed_at=?, signed_on=?, expires_on=?, status='signed'
-     WHERE id=?`,
-  ).run(initials11, printed, title, saved.filename, stamp, stamp, signedOn, expiresOn, id);
-  const signed = packetRow(id);
-  const pdf = writePdf(signed, { partial: false });
-  db.prepare("UPDATE contracts SET pdf_file = ?, pdf_sha256 = ? WHERE id = ?").run(pdf.filename, pdf.sha, id);
-  return { contract: mapOffice(packetRow(id)), signedBy: user?.name || "" };
+      company_signature_file=?, company_signed_at=?, signed_at=?, signed_on=?, expires_on=?, status='signed',
+      pdf_file=?, pdf_sha256=?
+     WHERE id=? AND status='needs_company'`,
+  ).run(initials11, printed, title, saved.filename, stamp, stamp, signedOn, expiresOn, pdf.filename, pdf.sha, id);
+  const done = packetRow(id);
+  if (done.status !== "signed" || !done.pdf_file) throw httpError(500, "The signed PDF could not be saved. The contract was not marked signed.");
+  return { contract: mapOffice(done), signedBy: user?.name || "" };
 }
 
 export function publicPacket(token) {
@@ -437,12 +480,10 @@ export function publicCopy(copyToken) {
   const hash = hashToken(raw);
   const row = db.prepare("SELECT * FROM contracts WHERE copy_token_hash = ?").get(hash);
   if (!row) throw httpError(404, "That copy link is not active.");
-  if (row.copy_token_used_at) throw httpError(404, "That copy link is not active.");
   if (row.copy_token_expires_at && row.copy_token_expires_at < clockIso()) throw httpError(404, "That copy link is not active.");
   const file = row.status === "signed" ? row.pdf_file : row.customer_pdf_file;
   const full = file && safeUploadPath(file);
   if (!full) throw httpError(404, "That copy is not ready.");
-  db.prepare("UPDATE contracts SET copy_token_used_at = ? WHERE id = ?").run(clockIso(), row.id);
   return { filePath: full, filename: `haul-it-all-pros-contract.pdf` };
 }
 
@@ -493,8 +534,8 @@ function signedCoverage(signed, today) {
   const expires = signed.expires_on;
   if (!expires || today >= expires) return { current: false, code: "expired", label: "Expired", expiresOn: expires, signedOn: signed.signed_on, contractId: signed.id };
   const soon = addDays(today, 30);
-  if (expires <= soon) return { current: true, code: "expiring", label: "Expiring soon", expiresOn: expires, signedOn: signed.signed_on, contractId: signed.id, untilLabel: `Signed until ${expires}` };
-  return { current: true, code: "signed", label: `Signed until ${expires}`, expiresOn: expires, signedOn: signed.signed_on, contractId: signed.id };
+  if (expires <= soon) return { current: true, code: "expiring", label: "Expiring soon", expiresOn: expires, signedOn: signed.signed_on, contractId: signed.id, untilLabel: `Signed until ${formatContractDate(expires)}` };
+  return { current: true, code: "signed", label: `Signed until ${formatContractDate(expires)}`, expiresOn: expires, signedOn: signed.signed_on, contractId: signed.id };
 }
 
 export function contractorStatus(customer, { today = todayPacific() } = {}) {
@@ -503,8 +544,14 @@ export function contractorStatus(customer, { today = todayPacific() } = {}) {
   const signed = latestSignedContractor(customer.id);
   const coverage = signedCoverage(signed, today);
   const open = openPacket(customer.id, null, "contractor");
-  if (open?.status === "waiting_customer") return { ...coverage, code: "waiting_customer", label: "Waiting on customer", contractId: open.id };
-  if (open?.status === "needs_company") return { ...coverage, code: "needs_company", label: "Needs your signature", contractId: open.id };
+  if (open?.status === "waiting_customer") {
+    const label = coverage.current ? `${coverage.untilLabel || coverage.label} · Waiting on customer` : "Waiting on customer";
+    return { ...coverage, code: "waiting_customer", label, contractId: open.id };
+  }
+  if (open?.status === "needs_company") {
+    const label = coverage.current ? `${coverage.untilLabel || coverage.label} · Needs your signature` : "Needs your signature";
+    return { ...coverage, code: "needs_company", label, contractId: open.id };
+  }
   return coverage;
 }
 
@@ -550,14 +597,32 @@ export function driverContractView(job) {
   };
 }
 
-export function statusBoard({ filter = "" } = {}) {
+export function formatContractDate(iso) {
+  if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return iso || "";
+  const [y, m, d] = iso.split("-").map(Number);
+  return new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" }).format(new Date(Date.UTC(y, m - 1, d)));
+}
+
+function customerHasLiveWork(customerId, today) {
+  const upcoming = db.prepare(
+    `SELECT 1 FROM jobs WHERE customer_id = ? AND status IN ('scheduled','en_route') AND scheduled_date >= ? LIMIT 1`,
+  ).get(customerId, today);
+  if (upcoming) return true;
+  return !!db.prepare(
+    `SELECT 1 FROM dumpsters WHERE customer_id = ? AND status = 'on_site' AND retired = 0 LIMIT 1`,
+  ).get(customerId);
+}
+
+export function statusBoard({ filter = "", q = "" } = {}) {
   const today = todayPacific();
   const customers = db.prepare("SELECT * FROM customers ORDER BY name COLLATE NOCASE").all();
   const rows = [];
   for (const c of customers) {
     const kind = c.customer_kind || "not_set";
+    const live = customerHasLiveWork(c.id, today);
     if (kind === "contractor" || kind === "not_set") {
-      const st = kind === "contractor" ? contractorStatus(c, { today }) : { code: "not_signed", label: "Not signed" };
+      const st = kind === "contractor" ? contractorStatus(c, { today }) : { code: "not_signed", label: "Not signed", current: false };
+      const statusLabel = st.code === "signed" || st.code === "expiring" ? (st.untilLabel || st.label) : st.label;
       rows.push({
         customerId: c.id,
         customerName: c.name,
@@ -565,18 +630,22 @@ export function statusBoard({ filter = "" } = {}) {
         jobId: null,
         jobLabel: "",
         status: st.code,
-        statusLabel: st.code === "signed" || st.code === "expiring" ? (st.untilLabel || st.label) : st.label,
+        statusLabel,
         expiresOn: st.expiresOn || "",
-        contractId: st.contractId || openPacket(c.id, null, kind === "contractor" ? "contractor" : "contractor")?.id || null,
+        expiresLabel: formatContractDate(st.expiresOn || ""),
+        current: !!st.current,
+        liveWork: live,
+        contractId: st.contractId || null,
       });
     } else {
       const jobs = db.prepare(
-        `SELECT id, scheduled_date, address, job_type, status FROM jobs WHERE customer_id = ? AND status != 'cancelled' ORDER BY scheduled_date DESC`,
+        `SELECT id, scheduled_date, address, job_type, status FROM jobs
+         WHERE customer_id = ? AND status IN ('scheduled','en_route') ORDER BY scheduled_date`,
       ).all(c.id);
       if (!jobs.length) {
         rows.push({
-          customerId: c.id, customerName: c.name, customerKind: kind, jobId: null, jobLabel: "No jobs yet",
-          status: "not_signed", statusLabel: "Not signed", expiresOn: "", contractId: null,
+          customerId: c.id, customerName: c.name, customerKind: kind, jobId: null, jobLabel: live ? "Dumpster on site" : "No open jobs",
+          status: "not_signed", statusLabel: "Not signed", expiresOn: "", expiresLabel: "", current: false, liveWork: live, contractId: null,
         });
       }
       for (const job of jobs) {
@@ -586,19 +655,29 @@ export function statusBoard({ filter = "" } = {}) {
           customerName: c.name,
           customerKind: kind,
           jobId: job.id,
-          jobLabel: `${job.scheduled_date} · ${job.address}`,
+          jobLabel: `${formatContractDate(job.scheduled_date)} · ${job.address}`,
           status: st.code,
           statusLabel: st.label,
           expiresOn: "",
+          expiresLabel: "",
+          current: !!st.current,
+          liveWork: true,
           contractId: st.contractId || openPacket(c.id, job.id, "homeowner")?.id || null,
         });
       }
     }
   }
+  const needle = String(q || "").trim().toLowerCase();
+  const searched = needle ? rows.filter((r) => r.customerName.toLowerCase().includes(needle)) : rows;
   const wanted = String(filter || "");
-  const filtered = !wanted || wanted === "all" ? rows
-    : wanted === "attention" ? rows.filter((r) => !["signed"].includes(r.status))
-    : rows.filter((r) => r.status === wanted);
+  const attention = (r) => {
+    if (["waiting_customer", "needs_company", "expiring", "expired"].includes(r.status)) return true;
+    if (r.current) return false;
+    return !!r.liveWork;
+  };
+  const filtered = !wanted || wanted === "all" ? searched
+    : wanted === "attention" ? searched.filter(attention)
+    : searched.filter((r) => r.status === wanted);
   return { today, rows: filtered, counts: rows.reduce((acc, r) => { acc[r.status] = (acc[r.status] || 0) + 1; return acc; }, {}) };
 }
 

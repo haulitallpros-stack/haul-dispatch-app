@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { api } from "../api.js";
 import SignaturePad from "../components/SignaturePad.jsx";
 import { Field } from "../components/Shell.jsx";
+import ContractRead from "../components/ContractRead.jsx";
 
 export default function CompanySign({ contractId, onDone, onClose }) {
   const [contract, setContract] = useState(null);
@@ -25,12 +26,20 @@ export default function CompanySign({ contractId, onDone, onClose }) {
       <h2>Company signature</h2>
       <p>The customer has signed. Read the contract, initial section 11, and sign for Haul It All Pros LLC.</p>
       {error ? <p className="error">{error}</p> : null}
-      {contract ? <article className="contract-read">{contract.wording}</article> : null}
+      {contract ? (
+        <ContractRead
+          wording={contract.wording}
+          initials11={contract.customerInitials11}
+          initials12={contract.customerInitials12}
+          companyInitials={form.companyInitials11}
+          onCompanyInitials={(v) => setForm((f) => ({ ...f, companyInitials11: v }))}
+          customerSigned
+        />
+      ) : null}
       {contract ? (
         <p className="muted">Customer: {contract.customerPrintedName}{contract.customerTitle ? `, ${contract.customerTitle}` : ""} · initials {contract.customerInitials11} / {contract.customerInitials12}</p>
       ) : null}
       <form onSubmit={submit}>
-        <Field label="Company initials for section 11"><input value={form.companyInitials11} onChange={set("companyInitials11")} required maxLength={6} autoCapitalize="characters" /></Field>
         <Field label="Printed name"><input value={form.printedName} onChange={set("printedName")} required /></Field>
         <Field label="Title"><input value={form.title} onChange={set("title")} required /></Field>
         <SignaturePad name="company-sign" onChange={(signature) => setForm((f) => ({ ...f, signature }))} />

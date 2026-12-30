@@ -46,16 +46,36 @@ function pacificDay(iso, tz = "America/Los_Angeles") {
   }).format(d);
 }
 
-function fillWording(wording, packet) {
+function fillWording(wording, packet, { partial = false, tz = "America/Los_Angeles" } = {}) {
   let text = String(wording || "");
-  const c11 = packet.customerInitials11 || "__________";
-  const co11 = packet.companyInitials11 || "__________";
-  const c12 = packet.customerInitials12 || "__________";
+  const c11 = packet.customerInitials11 || "";
+  const co11 = packet.companyInitials11 || (partial ? "waiting" : "");
+  const c12 = packet.customerInitials12 || "";
   text = text.replace(
     /Customer initials: _{2,}\s+Company initials: _{2,}/,
     `Customer initials: ${c11}          Company initials: ${co11}`,
   );
   text = text.replace(/Customer initials: _{2,}/, `Customer initials: ${c12}`);
+  const custDate = packet.customerSignedAt ? pacificDay(packet.customerSignedAt, tz) : "";
+  const coDate = packet.companySignedAt ? pacificDay(packet.companySignedAt, tz) : (partial ? "waiting" : "");
+  const custName = [packet.customerPrintedName, packet.customerTitle].filter(Boolean).join(", ");
+  const coName = [packet.companyPrintedName, packet.companyTitle].filter(Boolean).join(", ");
+  text = text.replace(
+    /Customer signature: _{2,}\s+Date: _{2,}/,
+    `Customer signature: signed          Date: ${custDate}`,
+  );
+  text = text.replace(
+    /Printed name and title: _{2,}/,
+    `Printed name and title: ${custName}`,
+  );
+  text = text.replace(
+    /Haul It All Pros LLC: _{2,}\s+Date: _{2,}/,
+    `Haul It All Pros LLC: ${partial ? "waiting for company signature" : "signed"}    Date: ${coDate}`,
+  );
+  text = text.replace(
+    /Printed name and title: _{2,}/,
+    `Printed name and title: ${partial ? "waiting for company signature" : coName}`,
+  );
   return text;
 }
 
@@ -84,7 +104,12 @@ export function buildContractPdf(packet, { tz = "America/Los_Angeles", partial =
   };
 
   newPage();
-  const wording = fillWording(packet.wording, packet);
+  if (partial) {
+    writeLines("WAITING FOR THE COMPANY'S SIGNATURE", { size: 12, bold: true, leading: 16 });
+    writeLines("The customer has signed. This copy is not complete until Haul It All Pros LLC signs.", { size: 10, leading: 13 });
+    y -= 8;
+  }
+  const wording = fillWording(packet.wording, packet, { partial, tz });
   const blocks = wording.split("\n");
   // Title
   writeLines(blocks[0] || "MASTER DUMPSTER SERVICE AGREEMENT", { size: 14, bold: true, leading: 18 });

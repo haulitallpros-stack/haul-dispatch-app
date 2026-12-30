@@ -65,6 +65,16 @@ export default function App() {
   if (user === undefined) return <div className="boot">Loading the yard…</div>;
   if (!user) return <Login onLogin={setUser} />;
   if (path.startsWith("/dvir/")) return <DvirPrint id={path.split("/")[2]} />;
+  // In-person signing covers the office app so the customer cannot open other customers.
+  if (path.startsWith("/sign-here/")) {
+    return (
+      <SignContract
+        inPerson
+        contractId={path.split("/")[2]}
+        onHandBack={() => { window.location.assign("/contracts"); }}
+      />
+    );
+  }
   const switchView = async (view) => {
     try {
       const d = await api("/api/auth/view", { method: "POST", body: { view } });

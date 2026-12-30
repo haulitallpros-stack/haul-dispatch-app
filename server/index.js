@@ -888,7 +888,7 @@ app.post("/api/public/contracts/:token/sign", (req, res, next) => {
 
 app.get("/api/contracts/status", requireAdmin, (req, res) => {
   contracts.ensureReminders();
-  res.json(contracts.statusBoard({ filter: String(req.query.filter || "") }));
+  res.json(contracts.statusBoard({ filter: String(req.query.filter || ""), q: String(req.query.q || "") }));
 });
 app.get("/api/contracts/settings", requireAdmin, (_req, res) => res.json(contracts.getContractSettings()));
 app.post("/api/contracts/settings/wording", requireAdmin, (req, res) => {

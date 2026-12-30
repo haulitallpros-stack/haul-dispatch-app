@@ -235,7 +235,7 @@ function ContractSettings({ onError, onNote }) {
     <section className="report-card" aria-label="Contract wording">
       <h2>Contract wording</h2>
       {!data.attorneyReviewed ? <p className="banner" role="status">An attorney has not reviewed this contract yet. You can still use it. Changes are likely.</p> : <p className="muted">Marked as reviewed by an attorney.</p>}
-      <p className="muted">Saving creates a new version. Signed copies keep the wording that was signed. Leave the company street address out.</p>
+      <p className="muted">Saving creates a new version. Signed copies keep the wording that was signed.</p>
       <label className="field">Current version {data.version}
         <textarea className="contract-edit" value={wording} onChange={(e) => setWording(e.target.value)} rows={16} />
       </label>

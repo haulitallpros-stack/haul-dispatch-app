@@ -124,7 +124,7 @@ try {
   assert(addOneYear("2028-02-29") === "2029-02-28", "Feb 29 plus one year lands on Feb 28");
   assert(addOneYear("2027-02-28") === "2028-02-28", "Feb 28 plus one year stays Feb 28");
   assert(APPROVED_CONTRACT_WORDING.startsWith("MASTER DUMPSTER SERVICE AGREEMENT"), "approved wording is seeded");
-  assert(!/11314|Mundy Loss/.test(APPROVED_CONTRACT_WORDING), "approved wording has no company street address");
+  assert(APPROVED_CONTRACT_WORDING.includes("Haul It All Pros LLC"), "approved wording keeps the company name");
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "haul-contracts-"));
   const boot = await startServer(dir, { CONTRACT_NOW: "2028-03-01T07:30:00.000Z" });
@@ -172,6 +172,17 @@ try {
   assert((await anon("/api/public/contracts/not-a-token")).status === 404, "short signing link refused");
 
   const packet = await readyContractor(admin, customerId);
+  const linkEarly = await admin(`/api/contracts/${packet.id}/link`, { method: "POST", body: {} });
+  const editedEarly = APPROVED_CONTRACT_WORDING + "\nUpdated office wording for the next unsigned copy.";
+  await admin("/api/contracts/settings/wording", { method: "POST", body: { wording: editedEarly } });
+  const refreshed = await admin("/api/contracts", { method: "POST", body: { customerId, customerKind: "contractor" } });
+  assert(refreshed.data.contract.id === packet.id, "unsigned contract is reused");
+  assert(refreshed.data.contract.wording === editedEarly, "unsigned contract picks up the latest wording");
+  assert(refreshed.data.linkCanceled === true, "an outstanding link is canceled when wording changes");
+  assert((await anon(`/api/public/contracts/${linkEarly.data.token}`)).status === 404, "the old link no longer opens");
+  await admin("/api/contracts/settings/wording", { method: "POST", body: { wording: APPROVED_CONTRACT_WORDING } });
+  const restored = await admin("/api/contracts", { method: "POST", body: { customerId, customerKind: "contractor" } });
+  assert(restored.data.contract.wording === APPROVED_CONTRACT_WORDING, "restoring wording updates the unsigned copy again");
   const issued = await admin(`/api/contracts/${packet.id}/link`, { method: "POST", body: {} });
   assert(issued.status === 200 && /^[a-f0-9]{64}$/.test(issued.data.token), "long random signing token");
   const token = issued.data.token;
@@ -186,7 +197,9 @@ try {
   assert((await anon(`/api/public/contracts/${token}/sign`, { method: "POST", body: customerSign })).status === 404, "used signing link cannot sign again");
   const copy = await anon(`/api/public/contracts/copy/${signed.data.copyToken}`, { buffer: true });
   assert(copy.status === 200 && copy.buf.subarray(0, 4).toString() === "%PDF", "customer can download a copy right after signing");
-  assert((await anon(`/api/public/contracts/copy/${signed.data.copyToken}`)).status === 404, "copy link works once");
+  const copyAgain = await anon(`/api/public/contracts/copy/${signed.data.copyToken}`, { buffer: true });
+  assert(copyAgain.status === 200 && copyAgain.buf.subarray(0, 4).toString() === "%PDF", "copy link still works during the 20 minute window");
+  assert(copy.buf.toString("latin1").includes("WAITING FOR THE COMPANY"), "customer copy says it is waiting for the company signature");
 
   const waiting = await admin(`/api/contracts/${packet.id}`);
   assert(waiting.data.contract.status === "needs_company", "after customer signs, company still needs to sign");
@@ -200,11 +213,14 @@ try {
   const pdfText = pdf1.buf.toString("latin1");
   assert(pdfText.includes("MASTER DUMPSTER SERVICE AGREEMENT"), "PDF keeps the signed wording");
   assert(pdfText.includes("Signing record"), "PDF includes a signing record");
+  assert(!/Customer signature: _{3,}/.test(pdfText) && !/Printed name and title: _{3,}/.test(pdfText), "signed PDF has no empty signature blanks");
+  assert(pdfText.includes("Customer initials: AS") && pdfText.includes("Company initials: HA"), "signed PDF shows initials in sections 11 and 12");
+  assert(pdfText.includes("Alex Sample") && pdfText.includes("Harrison Sample"), "signed PDF shows printed names");
   const sha1 = company.data.contract.pdfUrl;
 
   const edited = APPROVED_CONTRACT_WORDING + "\nOffice note: later wording change.";
   const saved = await admin("/api/contracts/settings/wording", { method: "POST", body: { wording: edited } });
-  assert(saved.data.version === 2, "saving wording creates a new version");
+  assert(saved.data.version > 1, "saving wording creates a new version");
   const pdf2 = await admin(`/api/contracts/${packet.id}/pdf`, { buffer: true });
   assert(Buffer.compare(pdf1.buf, pdf2.buf) === 0, "signed PDF stays the same after wording changes");
   const frozen = await admin(`/api/contracts/${packet.id}`);
@@ -223,7 +239,8 @@ try {
   await admin(`/api/customers/${home.customerId}`, { method: "PATCH", body: { customerKind: "homeowner" } });
   const homePacket = await admin("/api/contracts", { method: "POST", body: { customerId: home.customerId, jobId: home.id, customerKind: "homeowner" } });
   assert(homePacket.status === 201, "homeowner packet is tied to the job");
-  const inPerson = await admin(`/api/contracts/${homePacket.data.contract.id}/customer-sign`, { method: "POST", body: { ...customerSign, customerName: "Sample Homeowner" } });
+  const inPerson = await admin(`/api/contracts/${homePacket.data.contract.id}/customer-sign`, { method: "POST", body: { ...customerSign, customerName: "Sample Homeowner", title: "" } });
+  assert(inPerson.status === 200, "homeowner title is optional");
   assert(inPerson.status === 200 && inPerson.data.contract.status === "needs_company", "in-person customer signing works");
   const homeDone = await admin(`/api/contracts/${homePacket.data.contract.id}/company-sign`, { method: "POST", body: companySign });
   assert(homeDone.data.contract.status === "signed" && !homeDone.data.contract.expiresOn, "homeowner contract covers that job, not a year");
@@ -299,6 +316,71 @@ try {
     if (r.status === 429) { limited = true; break; }
   }
   assert(limited, "signing link is rate limited");
+
+  // Attention list, search, driver file routes, site notes, and PDF failure
+  const lonely = await admin("/api/customers", { method: "POST", body: { name: "Sample No Jobs" } });
+  const attention = await admin("/api/contracts/status?filter=attention");
+  assert(!attention.data.rows.some((r) => r.customerId === lonely.data.customer.id), "a customer with no upcoming job or can on site stays off Needs attention");
+  const all = await admin("/api/contracts/status?filter=all&q=Sample%20No%20Jobs");
+  assert(all.data.rows.some((r) => r.customerId === lonely.data.customer.id), "All plus name search still finds that customer");
+  const finishedHome = await admin("/api/contracts/status?filter=all");
+  assert(!finishedHome.data.rows.some((r) => r.customerKind === "homeowner" && /done|finished/i.test(r.jobLabel || "")), "finished homeowner jobs are not listed as needing a contract");
+
+  await admin(`/api/customers/${customerId}`, { method: "PATCH", body: { siteAccessNotes: "Gate code 2468" } });
+  const officeJob = (await admin("/api/state")).data.jobs.find((j) => j.id === drop.id);
+  assert(officeJob.siteAccessNotes === "Gate code 2468", "office job carries site access notes");
+
+  const signedPdf = await admin(`/api/contracts/${packet.id}/pdf`, { buffer: true });
+  assert(signedPdf.status === 200, "office can still open the signed PDF");
+  assert((await driver(`/api/contracts/${packet.id}/pdf`)).status === 403, "driver cannot open a signed contract PDF");
+  const docsNow = await admin(`/api/customers/${customerId}/documents?history=1`);
+  const docId = docsNow.data.documents[0]?.id;
+  assert(docId, "paperwork exists for the access check");
+  assert((await driver(`/api/customer-documents/${docId}/file`)).status === 403, "driver cannot open customer paperwork");
+  assert((await driver(`/api/files/${packet.id}`)).status === 404, "attachment route does not serve a contract id");
+  assert((await anon(`/api/contracts/${packet.id}/pdf`)).status === 401, "signed-out user cannot open a contract PDF");
+
+  // Driver route after a completed pre-trip shows site access notes.
+  const mariaRouteLocked = await driver("/api/my/route");
+  if (mariaRouteLocked.data.pretripLock?.locked) {
+    const checklist = (await driver("/api/checklist")).data.items.filter((i) => i.active !== false);
+    const png = SIG;
+    await driver("/api/inspections", { method: "POST", body: {
+      truckId: "truck-1",
+      odometer: 12000,
+      signatureName: "Maria Santos",
+      signatureImage: png,
+      confirmed: true,
+      esignConsent: true,
+      reviewedDefectIds: (mariaRouteLocked.data.dvirReview?.["truck-1"] || []).map((d) => d.id),
+      reviewConfirmed: true,
+      reviewSignatureImage: png,
+      results: checklist.map((item) => ({ itemId: item.id, result: "pass", note: "" })),
+    } });
+  }
+  const mariaRoute = await driver("/api/my/route");
+  assert(!mariaRoute.data.pretripLock?.locked && (mariaRoute.data.jobs || []).length > 0, "driver loads show after the pre-trip");
+  const routeJob = (mariaRoute.data.jobs || []).find((j) => j.customerId);
+  assert(routeJob, "driver route has a customer job");
+  await admin(`/api/customers/${routeJob.customerId}`, { method: "PATCH", body: { siteAccessNotes: "Gate code 2468" } });
+  const mariaRoute2 = await driver("/api/my/route");
+  const shown = (mariaRoute2.data.jobs || []).find((j) => j.id === routeJob.id);
+  assert(shown?.siteAccessNotes === "Gate code 2468", "driver view shows site access notes after the pre-trip");
+
+  const failDir = fs.mkdtempSync(path.join(os.tmpdir(), "haul-contracts-pdf-"));
+  const failBoot = await startServer(failDir, { CONTRACT_NOW: "2028-03-01T07:30:00.000Z", CONTRACT_PDF_FAIL: "1" });
+  const failAdmin = client(`http://127.0.0.1:${failBoot.port}`);
+  await failAdmin("/api/auth/login", { method: "POST", body: { username: "admin", password: process.env.ADMIN_PASSWORD || "dispatch" } });
+  const failState = await failAdmin("/api/state");
+  const failDrop = failState.data.jobs.find((j) => j.jobType === "dropoff" && j.customerId);
+  await failAdmin(`/api/customers/${failDrop.customerId}`, { method: "PATCH", body: { customerKind: "contractor" } });
+  const failPacket = await failAdmin("/api/contracts", { method: "POST", body: { customerId: failDrop.customerId, customerKind: "contractor" } });
+  await failAdmin(`/api/contracts/${failPacket.data.contract.id}/customer-sign`, { method: "POST", body: customerSign });
+  const failSign = await failAdmin(`/api/contracts/${failPacket.data.contract.id}/company-sign`, { method: "POST", body: companySign });
+  assert(failSign.status === 500, "PDF failure is reported");
+  const failAfter = await failAdmin(`/api/contracts/${failPacket.data.contract.id}`);
+  assert(failAfter.data.contract.status === "needs_company" && !failAfter.data.contract.hasPdf, "PDF failure does not mark the contract signed");
+  failBoot.child.kill();
 
   // Backup includes new files
   const backup = await admin("/api/admin/backup", { buffer: true });
