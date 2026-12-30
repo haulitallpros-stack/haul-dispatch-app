@@ -8,6 +8,7 @@ const LINKS = [
   ["/ ", "Dispatch"],
   ["/calendar", "Calendar"],
   ["/jobs", "Jobs"],
+  ["/repeats", "Repeats"],
   ["/dumpsters", "Dumpsters"],
   ["/map", "Map"],
   ["/facilities", "Facilities"],

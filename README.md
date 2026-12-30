@@ -146,6 +146,14 @@ Run the same image anywhere: `docker build -t haul-it-all . && docker run -p 300
 The app is an installable web app named **Haul It All Pros**, with 192 and 512 px logo icons, a maskable icon, and the charcoal theme color. It meets the install criteria over HTTPS (manifest with name, icons and `start_url`, standalone display, and a service worker). Android Chrome shows "Install app". On iPhone, open the site in Safari, tap Share, then Add to Home Screen. It will not install from plain `http://` (except `localhost`), which is another reason to deploy with the Render HTTPS address.
 
 
+## Repeat jobs
+
+Office only. On **New job** or **Edit**, set Repeat to every week, every 2 weeks, or every month, with an optional end date. Upcoming jobs are created 12 weeks ahead and show on Dispatch, Jobs, and Calendar. **Repeats** in the menu lists every series so you can pause, change, or stop it.
+
+Changing, moving, or canceling a repeating job asks whether it is just that date or that date and the ones after it. Finished jobs are never rewritten. Later jobs copy the customer, site, type, size, and notes. They do not copy photos, tickets, weights, completion, or a reserved can. A repeating swap uses whichever can is on that site when the day comes.
+
+Dates follow the company Pacific calendar, including month-end days and daylight saving. If the server was down, missed past dates are not dumped onto the board; today and the weeks ahead are filled in. The same occurrence is never created twice.
+
 ## Cancel or delete a load
 
 - **Cancel** is on each stop card (home/dispatch board), the Jobs list, the Edit stop drawer, and the driver stop card. It asks for confirmation and an optional reason.

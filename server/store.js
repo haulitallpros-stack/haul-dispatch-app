@@ -8,6 +8,7 @@ import { snapshotBeforeEffect, clearSnapshots, listCanChanges, logCompletionCanC
 import { geocode, reverseGeocode } from "./geocode.js";
 import { removeUpload, safeUploadPath, saveCertificateDataUrl, saveDataUrl } from "./files.js";
 import { listCustomers, mapSite } from "./customers.js";
+import * as repeats from "./repeats.js";
 import {
   COMPANY,
   DUMPSTER_STATUSES,
@@ -256,6 +257,8 @@ SELECT
   j.site_id, j.site_label, j.po_number, cs.label AS site_current_label, cs.status AS site_status,
   j.material_id,
   j.arrived_at, j.issue_reason, j.issue_note, j.issue_at, j.issue_by, j.issue_photo_id,
+  j.series_id, j.occurrence_date, j.series_detached,
+  js.freq AS series_freq, js.status AS series_status, js.end_date AS series_end_date,
   s.yards AS size_yards, s.label AS size_label,
   d.name AS driver_name,
   t.name AS truck_name, t.type AS truck_type, t.status AS truck_status,
@@ -272,6 +275,7 @@ LEFT JOIN dumpsters ed ON ed.id = j.empty_dumpster_id
 LEFT JOIN facilities f ON f.id = j.facility_id
 LEFT JOIN yards ry ON ry.id = j.return_yard_id
 LEFT JOIN yards ty ON ty.id = t.yard_id
+LEFT JOIN job_series js ON js.id = j.series_id
 `;
 
 function mapTruck(r) {
@@ -442,6 +446,13 @@ function mapJob(r) {
     createdAt: r.created_at,
     updatedAt: r.updated_at,
     arrivedAt: r.arrived_at || null,
+    seriesId: r.series_id || null,
+    occurrenceDate: r.occurrence_date || null,
+    seriesDetached: !!r.series_detached,
+    repeatFreq: r.series_freq || null,
+    repeatLabel: r.series_freq ? repeats.repeatLabel(r.series_freq) : "",
+    seriesStatus: r.series_status || null,
+    seriesEndDate: r.series_end_date || "",
     issue: r.issue_reason ? {
       reason: r.issue_reason,
       reasonLabel: ISSUE_REASONS[r.issue_reason] || "Couldn't complete",
@@ -1114,9 +1125,22 @@ function nextRouteOrder(date, driverId) {
   return row.m + 1;
 }
 
+function clientJobId(input) {
+  const raw = String(input?.id || "").trim();
+  if (!raw) return randomUUID();
+  if (!/^[A-Za-z0-9._:-]{8,80}$/.test(raw)) throw httpError(400, "Job id is not valid.");
+  return raw;
+}
+
 export async function createJob(input) {
+  const id = clientJobId(input);
+  const already = db.prepare("SELECT id FROM jobs WHERE id = ?").get(id);
+  if (already) {
+    const row = db.prepare("SELECT * FROM jobs WHERE id = ?").get(id);
+    if (!row.series_id && (input.repeatFreq || input.freq)) repeats.startSeriesFromJob(row, input);
+    return { job: jobById(id), effect: null, warning: null, duplicate: true };
+  }
   const fields = await jobFields(input, null);
-  const id = randomUUID();
   const stamp = nowIso();
   db.prepare(
     `INSERT INTO jobs (
@@ -1131,6 +1155,11 @@ export async function createJob(input) {
   const warning = [availabilityWarning(fields), canBookingWarning(id, fields)].filter(Boolean).join(" ") || null;
   db.prepare("UPDATE jobs SET request_token = ?, customer_id = ?, site_id = ?, site_label = ?, po_number = ?, empty_dumpster_id = ? WHERE id = ?").run(randomBytes(9).toString("hex"), fields.customerId, fields.siteId, fields.siteLabel, fields.poNumber, fields.emptyDumpsterId || null, id);
   db.prepare("UPDATE jobs SET return_yard_id = ? WHERE id = ?").run(fields.returnYardId, id);
+  if (input.hourlyRate != null && input.hourlyRate !== "" && fields.hourlyRate != null) {
+    db.prepare("UPDATE jobs SET hourly_rate = ? WHERE id = ?").run(fields.hourlyRate, id);
+  }
+  const created = db.prepare("SELECT * FROM jobs WHERE id = ?").get(id);
+  if (input.repeatFreq || input.freq) repeats.startSeriesFromJob(created, { ...input, scheduledDate: fields.scheduledDate });
   changed();
   return { job: jobById(id), effect: null, warning };
 }
@@ -1139,6 +1168,7 @@ export async function updateJob(id, input, user) {
   const existing = db.prepare("SELECT * FROM jobs WHERE id = ?").get(id);
   if (!existing) throw httpError(404, "Job not found.");
   if (existing.status === "cancelled" && user.role === "driver") throw httpError(409, "This stop was canceled by the office.");
+  repeats.requireScope(existing, input, user);
   if (user.role === "driver") {
     if (existing.driver_id !== user.driverId) throw httpError(403, "That stop is on someone else's route.");
     const allowed = new Set(["status", "driverNotes", "facilityId", "dumpsterNumber", "emptyDumpsterNumber", "proof", "arrived", "materialId", "dropLat", "dropLng"]);
@@ -1340,6 +1370,8 @@ export async function updateJob(id, input, user) {
     db.exec("ROLLBACK");
     throw err;
   }
+  const updatedRow = db.prepare("SELECT * FROM jobs WHERE id = ?").get(id);
+  if (user.role === "admin") repeats.afterOfficeJobUpdate(existing, updatedRow, input, user);
   changed();
   const warning = nextStatus === "done" || nextStatus === "cancelled" ? null : canBookingWarning(id, fields);
   return { job: jobById(id), effect, ...(warning ? { warning } : {}) };
@@ -2407,6 +2439,7 @@ export function deleteAttachment(id, user) {
 }
 
 export function state(date) {
+  repeats.generateRepeats();
   const today = companyToday();
   const day = date ? assertDate(date, "Date") : today;
   const jobs = listJobs(day);
@@ -2489,6 +2522,7 @@ export function tonnageAverages() {
 }
 
 export function driverRoute(driverId, date) {
+  repeats.generateRepeats();
   const today = companyToday();
   const day = date ? assertDate(date, "Date") : today;
   const driver = listDrivers().find((item) => item.id === driverId);
@@ -3421,6 +3455,7 @@ export function cancelJob(id, input, user) {
   const row = db.prepare("SELECT * FROM jobs WHERE id = ?").get(id);
   if (!row) throw httpError(404, "That load no longer exists.");
   if (user.role === "driver" && row.driver_id !== user.driverId) throw httpError(403, "That stop is on someone else's route.");
+  repeats.beforeOfficeCancel(row, input, user);
   if (row.status === "cancelled") return { job: jobById(id), warning: null, released: [] };
   const reason = text(input?.reason, 300, { label: "Reason" });
   const done = row.status === "done" || !!row.effect_applied;
@@ -3438,6 +3473,7 @@ export function cancelJob(id, input, user) {
     releaseMain ? 1 : 0, releaseEmpty ? 1 : 0, nowIso(), id,
   );
   clearIssueColumns(id);
+  repeats.afterCancel(row, input, user);
   changed();
   const released = [releaseMain, releaseEmpty].map(canNumber).filter(Boolean);
   const warning = done
@@ -3457,6 +3493,7 @@ export function restoreJob(id, user) {
        dumpster_id=COALESCE(dumpster_id, released_dumpster_id), empty_dumpster_id=COALESCE(empty_dumpster_id, released_empty_dumpster_id),
        released_dumpster_id=NULL, released_empty_dumpster_id=NULL, updated_at=? WHERE id=?`,
   ).run(back, nowIso(), id);
+  repeats.afterRestore(row);
   changed();
   return { job: jobById(id) };
 }
@@ -3487,6 +3524,7 @@ export function deleteJob(id, input, user) {
     db.prepare("DELETE FROM time_segments WHERE job_id = ?").run(id);
     db.prepare("DELETE FROM job_requests WHERE job_id = ?").run(id);
     db.prepare("DELETE FROM jobs WHERE id = ?").run(id);
+    repeats.afterDelete(row);
     db.exec("COMMIT");
   } catch (err) {
     db.exec("ROLLBACK");

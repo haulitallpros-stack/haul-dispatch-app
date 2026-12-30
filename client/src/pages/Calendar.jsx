@@ -47,7 +47,7 @@ function buildDays(data) {
 }
 
 function entryLabel(e) {
-  if (e.kind === "job") return `${e.job.customerName} · ${jobLabel(e.job.jobType)}`;
+  if (e.kind === "job") return `${e.job.customerName} · ${jobLabel(e.job.jobType)}${e.job.repeatLabel ? " · repeats" : ""}`;
   if (e.kind === "request") return `Request: ${e.request.name}`;
   if (e.kind === "cert") return `Cert expires: ${e.cert.facilityName}`;
   return `${e.item.startTime ? `${fmtTime(e.item.startTime)} ` : ""}${e.item.title}`;
@@ -231,7 +231,7 @@ export default function Calendar({ navigate, onOpenJob }) {
               <li key={e.key} className={`cal-agenda-item ${e.kind}`}>
                 {e.kind === "job" ? (
                   <button type="button" className="cal-agenda-btn" onClick={() => onOpenJob({ jobId: e.job.id })}>
-                    <span className="cal-kind job">Job · {jobLabel(e.job.jobType)}{e.job.status === "cancelled" ? " · Cancelled" : e.job.status === "done" ? " · Done" : ""}</span>
+                    <span className="cal-kind job">Job · {jobLabel(e.job.jobType)}{e.job.repeatLabel ? ` · ${e.job.repeatLabel}` : ""}{e.job.status === "cancelled" ? " · Cancelled" : e.job.status === "done" ? " · Done" : ""}</span>
                     <strong>{e.job.customerName}</strong>
                     <span className="muted">{[e.job.siteName && e.job.siteName !== "Job site" ? e.job.siteName : "", e.job.siteAddress].filter(Boolean).join(" · ")}</span>
                     <span className="muted">{[e.job.canSize, e.job.driverName || "Unassigned"].filter(Boolean).join(" · ")}</span>

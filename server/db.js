@@ -936,3 +936,44 @@ if (
   }
   db.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES ('sample_leed_docs_seeded', '1')").run();
 }
+
+// Repeating jobs. Additive only: new tables plus nullable columns on jobs. Existing rows stay as they are.
+db.exec(`CREATE TABLE IF NOT EXISTS job_series (
+  id TEXT PRIMARY KEY,
+  status TEXT NOT NULL CHECK(status IN ('active','paused','stopped')),
+  freq TEXT NOT NULL CHECK(freq IN ('weekly','biweekly','monthly')),
+  anchor_date TEXT NOT NULL,
+  end_date TEXT,
+  customer_name TEXT NOT NULL,
+  customer_phone TEXT NOT NULL DEFAULT '',
+  address TEXT NOT NULL,
+  lat REAL,
+  lng REAL,
+  job_type TEXT NOT NULL,
+  size_id TEXT,
+  notes TEXT NOT NULL DEFAULT '',
+  driver_id TEXT,
+  truck_id TEXT,
+  facility_id TEXT,
+  customer_id TEXT,
+  site_id TEXT,
+  site_label TEXT NOT NULL DEFAULT '',
+  po_number TEXT NOT NULL DEFAULT '',
+  return_yard_id TEXT,
+  hourly_rate REAL,
+  sample INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+)`);
+db.exec(`CREATE TABLE IF NOT EXISTS job_series_skips (
+  series_id TEXT NOT NULL,
+  occurrence_date TEXT NOT NULL,
+  reason TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (series_id, occurrence_date)
+)`);
+ensureColumn("jobs", "series_id", "TEXT");
+ensureColumn("jobs", "occurrence_date", "TEXT");
+ensureColumn("jobs", "series_detached", "INTEGER NOT NULL DEFAULT 0");
+db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_series_occurrence ON jobs(series_id, occurrence_date) WHERE series_id IS NOT NULL AND occurrence_date IS NOT NULL");
+db.exec("CREATE INDEX IF NOT EXISTS idx_jobs_series ON jobs(series_id)");

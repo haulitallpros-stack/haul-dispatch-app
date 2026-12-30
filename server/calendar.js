@@ -3,6 +3,7 @@
 import { randomBytes } from "node:crypto";
 import { db } from "./db.js";
 import { httpError, nowIso } from "./util.js";
+import { generateRepeats, repeatLabel } from "./repeats.js";
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
@@ -105,11 +106,14 @@ export function calendarRange(query = {}) {
   if (end < start) throw httpError(400, "The end date is before the start date.");
   const days = (Date.parse(`${end}T00:00:00Z`) - Date.parse(`${start}T00:00:00Z`)) / 86400000;
   if (days > 62) throw httpError(400, "Choose a range of 62 days or less.");
+  generateRepeats();
 
   const jobs = db.prepare(`
     SELECT j.id, j.scheduled_date, j.job_type, j.status, j.customer_name, j.address, j.notes, j.site_label,
+      j.series_id, js.freq AS series_freq,
       s.label AS site_name, z.label AS size_label, z.yards AS size_yards, d.name AS driver_name
     FROM jobs j
+    LEFT JOIN job_series js ON js.id = j.series_id
     LEFT JOIN customer_sites s ON s.id = j.site_id
     LEFT JOIN sizes z ON z.id = j.size_id
     LEFT JOIN drivers d ON d.id = j.driver_id
@@ -126,6 +130,9 @@ export function calendarRange(query = {}) {
     canSize: r.size_label || (r.size_yards ? `${r.size_yards} yard` : ""),
     driverName: r.driver_name || "",
     notes: r.notes || "",
+    seriesId: r.series_id || null,
+    repeatFreq: r.series_freq || null,
+    repeatLabel: r.series_freq ? repeatLabel(r.series_freq) : "",
   }));
 
   const requests = db.prepare(`
