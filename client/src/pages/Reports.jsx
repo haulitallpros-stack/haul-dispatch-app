@@ -101,6 +101,87 @@ function LoadInsights({ insights, label, fileKey }) {
   );
 }
 
+function DumpsterUsage({ usage, label, fileKey }) {
+  if (!usage) return null;
+  const { fleet, bySize, leastUsed, cans, definitions } = usage;
+  const enough = !!usage.historyEnough;
+  return (
+    <section className="report-card dumpster-usage" aria-label="Dumpster usage">
+      <div className="report-card-head">
+        <h2>Dumpster usage</h2>
+        <button className="btn secondary tiny no-print" type="button" disabled={!cans.length} onClick={() => downloadCsv(`haul-dumpster-usage-${fileKey}.csv`, ["Can", "Size", "Recorded loads", "Days on site", "Days idle", "Days in shop", "Days at dump", "Days unknown"], cans.map((c) => [c.number, c.sizeLabel, c.loads, c.onSiteDays, c.idleDays, c.shopDays, c.dumpDays, c.unknownDays]))}>Export CSV</button>
+      </div>
+      <p className="muted">Whether the cans are working hard enough to turn faster, or sitting idle · {label}</p>
+      {!enough ? (
+        <p className="banner usage-warn" role="status">
+          {usage.headlineNote || "Not enough history yet."} Unknown days are not counted as idle.
+        </p>
+      ) : null}
+      <div className="report-totals usage-totals" aria-label="Fleet usage">
+        <div className="stat"><span>Can-days in use</span><strong className={enough ? "" : "usage-need-history"}>{usage.headline || "No data"}</strong><small>{usage.headlineNote}</small></div>
+        <div className="stat"><span>Recorded loads</span><strong>{fleet.avgLoads == null ? fleet.loads : Number(fleet.avgLoads).toFixed(2)}</strong><small>{fleet.avgLoads == null ? `${fleet.loads} loads · ${fleet.cans} cans` : `${fleet.avgLoadsNote} · ${fleet.loads} loads`}</small></div>
+        <div className="stat"><span>On site / idle days</span><strong>{fleet.onSiteDays} / {fleet.idleDays}</strong><small>{fleet.knownDays} known · {fleet.unknownDays} unknown</small></div>
+      </div>
+
+      <div className="usage-least">
+        <h3>Cans that sat in the yard</h3>
+        <p className="muted">{usage.leastUsedNote}</p>
+        {leastUsed.length ? (
+          <ol>
+            {leastUsed.map((c) => (
+              <li key={c.id}><strong>{c.number}</strong> · {c.sizeLabel} · {c.wording}</li>
+            ))}
+          </ol>
+        ) : null}
+      </div>
+
+      <h3>By can size</h3>
+      {bySize.length ? (
+        <ul className="usage-size-list">
+          {bySize.map((x) => (
+            <li key={x.sizeId || "none"}>
+              <strong>{x.label}</strong>
+              <span>{x.cans} {x.cans === 1 ? "can" : "cans"} · {x.loads} recorded {x.loads === 1 ? "load" : "loads"}{x.avgLoads == null ? "" : ` · avg ${x.avgLoads.toFixed(2)}`}</span>
+              <span>{x.onSiteDays} on site · {x.idleDays} in the yard · {x.inUseLabel}{x.unknownDays ? ` · ${x.unknownDays} unknown` : ""}</span>
+            </li>
+          ))}
+        </ul>
+      ) : <p className="muted">No cans counted in this period.</p>}
+
+      <h3>Each can</h3>
+      <p className="muted">Yard days first. A can that stayed out on a job is not treated as unused. Unknown days are not idle.</p>
+      {cans.length ? (
+        <ul className="usage-can-list">
+          {cans.map((c) => (
+            <li key={c.id} className={c.idleDays > c.onSiteDays ? "least-used" : ""}>
+              <strong>{c.number}</strong> <span className="muted">{c.sizeLabel}</span>{c.retired ? <span className="muted"> · retired</span> : null}
+              {c.addedOn ? <div className="muted">Added {c.addedOn}</div> : null}
+              <div className="usage-can-metrics">
+                <span><b>{c.loads}</b> recorded {c.loads === 1 ? "load" : "loads"}</span>
+                <span><b>{c.onSiteDays}</b> on site</span>
+                <span><b>{c.idleDays}</b> in the yard</span>
+                {c.shopDays ? <span><b>{c.shopDays}</b> shop</span> : null}
+                {c.dumpDays ? <span><b>{c.dumpDays}</b> at dump</span> : null}
+                {c.unknownDays ? <span><b>{c.unknownDays}</b> unknown</span> : null}
+              </div>
+            </li>
+          ))}
+        </ul>
+      ) : <p className="muted">No cans counted in this period.</p>}
+
+      <details className="usage-defs">
+        <summary>How these numbers are counted</summary>
+        <dl>
+          {definitions.map((d) => (
+            <div key={d.id}><dt>{d.label}</dt><dd>{d.text}</dd></div>
+          ))}
+        </dl>
+        {usage.trackedFrom ? <p className="muted">Day-by-day status tracking started {usage.trackedFrom}. Earlier days use finished jobs, manual location changes, and each can's drop or yard date. Missing stretches stay unknown.</p> : null}
+      </details>
+    </section>
+  );
+}
+
 function downloadCsv(filename, header, rows) {
   const body = [header, ...rows].map((row) => row.map(csvCell).join(",")).join("\r\n");
   const blob = new Blob([`\ufeff${body}\r\n`], { type: "text/csv;charset=utf-8" });
@@ -286,6 +367,7 @@ function MonthlyReport() {
       </section>
       {byMaterial ? <ByMaterial rows={byMaterial} label={report.label} fileKey={report.month || "month"} /> : null}
       {insights ? <LoadInsights insights={insights} label={report.label} fileKey={report.month} /> : null}
+      {report.usage ? <DumpsterUsage usage={report.usage} label={report.label} fileKey={report.month || "month"} /> : null}
       <p className="muted report-note">Report days use Pacific time. Generated {new Date(report.generatedAt).toLocaleString("en-US", { timeZone: report.timezone, dateStyle: "medium", timeStyle: "short" })}.</p>
     </div>
   );
@@ -439,6 +521,7 @@ function PeriodReport({ period }) {
       <PeriodExtras report={report} byType={byType} chart={chart} cansOut={cansOut} fileKey={fileKey} />
       {report.byMaterial ? <ByMaterial rows={report.byMaterial} label={report.label} fileKey={fileKey} /> : null}
       {report.insights ? <LoadInsights insights={report.insights} label={report.label} fileKey={fileKey} /> : null}
+      {report.usage ? <DumpsterUsage usage={report.usage} label={report.label} fileKey={fileKey} /> : null}
       <p className="muted report-note">Report days use Pacific time. Generated {new Date(report.generatedAt).toLocaleString("en-US", { timeZone: report.timezone, dateStyle: "medium", timeStyle: "short" })}.</p>
     </div>
   );

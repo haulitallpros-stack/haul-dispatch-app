@@ -2,6 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { db } from "./db.js";
 import { httpError, nowIso, companyToday, companyDate, daysBetween, normAddress } from "./util.js";
+import { recordDumpsterStatus } from "./cantrack.js";
 
 const PICKUPS = new Set(["swap", "pickup_return", "straight_pickup"]);
 
@@ -22,6 +23,7 @@ function restoreState(canId, state) {
   const s = JSON.parse(state);
   db.prepare(`UPDATE dumpsters SET ${STATE_COLS.map((k) => `${k} = ?`).join(", ")}, updated_at = ? WHERE id = ?`)
     .run(...STATE_COLS.map((k) => s[k] ?? null), nowIso(), canId);
+  recordDumpsterStatus(canId, "canfix");
 }
 
 // Called right before a stop's completion moves its cans.
@@ -54,6 +56,7 @@ function sendToYard(canId) {
   db.prepare(`UPDATE dumpsters SET status='in_yard', yard_id=?, customer_name='', customer_id=NULL, address=?, lat=?, lng=?, facility_id=NULL,
     location_since=?, dropped_at=NULL, rental_started_at=NULL, site_id=NULL, updated_at=? WHERE id=?`)
     .run(y?.id || null, y?.address || "", y?.lat ?? null, y?.lng ?? null, companyToday(), nowIso(), canId);
+  recordDumpsterStatus(canId, "canfix");
 }
 
 function placeAtJob(canId, job, stamp, keepStart) {
@@ -62,6 +65,7 @@ function placeAtJob(canId, job, stamp, keepStart) {
   db.prepare(`UPDATE dumpsters SET status='on_site', yard_id=NULL, customer_name=?, address=?, lat=?, lng=?, facility_id=NULL,
     location_since=?, dropped_at=?, rental_started_at=?, updated_at=?, site_id=?, customer_id=COALESCE(?, customer_id) WHERE id=?`)
     .run(job.customer_name, job.address, job.lat, job.lng, companyDate(stamp), stamp, started, nowIso(), job.site_id || null, job.customer_id || null, canId);
+  recordDumpsterStatus(canId, "canfix");
 }
 
 function yardForJob(job) {
@@ -73,6 +77,7 @@ function sendToReturnYard(canId, job) {
   db.prepare(`UPDATE dumpsters SET status='in_yard', yard_id=?, customer_name='', customer_id=NULL, address=?, lat=?, lng=?, facility_id=NULL,
     location_since=?, dropped_at=NULL, rental_started_at=NULL, site_id=NULL, updated_at=? WHERE id=?`)
     .run(y?.id || null, y?.address || "", y?.lat ?? null, y?.lng ?? null, companyToday(), nowIso(), canId);
+  recordDumpsterStatus(canId, "canfix");
 }
 
 // Another finished stop used this can after this one: don't undo that later move.

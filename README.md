@@ -47,11 +47,17 @@ Satellite imagery defaults to the USGS National Map **USGSImageryOnly** tiles (`
 
 Every stop on the driver's phone has a **Navigate** button, and so do the dump facility and return yard lines on a stop, the driver's "Dump sites and yards" list, and the office stop details and Edit stop drawer. It opens turn-by-turn directions to the address (using the saved latitude and longitude when there is one). Apple Maps opens on iPhone and iPad, Google Maps everywhere else. The small arrow next to the button picks the other app and remembers it on that phone.
 
+## Days on site colors
+
+Office Map and Dumpsters color on-site cans by how long they have been sitting, using the same days-on-site count as the rest of the app. Default groups are 0–14 days green, 15–30 days yellow, and 31 or more days red. The two day limits are on **Settings**. Cans in the yard, at a dump, or in repair keep their usual status color. Each colored can also shows the day count, and both pages have a small legend plus filters for each color group.
+
 ## Monthly report
 
 Office only: **Reports** in the top menu. Pick a month (it opens on the current month, Pacific time). It shows jobs completed, tons, dumps, hourly trucking hours, the average days on site for cans picked up that month, tons and ticket fees per facility (with ticket counts), and jobs per customer by job type with tons, most jobs first. Each table has an Export CSV button, and Print gives a clean one-page-per-section layout. Ticket fees are what the company paid at the scale. Nothing here bills a customer.
 
 Notes on the numbers: a "dump" is one dump trip or ticketed job (a ticket and its trip are counted once). Tons come from the scale ticket's net pounds, or the trip's tonnage if there is no ticket. Days on site is saved on the job at the moment a can is picked up (the pickup clears the can's drop date), so jobs finished before this release have no days on site and are left out of that average.
+
+**Dumpster usage** (same period picker) shows, for each can, recorded loads and days on site versus days in the yard, plus the fleet share of can-days in use, average recorded loads per can, and a breakdown by size. A load is a finished swap (the full can), pickup-and-return, or straight pickup. Days use the can's end-of-day place in Pacific time. Days in the shop and at the dump are not idle. Today counts through the current status; future days are left out. From this release the app records every can status change. Earlier days are filled only from finished jobs, manual location changes, and the can's drop or yard date. Missing stretches are marked unknown and are never counted as idle. An in-use percentage is shown only when at least 70% of the period's can-days are known; otherwise the report says there is not enough history yet and when tracking started. The same rule applies to size figures, CSV, and PDF. Cans that sat in the yard are listed separately from cans that stayed out on a job. The same figures are in the period CSV and PDF. No dollar amounts.
 
 ## Backups
 

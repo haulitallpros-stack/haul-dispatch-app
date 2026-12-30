@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { seedIfEmpty } from "./seed.js";
 import { migrateOwnerDualAccess } from "./access.js";
 import { COMPANY, normAddress } from "./util.js";
+import { startCanTracking } from "./cantrack.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const rootDir = path.join(__dirname, "..");
@@ -946,3 +947,6 @@ if (
   }
   db.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES ('sample_leed_docs_seeded', '1')").run();
 }
+
+// Can status tracking for the dumpster usage report. Additive only.
+startCanTracking();

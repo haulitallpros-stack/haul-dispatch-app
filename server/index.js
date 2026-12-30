@@ -614,6 +614,44 @@ function reportKey(r) {
 }
 const csvCell = (v) => { const s = String(v ?? ""); return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
 const f2 = (n) => (n == null ? "" : Number(n).toFixed(2));
+const f1 = (n) => (n == null ? "" : Number(n).toFixed(1));
+
+function usageCsvRows(usage) {
+  if (!usage) return [];
+  const f = usage.fleet || {};
+  return [
+    ["Dumpster usage"],
+    ["How counted", "Loads = swap (full can), pickup-and-return, or straight pickup. Days on site / idle / shop / at dump use end-of-day status. Unknown days are not counted as idle."],
+    ...(usage.notes || []).map((n) => ["Note", n]),
+    ["Cans counted", f.cans], ["Recorded loads", f.loads], ["Average recorded loads per can", f.avgLoads == null ? (f.avgLoadsNote || "") : f.avgLoads],
+    ["On-site can-days", f.onSiteDays], ["Idle can-days", f.idleDays], ["Shop can-days", f.shopDays], ["At-dump can-days", f.dumpDays],
+    ["Unknown can-days", f.unknownDays], ["Known can-days", f.knownDays],
+    ["Share of can-days in use", usage.historyEnough && f.inUseShare != null ? `${f.inUseShare}%` : (usage.headline || "Not enough history yet")],
+    ["In-use share note", usage.headlineNote || f.inUseShareNote || ""],
+    ["Tracking started", usage.trackedFrom || ""], [],
+    ["Dumpster usage by size"], ["Can size", "Cans", "Recorded loads", "Avg recorded loads", "On site days", "Idle days", "Shop days", "At dump days", "Unknown days", "In use"],
+    ...(usage.bySize || []).map((x) => [x.label, x.cans, x.loads, x.avgLoads == null ? "" : x.avgLoads, x.onSiteDays, x.idleDays, x.shopDays, x.dumpDays, x.unknownDays, x.historyEnough && x.inUseShare != null ? `${x.inUseShare}%` : "Not enough history yet"]), [],
+    ["Dumpster usage by can"], ["Can", "Size", "Recorded loads", "On site days", "Idle days", "Shop days", "At dump days", "Unknown days", "Place on known days"],
+    ...(usage.cans || []).map((x) => [x.number, x.sizeLabel, x.loads, x.onSiteDays, x.idleDays, x.shopDays, x.dumpDays, x.unknownDays, x.wording || ""]),
+  ];
+}
+
+function usagePdfSections(usage) {
+  if (!usage) return [];
+  const f = usage.fleet || {};
+  return [
+    { heading: "Dumpster usage", columns: ["Item", "Value"], rows: [
+      ["Cans counted", f.cans], ["Recorded loads", f.loads], ["Average recorded loads per can", f.avgLoads == null ? (f.avgLoadsNote || "No data") : f.avgLoads],
+      ["On-site can-days", f.onSiteDays], ["Idle can-days (in the yard)", f.idleDays], ["Shop can-days", f.shopDays], ["At-dump can-days", f.dumpDays],
+      ["Unknown can-days", f.unknownDays], ["Share of can-days in use", usage.historyEnough && f.inUseShare != null ? `${f1(f.inUseShare)}%` : (usage.headline || "Not enough history yet")],
+      ["History", usage.headlineNote || ""],
+      ["Tracking started", usage.trackedFrom || ""],
+      ...(usage.notes || []).map((n) => ["Note", n]),
+    ] },
+    { heading: "Dumpster usage by size", columns: ["Can size", "Cans", "Loads", "On site", "Idle", "Unknown", "In use"], rows: (usage.bySize || []).map((x) => [x.label, x.cans, x.loads, x.onSiteDays, x.idleDays, x.unknownDays, x.historyEnough && x.inUseShare != null ? `${f1(x.inUseShare)}%` : "Not enough history yet"]) },
+    { heading: "Dumpster usage by can", columns: ["Can", "Loads", "On site", "Idle", "Unknown"], rows: (usage.cans || []).map((x) => [`${x.number} ${x.sizeLabel}`, x.loads, x.onSiteDays, x.idleDays, x.unknownDays]), empty: "No cans counted in this period." },
+  ];
+}
 
 // Whole selected report as one CSV (totals, facilities, customers, sites, insights).
 app.get("/api/reports/export.csv", requireAdmin, (req, res, next) => {
@@ -636,7 +674,8 @@ app.get("/api/reports/export.csv", requireAdmin, (req, res, next) => {
       ["Heaviest sites"], ["Customer", "Site", "Loads", "Tons"],
       ...r.insights.heaviestSites.map((x) => [x.customerName, x.site, x.loads, f2(x.tons)]), [],
       ["Tons by landfill"], ["Landfill / dump", "Dumps", "Tons"],
-      ...r.insights.byLandfill.map((x) => [x.name, x.dumps, f2(x.tons)])];
+      ...r.insights.byLandfill.map((x) => [x.name, x.dumps, f2(x.tons)]), [],
+      ...usageCsvRows(r.usage)];
     const body = rows.map((row) => row.map(csvCell).join(",")).join("\r\n");
     res.setHeader("Content-Type", "text/csv; charset=utf-8");
     res.setHeader("Content-Disposition", `attachment; filename="haul-report-${reportKey(r)}.csv"`);
@@ -729,6 +768,7 @@ app.get("/api/reports/export.pdf", requireAdmin, (req, res, next) => {
         { heading: "Average net tons by can size", columns: ["Can size", "Loads", "Tons", "Avg net tons"], rows: r.insights.bySize.map((x) => [x.label, x.loads, f2(x.tons), f2(x.avgTons)]) },
         { heading: "Heaviest sites", columns: ["Customer - site", "Loads", "Tons"], rows: r.insights.heaviestSites.map((x) => [`${x.customerName} - ${x.site}`, x.loads, f2(x.tons)]) },
         { heading: "Tons by landfill", columns: ["Landfill / dump", "Dumps", "Tons"], rows: r.insights.byLandfill.map((x) => [x.name, x.dumps, f2(x.tons)]) },
+        ...usagePdfSections(r.usage),
       ],
     });
     res.setHeader("Content-Type", "application/pdf");
@@ -755,6 +795,7 @@ app.patch("/api/settings", requireAdmin, (req, res) => {
   const body = { ...(req.body || {}) };
   features.updateSettings(body);
   if (body.googleMapsApiKey !== undefined) routing.saveGoogleKey(body.googleMapsApiKey);
+  store.changed();
   res.json({ settings: settingsOut() });
 });
 
