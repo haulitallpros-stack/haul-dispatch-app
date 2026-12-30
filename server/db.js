@@ -366,6 +366,13 @@ db.exec(`CREATE TABLE IF NOT EXISTS customer_sites (
 )`);
 db.exec("CREATE INDEX IF NOT EXISTS idx_sites_customer ON customer_sites(customer_id)");
 db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_request_token ON jobs(request_token) WHERE request_token IS NOT NULL");
+// Placement pin: where the can should sit on the property. Separate from the address pin (jobs.lat/lng).
+ensureColumn("jobs", "placement_lat", "REAL");
+ensureColumn("jobs", "placement_lng", "REAL");
+ensureColumn("jobs", "placement_note", "TEXT NOT NULL DEFAULT ''");
+ensureColumn("job_requests", "placement_lat", "REAL");
+ensureColumn("job_requests", "placement_lng", "REAL");
+ensureColumn("job_requests", "placement_note", "TEXT NOT NULL DEFAULT ''");
 seedIfEmpty(db, uploadDir);
 
 // Location-update feature: history of manual "Update location" changes (additive only).
@@ -698,6 +705,9 @@ db.exec(`CREATE TABLE IF NOT EXISTS booking_requests (
   created_at TEXT NOT NULL
 )`);
 db.exec("CREATE INDEX IF NOT EXISTS idx_booking_requests_status ON booking_requests(status)");
+ensureColumn("booking_requests", "placement_lat", "REAL");
+ensureColumn("booking_requests", "placement_lng", "REAL");
+ensureColumn("booking_requests", "placement_note", "TEXT NOT NULL DEFAULT ''");
 // Manual map pin for a can: set by hand on the map and kept until the can moves.
 ensureColumn("dumpsters", "pin_manual", "INTEGER NOT NULL DEFAULT 0");
 // Stop order source for a driver's day: 'manual' (owner/driver moved stops) or 'suggested'. Only informational.

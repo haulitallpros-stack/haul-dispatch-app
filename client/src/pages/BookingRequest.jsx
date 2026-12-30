@@ -1,10 +1,12 @@
 import { useState } from "react";
+import PlacementPicker from "../components/PlacementPicker.jsx";
+import { placementPayload } from "../placement.js";
 
 // Public booking request page (/request). Shows no existing data: sizes are a fixed list, nothing is loaded from the app.
 const SIZES = [10, 15, 20, 30, 40];
 
 export default function BookingRequest() {
-  const [form, setForm] = useState({ name: "", phone: "", email: "", address: "", sizeYards: "", desiredDate: "", notes: "", website: "" });
+  const [form, setForm] = useState({ name: "", phone: "", email: "", address: "", sizeYards: "", desiredDate: "", notes: "", website: "", placementLat: null, placementLng: null, placementNote: "" });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [sent, setSent] = useState(false);
@@ -17,7 +19,7 @@ export default function BookingRequest() {
     if (!form.address.trim()) return setError("Please enter the address where the dumpster goes.");
     setBusy(true);
     try {
-      const res = await fetch("/api/public/booking-requests", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(form) });
+      const res = await fetch("/api/public/booking-requests", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...form, ...placementPayload(form) }) });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || "Couldn't send your request. Please try again.");
       setSent(true);
@@ -45,6 +47,14 @@ export default function BookingRequest() {
           <label className="field">Phone<input type="tel" value={form.phone} onChange={set("phone")} autoComplete="tel" maxLength={40} /></label>
           <label className="field">Email<input type="email" value={form.email} onChange={set("email")} autoComplete="email" maxLength={160} /></label>
           <label className="field">Address where the dumpster goes *<input value={form.address} onChange={set("address")} autoComplete="street-address" maxLength={240} required /></label>
+          <PlacementPicker
+            publicLookup
+            address={form.address}
+            placementLat={form.placementLat}
+            placementLng={form.placementLng}
+            placementNote={form.placementNote}
+            onChange={(next) => setForm((f) => ({ ...f, ...next }))}
+          />
           <label className="field">Dumpster size
             <select value={form.sizeYards} onChange={set("sizeYards")}>
               <option value="">Not sure</option>

@@ -20,6 +20,7 @@ import { netFromOcr, netLbFromEntry, tonsFromLb } from "../tons.js";
 import { ISSUE_CHOICES, NEEDS_DUMP_SITE, TICKET_TYPES, completionSummary, dumpNextChoices, hasTicket, legBannerText, proofFor, doneMessage, jobWord, mainLabel, nextAfter, pickFocus, stepFor, ticketMissing } from "../driverFlow.js";
 import { DRIVE_SOURCE_LABEL, WEIGHT_CHOICES, fmtDollars, fmtRate, suggestDump, suggestionLeg } from "../dumpSuggest.js";
 import WeatherStrip from "../components/WeatherStrip.jsx";
+import PlacementView from "../components/PlacementView.jsx";
 
 const newId = () => (crypto.randomUUID ? crypto.randomUUID() : `id-${Date.now()}-${Math.random().toString(16).slice(2)}`);
 // The day the driver picked stays picked across a refresh (sessionStorage), but a fresh app open starts on today.
@@ -941,6 +942,7 @@ function NextStop({ job, index, total, tz, data, cleared, step, proof, cans, set
       <h2 className="next-name">{job.customerName}</h2>
       <SiteTag job={job} className="next-site" />
       <p className="next-addr">{job.address}</p>
+      <PlacementView job={job} compact />
       {cleared && TICKET_TYPES.has(job.jobType) && job.status !== "done" && dumpReady ? (
         leg ? (
           <div className="leg-banner" role="status">

@@ -12,10 +12,17 @@ import { CanceledBadge, LoadActions } from "./CancelDelete.jsx";
 import { SiteDialog, SiteTag, activeSites } from "./Sites.jsx";
 import { canChangeText } from "./CanFix.jsx";
 import CustomerPick from "./CustomerPick.jsx";
+import PlacementPicker from "./PlacementPicker.jsx";
+import { placementPayload } from "../placement.js";
 
 // Fields kept in a draft. Photos are never part of this form, so nothing binary is stored.
 const DRAFT_FIELDS = ["customerName", "customerPhone", "address", "jobType", "sizeId", "dumpsterId", "emptyDumpsterId", "facilityId", "returnYardId", "scheduledDate", "driverId", "truckId", "notes", "status", "customerId", "siteId", "poNumber", "materialId"];
-const pickFields = (f) => Object.fromEntries(DRAFT_FIELDS.filter((k) => f[k] !== undefined).map((k) => [k, f[k] ?? ""]));
+const pickFields = (f) => ({
+  ...Object.fromEntries(DRAFT_FIELDS.filter((k) => f[k] !== undefined).map((k) => [k, f[k] ?? ""])),
+  placementLat: f.placementLat ?? null,
+  placementLng: f.placementLng ?? null,
+  placementNote: f.placementNote ?? "",
+});
 const sameFields = (a, b) => JSON.stringify(pickFields(a)) === JSON.stringify(pickFields(b));
 const draftKey = (userId, job) => `hiap-job-draft:${userId || "office"}:${job ? `edit:${job.id}` : "new"}`;
 function readDraft(key) {
@@ -28,6 +35,7 @@ function writeDraft(key, value) {
 const empty = (date) => ({
   customerName: "", customerPhone: "", address: "", jobType: "dropoff", sizeId: "", dumpsterId: "",
   facilityId: "", scheduledDate: date, driverId: "", truckId: "", notes: "", status: "scheduled", customerId: "", siteId: "", poNumber: "",
+  placementLat: null, placementLng: null, placementNote: "",
 });
 
 export default function JobDrawer({ job, defaultDate, onClose, prefill = null, onSaved = null }) {
@@ -41,6 +49,11 @@ export default function JobDrawer({ job, defaultDate, onClose, prefill = null, o
     const start = job ? { ...job } : empty(defaultDate);
     if (!job && prefill) {
       for (const k of ["customerName", "customerPhone", "address", "notes", "scheduledDate", "sizeId"]) if (prefill[k]) start[k] = prefill[k];
+      if (prefill.placementLat != null && prefill.placementLng != null) {
+        start.placementLat = prefill.placementLat;
+        start.placementLng = prefill.placementLng;
+      }
+      if (prefill.placementNote) start.placementNote = prefill.placementNote;
     }
     return start;
   });
@@ -152,7 +165,7 @@ export default function JobDrawer({ job, defaultDate, onClose, prefill = null, o
     setBusy(true);
     setError("");
     try {
-      const body = { ...form, customerId: form.customerId || null, siteId: form.siteId || null, poNumber: form.poNumber || "", sizeId: form.jobType === "junk" ? null : form.sizeId, dumpsterId: form.dumpsterId || null, emptyDumpsterId: form.jobType === "swap" ? form.emptyDumpsterId || null : null, facilityId: dumping ? form.facilityId || null : null, returnYardId: yardBound ? form.returnYardId || null : null, driverId: form.driverId || null, truckId: form.truckId || null };
+      const body = { ...form, customerId: form.customerId || null, siteId: form.siteId || null, poNumber: form.poNumber || "", sizeId: form.jobType === "junk" ? null : form.sizeId, dumpsterId: form.dumpsterId || null, emptyDumpsterId: form.jobType === "swap" ? form.emptyDumpsterId || null : null, facilityId: dumping ? form.facilityId || null : null, returnYardId: yardBound ? form.returnYardId || null : null, driverId: form.driverId || null, truckId: form.truckId || null, ...placementPayload(form) };
       const result = job
         ? await sendOrQueue(`/api/jobs/${job.id}`, "PATCH", body)
         : await sendOrQueue("/api/jobs", "POST", body);
@@ -238,6 +251,16 @@ export default function JobDrawer({ job, defaultDate, onClose, prefill = null, o
         <Field label="Address"><input value={form.address} onChange={set("address")} required /></Field>
         {job?.siteId && job.siteStatus === "closed" ? <p className="muted">This site is closed. The load keeps it for history.</p> : null}
         {job && form.address ? <div className="nav-row" style={{ marginTop: -6, marginBottom: 14 }}><NavigateButton address={form.address} lat={form.address === job.address ? job.lat : null} lng={form.address === job.address ? job.lng : null} label="Navigate to stop" /></div> : null}
+        <PlacementPicker
+          address={form.address}
+          placementLat={form.placementLat}
+          placementLng={form.placementLng}
+          placementNote={form.placementNote}
+          knownLat={job && form.address === job.address ? job.lat : null}
+          knownLng={job && form.address === job.address ? job.lng : null}
+          fallbackCenter={data.company?.yardLat != null ? [Number(data.company.yardLat), Number(data.company.yardLng)] : undefined}
+          onChange={(next) => setForm((f) => ({ ...f, ...next }))}
+        />
         <Field label="Job type"><div className="seg big">{JOB_TYPES.map((t) => <button type="button" key={t.id} aria-pressed={form.jobType === t.id} onClick={() => setForm((f) => ({ ...f, jobType: t.id }))}>{t.label}</button>)}</div></Field>
         {form.jobType !== "junk" ? (
           <Field label="Size"><div className="seg">{sizes.map((s) => <button type="button" key={s.id} aria-pressed={form.sizeId === s.id} onClick={() => setForm((f) => ({ ...f, sizeId: s.id }))}>{s.label}</button>)}</div></Field>
