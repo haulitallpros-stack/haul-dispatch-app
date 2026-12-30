@@ -6,6 +6,7 @@ import { SiteTag } from "../components/Sites.jsx";
 import JobDrawer from "../components/JobDrawer.jsx";
 import { CanceledBadge, LoadActions } from "../components/CancelDelete.jsx";
 import { canChangeText } from "../components/CanFix.jsx";
+import { RepeatBadge } from "../components/RepeatBits.jsx";
 
 export default function Jobs({ focusJobId = "", onFocusDone }) {
   const { data, date, setDate, reload, notify } = useYard();
@@ -19,7 +20,7 @@ export default function Jobs({ focusJobId = "", onFocusDone }) {
   return (
     <>
       <div className="page-head">
-        <div><h1>Jobs</h1><p>{formatDay(date, data.company.tz)}. Open a job for photos, a scale ticket, and the can number.</p></div>
+        <div><h1>Jobs</h1><p>{formatDay(date, data.company.tz)}. Open a job for photos, a scale ticket, and the can number. <a href="/repeats">See repeats</a></p></div>
         <div className="date-stepper">
           <button className="btn secondary tiny" type="button" onClick={() => setDate(addDays(date, -1))}>←</button>
           <input type="date" value={date} onChange={(e) => setDate(e.target.value)} />
@@ -30,7 +31,7 @@ export default function Jobs({ focusJobId = "", onFocusDone }) {
       <div className="list">
         {data.jobs.map((job) => (
           <article key={job.id} className="can">
-            <div className="row-actions"><span className={`chip ${job.jobType}`}>{jobLabel(job.jobType)}</span>{job.status === "cancelled" ? <CanceledBadge job={job} tz={data.company?.tz} /> : <span className="chip">{job.status.replace("_", " ")}</span>}{job.sample ? <span className="chip">Sample</span> : null}{job.canChanges?.length ? <span className="chip can-changed" title={canChangeText(job.canChanges[job.canChanges.length - 1], data.company?.tz)}>Can changed</span> : null}</div>
+            <div className="row-actions"><span className={`chip ${job.jobType}`}>{jobLabel(job.jobType)}</span>{job.status === "cancelled" ? <CanceledBadge job={job} tz={data.company?.tz} /> : <span className="chip">{job.status.replace("_", " ")}</span>}{job.sample ? <span className="chip">Sample</span> : null}{job.canChanges?.length ? <span className="chip can-changed" title={canChangeText(job.canChanges[job.canChanges.length - 1], data.company?.tz)}>Can changed</span> : null}<RepeatBadge job={job} /></div>
             <strong>{job.customerName}</strong>
             <div>{job.address}</div>
             <SiteTag job={job} />

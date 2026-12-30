@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { db } from "./db.js";
 import { httpError, text, assertDate, companyToday } from "./util.js";
 import { parsePlacement } from "./placement.js";
+import { HIDE_PAUSED_SQL } from "./repeats.js";
 
 const nowIso = () => new Date().toISOString();
 
@@ -163,7 +164,7 @@ export function suggestOrder(stops, start) {
 
 export function suggestDriverOrder(driverId, date) {
   const day = date ? assertDate(date, "Date") : companyToday();
-  const rows = db.prepare("SELECT id, lat, lng, status FROM jobs WHERE driver_id = ? AND scheduled_date = ? AND status != 'cancelled' ORDER BY route_order, created_at").all(driverId, day);
+  const rows = db.prepare(`SELECT j.id, j.lat, j.lng, j.status FROM jobs j WHERE j.driver_id = ? AND j.scheduled_date = ? AND j.status != 'cancelled' AND ${HIDE_PAUSED_SQL} ORDER BY j.route_order, j.created_at`).all(driverId, day);
   const open = rows.filter((j) => j.status !== "done");
   const start = appSettings().routeStart;
   const s = suggestOrder(open, start);
@@ -174,7 +175,7 @@ export function suggestDriverOrder(driverId, date) {
 export function saveDriverOrder(driverId, date, jobIds, source = "manual") {
   const day = assertDate(date, "Date");
   if (!Array.isArray(jobIds) || !jobIds.length) throw httpError(400, "List the stops in order.");
-  const rows = db.prepare("SELECT id, status, route_order FROM jobs WHERE driver_id = ? AND scheduled_date = ? AND status != 'cancelled'").all(driverId, day);
+  const rows = db.prepare(`SELECT j.id, j.status, j.route_order FROM jobs j WHERE j.driver_id = ? AND j.scheduled_date = ? AND j.status != 'cancelled' AND ${HIDE_PAUSED_SQL}`).all(driverId, day);
   const open = new Set(rows.filter((j) => j.status !== "done").map((j) => j.id));
   const ids = jobIds.filter((id) => open.has(id));
   if (new Set(ids).size !== ids.length) throw httpError(400, "A stop was listed twice.");

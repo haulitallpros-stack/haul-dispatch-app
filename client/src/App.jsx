@@ -21,6 +21,7 @@ import BookingRequest from "./pages/BookingRequest.jsx";
 import Requests from "./pages/Requests.jsx";
 import TruckLog from "./pages/TruckLog.jsx";
 import Calendar from "./pages/Calendar.jsx";
+import Repeats from "./pages/Repeats.jsx";
 import JobDrawer from "./components/JobDrawer.jsx";
 import Shell from "./components/Shell.jsx";
 import { useYard } from "./yard.jsx";
@@ -71,7 +72,8 @@ export default function App() {
     }
   };
   if (user.view ? user.view === "driver" : user.role === "driver") return <DriverDay user={user} onLogout={logout} onSwitchView={user.dual ? () => switchView("office") : null} />;
-  const page = path.startsWith("/jobs") ? <Jobs focusJobId={focus?.jobId || ""} onFocusDone={() => setFocus(null)} />
+  const page = path.startsWith("/repeats") ? <Repeats onOpenJob={({ jobId }) => { setFocus({ jobId }); navigate("/jobs"); }} />
+    : path.startsWith("/jobs") ? <Jobs focusJobId={focus?.jobId || ""} onFocusDone={() => setFocus(null)} />
     : path.startsWith("/dumpsters") ? <Dumpsters />
     : path.startsWith("/map") ? <MapPage />
     : path.startsWith("/yards") ? <Yards />

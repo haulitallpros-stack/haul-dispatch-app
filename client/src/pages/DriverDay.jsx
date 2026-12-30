@@ -791,7 +791,7 @@ export default function DriverDay({ user, onLogout, onSwitchView = null }) {
                 <span className="stop-row-no">{stopNo(job)}</span>
                 <span className="stop-row-main">
                   <strong>{job.customerName}</strong>
-                  <span>{jobLabel(job.jobType)}{job.dumpsterNumber ? ` · Can ${job.dumpsterNumber}` : ""}{job.jobType === "swap" && job.emptyDumpsterNumber ? ` · empty ${job.emptyDumpsterNumber}` : ""}{job.siteLabel ? ` · ${job.siteLabel}` : ""}</span>
+                  <span>{jobLabel(job.jobType)}{job.repeatLabel ? ` · ${job.repeatLabel}` : ""}{job.dumpsterNumber ? ` · Can ${job.dumpsterNumber}` : ""}{job.jobType === "swap" && job.emptyDumpsterNumber ? ` · empty ${job.emptyDumpsterNumber}` : ""}{job.siteLabel ? ` · ${job.siteLabel}` : ""}</span>
                   {job.issue ? <span className="flag-chip">⚑ {job.issue.reasonLabel}</span> : null}
                 </span>
                 <span className={`chip ${job.status}`}>{focus?.id === job.id ? "current" : job.status === "en_route" ? "en route" : job.status}</span>

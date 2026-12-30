@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { api } from "../api.js";
 import { sendOrQueue } from "../queue.js";
 import { formatStamp } from "../model.js";
+import { RepeatScopeDialog } from "./RepeatBits.jsx";
 
 
 export function Modal({ title, onClose, children }) {
@@ -27,27 +28,42 @@ export function CancelDialog({ job, onClose, onDone }) {
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  async function go() {
+  const [scope, setScope] = useState(job.seriesId && job.status !== "done" ? "" : "this");
+  async function go(nextScope = scope) {
+    if (job.seriesId && job.status !== "done" && !nextScope) return;
     setBusy(true);
     setError("");
     try {
-      const result = await sendOrQueue(`/api/jobs/${job.id}/cancel`, "POST", { reason });
+      const result = await sendOrQueue(`/api/jobs/${job.id}/cancel`, "POST", { reason, repeatScope: nextScope || "this" });
       onDone(result);
     } catch (err) {
       setError(err.message);
       setBusy(false);
     }
   }
+  if (job.seriesId && job.status !== "done" && !scope) {
+    return (
+      <RepeatScopeDialog
+        title="Cancel a repeating job"
+        job={job}
+        actionLabel="cancel"
+        onClose={onClose}
+        onPick={(picked) => setScope(picked)}
+      />
+    );
+  }
   return (
     <Modal title="Cancel this load?" onClose={onClose}>
       <p><strong>{job.customerName}</strong> · {job.address}</p>
       <p className="muted">It stays in history and customer history with a “Canceled” badge, and leaves the boards, look-ahead and the driver's list. You can undo this.</p>
+      {job.seriesId && scope === "future" ? <p className="warn-note">This and the later repeats will be canceled, and the repeat will stop.</p> : null}
+      {job.seriesId && scope === "this" ? <p className="muted">Only this date is canceled. Later repeats stay on the schedule.</p> : null}
       {job.status === "done" ? <p className="warn-note">This load is already finished. The cans will not be moved.</p> : null}
       <label className="field"><span>Reason (optional)</span><input value={reason} maxLength={300} onChange={(e) => setReason(e.target.value)} placeholder="Customer called it off" /></label>
       {error ? <p className="error">{error}</p> : null}
       <div className="cd-actions">
         <button className="btn secondary" type="button" onClick={onClose} disabled={busy}>Keep load</button>
-        <button className="btn danger" type="button" onClick={go} disabled={busy}>{busy ? "Canceling…" : "Cancel load"}</button>
+        <button className="btn danger" type="button" onClick={() => go()} disabled={busy}>{busy ? "Canceling…" : "Cancel load"}</button>
       </div>
     </Modal>
   );

@@ -1410,3 +1410,11 @@ th { font-weight: 600; color: var(--muted); font-size: 14px; }
 .can.can-age-green { border-left-color: #2f9e44; }
 .can.can-age-yellow { border-left-color: #e0a800; }
 .can.can-age-red { border-left-color: #b61b00; }
+
+/* Repeating jobs */
+.chip.repeat-chip { background: #e8f1ff; color: #1d4f91; font-weight: 600; white-space: nowrap; }
+.chip.repeat-chip.paused { background: #f3efe4; color: #6b5313; }
+.repeat-card .row-actions { flex-wrap: wrap; }
+.repeat-scope-actions { flex-wrap: wrap; }
+.repeat-job-list { margin: 8px 0 0; padding-left: 18px; }
+.repeat-stopped-head { margin: 18px 0 8px; font-size: 22px; }

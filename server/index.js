@@ -21,6 +21,7 @@ import * as routing from "./routing.js";
 import * as leed from "./leed.js";
 import * as leedDocs from "./leedDocs.js";
 import * as calendar from "./calendar.js";
+import * as repeats from "./repeats.js";
 import * as weather from "./weather.js";
 import * as materials from "./materials.js";
 import fs from "node:fs";
@@ -504,6 +505,33 @@ app.post("/api/jobs/:id/restore", requireAdmin, (req, res) => res.json(store.res
 app.get("/api/jobs/:id/delete-info", requireAdmin, (req, res) => res.json(store.jobDeleteInfo(req.params.id)));
 app.delete("/api/jobs/:id", requireAdmin, (req, res) => res.json(store.deleteJob(req.params.id, req.body || {}, req.user)));
 
+app.get("/api/job-series", requireAdmin, (_req, res) => {
+  res.json({ series: repeats.listSeries(), horizonDays: repeats.HORIZON_DAYS });
+});
+app.get("/api/job-series/:id", requireAdmin, (req, res) => {
+  res.json({ series: repeats.getSeries(req.params.id), jobs: repeats.seriesJobs(req.params.id) });
+});
+app.patch("/api/job-series/:id", requireAdmin, (req, res) => {
+  const series = repeats.updateSeries(req.params.id, req.body || {});
+  store.changed();
+  res.json({ series });
+});
+app.post("/api/job-series/:id/pause", requireAdmin, (req, res) => {
+  const series = repeats.pauseSeries(req.params.id);
+  store.changed();
+  res.json({ series });
+});
+app.post("/api/job-series/:id/resume", requireAdmin, (req, res) => {
+  const series = repeats.resumeSeries(req.params.id);
+  store.changed();
+  res.json({ series });
+});
+app.post("/api/job-series/:id/stop", requireAdmin, (req, res) => {
+  const series = repeats.stopSeries(req.params.id, { user: req.user });
+  store.changed();
+  res.json({ series });
+});
+
 app.get("/api/dump-trips", requireUser, (_req, res) => res.json({ trips: store.listDumpTrips() }));
 app.get("/api/dump-trips/:id", requireUser, (req, res) => res.json({ trip: store.getDumpTrip(req.params.id) }));
 app.post("/api/dump-trips", requireUser, (req, res) => {
@@ -881,6 +909,7 @@ export function start() {
     console.log(`LISTENING ${addr.port}`);
   });
   startNightlyBackups();
+  repeats.startRepeatScheduler();
   if ((process.env.GEOCODE_DISABLED !== "1" && process.env.NODE_ENV !== "test") || process.env.GEOCODE_MOCK_JSON) {
     setTimeout(() => {
       features.fillMissingPins(geocode).then((out) => { if (out?.filled) store.changed(); }).catch(() => {});
