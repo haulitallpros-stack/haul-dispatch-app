@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "../api.js";
+import PlacementView from "../components/PlacementView.jsx";
 
 // Office inbox for online booking requests. Accepting only opens a prefilled new-job form; nothing books by itself.
 export default function Requests({ onDraftJob }) {
@@ -38,6 +39,7 @@ export default function Requests({ onDraftJob }) {
       <div className="muted">{[r.phone, r.email].filter(Boolean).join(" · ")}</div>
       <div>{r.sizeYards ? `${r.sizeYards} yard` : "Size not sure"}{r.desiredDate ? ` · wants ${r.desiredDate}` : ""}</div>
       {r.notes ? <p className="booking-notes">{r.notes}</p> : null}
+      {(r.placementLat != null && r.placementLng != null) || r.placementNote ? <PlacementView job={r} compact /> : null}
       <div className="muted">Received {when(r.createdAt)}{r.jobId ? " · job created" : ""}</div>
       {r.status === "new" ? (
         <div className="row-actions">

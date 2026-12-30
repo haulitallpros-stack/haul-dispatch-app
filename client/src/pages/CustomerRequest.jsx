@@ -2,6 +2,8 @@ import { poText } from "../po.js";
 import { useEffect, useState } from "react";
 import { api } from "../api.js";
 import { jobLabel } from "../model.js";
+import PlacementPicker from "../components/PlacementPicker.jsx";
+import { placementPayload } from "../placement.js";
 
 export default function CustomerRequest({ token }) {
   const [job, setJob] = useState(null);
@@ -10,15 +12,23 @@ export default function CustomerRequest({ token }) {
   const [extraDays, setExtraDays] = useState("7");
   const [note, setNote] = useState("");
   const [poNumber, setPoNumber] = useState("");
+  const [placement, setPlacement] = useState({ placementLat: null, placementLng: null, placementNote: "" });
   const [sent, setSent] = useState(false);
   useEffect(() => {
-    api(`/api/public/jobs/${token}`).then((d) => setJob(d.job)).catch((err) => setError(err.message));
+    api(`/api/public/jobs/${token}`).then((d) => {
+      setJob(d.job);
+      setPlacement({
+        placementLat: d.job?.placementLat ?? null,
+        placementLng: d.job?.placementLng ?? null,
+        placementNote: d.job?.placementNote || "",
+      });
+    }).catch((err) => setError(err.message));
   }, [token]);
   async function submit(event) {
     event.preventDefault();
     setError("");
     try {
-      await api(`/api/public/jobs/${token}/requests`, { method: "POST", body: { kind, extraDays: Number(extraDays), note, poNumber: poNumber.trim() } });
+      await api(`/api/public/jobs/${token}/requests`, { method: "POST", body: { kind, extraDays: Number(extraDays), note, poNumber: poNumber.trim(), ...placementPayload(placement) } });
       setSent(true);
     } catch (err) {
       setError(err.message);
@@ -40,7 +50,18 @@ export default function CustomerRequest({ token }) {
               </div>
               {kind === "extra_days" ? <label className="field">Extra days<input value={extraDays} onChange={(e) => setExtraDays(e.target.value)} /></label> : null}
               {job.address ? <label className="field">PO # for this request (optional)<input value={poNumber} onChange={(e) => setPoNumber(e.target.value)} maxLength={60} placeholder={job.poNumber || "Optional"} /></label> : null}
-              <label className="field">Note<textarea value={note} onChange={(e) => setNote(e.target.value)} /></label>
+              <label className="field">Note<textarea value={note} onChange={(e) => setNote(e.target.value)} maxLength={500} /></label>
+              <PlacementPicker
+                publicLookup
+                customerWording
+                address={job.address}
+                placementLat={placement.placementLat}
+                placementLng={placement.placementLng}
+                placementNote={placement.placementNote}
+                knownLat={job.lat}
+                knownLng={job.lng}
+                onChange={setPlacement}
+              />
               <button className="btn" type="submit">Send request</button>
             </form>
           )}

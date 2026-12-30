@@ -261,6 +261,9 @@ export function seedIfEmpty(db, uploadDir) {
       insertJob.run(...row, stamp, stamp);
       setToken.run(randomBytes(9).toString("hex"), row[0]);
     }
+    // Sample placement pin for the driver's current drop-off. Does not change the address coordinates.
+    db.prepare("UPDATE jobs SET placement_lat = ?, placement_lng = ?, placement_note = ? WHERE id = 'job-rino'")
+      .run(39.77192, -104.98205, "Alley side, not the street");
 
     insertTrip.run(
       "trip-capitol",

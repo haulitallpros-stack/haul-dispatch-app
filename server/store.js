@@ -7,6 +7,7 @@ const MATERIAL_TYPES = new Set(["swap", "pickup_return", "straight_pickup"]);
 import { snapshotBeforeEffect, clearSnapshots, listCanChanges, logCompletionCanChange } from "./canfix.js";
 import { recordDumpsterStatus } from "./cantrack.js";
 import { geocode, reverseGeocode } from "./geocode.js";
+import { parsePlacement, placementAfterAddressChange } from "./placement.js";
 import { removeUpload, safeUploadPath, saveCertificateDataUrl, saveDataUrl } from "./files.js";
 import { listCustomers, mapSite } from "./customers.js";
 import {
@@ -257,6 +258,7 @@ SELECT
   j.site_id, j.site_label, j.po_number, cs.label AS site_current_label, cs.status AS site_status,
   j.material_id,
   j.arrived_at, j.issue_reason, j.issue_note, j.issue_at, j.issue_by, j.issue_photo_id,
+  j.placement_lat, j.placement_lng, j.placement_note,
   s.yards AS size_yards, s.label AS size_label,
   d.name AS driver_name,
   t.name AS truck_name, t.type AS truck_type, t.status AS truck_status,
@@ -391,6 +393,9 @@ function mapJob(r) {
     address: r.address,
     lat: r.lat,
     lng: r.lng,
+    placementLat: r.placement_lat == null ? null : Number(r.placement_lat),
+    placementLng: r.placement_lng == null ? null : Number(r.placement_lng),
+    placementNote: r.placement_note || "",
     jobType: r.job_type,
     sizeId: r.size_id,
     sizeYards: r.size_yards,
@@ -1136,6 +1141,8 @@ export async function createJob(input) {
   const warning = [availabilityWarning(fields), canBookingWarning(id, fields)].filter(Boolean).join(" ") || null;
   db.prepare("UPDATE jobs SET request_token = ?, customer_id = ?, site_id = ?, site_label = ?, po_number = ?, empty_dumpster_id = ? WHERE id = ?").run(randomBytes(9).toString("hex"), fields.customerId, fields.siteId, fields.siteLabel, fields.poNumber, fields.emptyDumpsterId || null, id);
   db.prepare("UPDATE jobs SET return_yard_id = ? WHERE id = ?").run(fields.returnYardId, id);
+  db.prepare("UPDATE jobs SET placement_lat = ?, placement_lng = ?, placement_note = ? WHERE id = ?")
+    .run(fields.placementLat, fields.placementLng, fields.placementNote, id);
   changed();
   return { job: jobById(id), effect: null, warning };
 }
@@ -1179,6 +1186,9 @@ export async function updateJob(id, input, user) {
     poNumber: input.poNumber !== undefined
       ? input.poNumber
       : (input.siteId !== undefined && (input.siteId || null) !== (existing.site_id || null) ? undefined : existing.po_number),
+    placementLat: input.placementLat !== undefined ? input.placementLat : existing.placement_lat,
+    placementLng: input.placementLng !== undefined ? input.placementLng : existing.placement_lng,
+    placementNote: input.placementNote !== undefined ? input.placementNote : existing.placement_note,
   };
   if (user.role === "driver") {
     merged.siteId = existing.site_id;
@@ -1293,13 +1303,14 @@ export async function updateJob(id, input, user) {
         customer_name=?, customer_phone=?, address=?, lat=?, lng=?, job_type=?, size_id=?, scheduled_date=?,
         notes=?, driver_notes=?, driver_id=?, truck_id=?, dumpster_id=?, empty_dumpster_id=?, facility_id=?,
         hourly_rate=?, customer_id=?, return_yard_id=?, status=?, route_order=?, effect_applied=?, completed_at=?, updated_at=?,
-        site_id=?, site_label=?, po_number=?
+        site_id=?, site_label=?, po_number=?,
+        placement_lat=?, placement_lng=?, placement_note=?
       WHERE id=?`,
     ).run(
       fields.customerName, fields.customerPhone, fields.address, fields.lat, fields.lng, fields.jobType, fields.sizeId,
       fields.scheduledDate, fields.notes, fields.driverNotes, fields.driverId, fields.truckId, fields.dumpsterId,
       fields.emptyDumpsterId, fields.facilityId, fields.hourlyRate, fields.customerId, fields.returnYardId, nextStatus, routeOrder, effectApplied, completedAt, nowIso(),
-      fields.siteId, fields.siteLabel, fields.poNumber, id,
+      fields.siteId, fields.siteLabel, fields.poNumber, fields.placementLat, fields.placementLng, fields.placementNote, id,
     );
     // The material is required in the driver app before finishing. The server doesn't refuse a finish without
     // one, so completions queued offline by the previous app version (before this feature) still sync; such
@@ -1468,6 +1479,7 @@ async function jobFields(input, existing) {
     siteLabel,
     poNumber,
     returnYardId,
+    ...placementAfterAddressChange(existing, address, parsePlacement(input, existing)),
   };
 }
 
@@ -2844,6 +2856,9 @@ export function listRequests(status) {
     poNumber: row.po_number || "",
     jobPoNumber: row.job_po_number || "",
     siteLabel: row.site_label || "",
+    placementLat: row.placement_lat == null ? null : Number(row.placement_lat),
+    placementLng: row.placement_lng == null ? null : Number(row.placement_lng),
+    placementNote: row.placement_note || "",
     status: row.status,
     createdAt: row.created_at,
   }));
@@ -2862,6 +2877,11 @@ export function publicJob(token) {
     status: job.status,
     siteLabel: job.siteLabel,
     poNumber: job.poNumber,
+    placementLat: job.placementLat,
+    placementLng: job.placementLng,
+    placementNote: job.placementNote,
+    lat: job.lat,
+    lng: job.lng,
   };
 }
 
@@ -2875,10 +2895,11 @@ export function createCustomerRequest(token, input) {
     if (!Number.isInteger(extra) || extra < 1 || extra > 120) throw httpError(400, "Say how many extra days you need.");
   }
   const id = randomUUID();
+  const placement = parsePlacement(input, null);
   db.prepare(
-    `INSERT INTO job_requests (id, job_id, kind, extra_days, note, status, created_at, po_number)
-     VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)`,
-  ).run(id, job.id, kind, extra, text(input.note, 500, { label: "Note" }), nowIso(), text(input.poNumber, 60, { label: "PO #" }));
+    `INSERT INTO job_requests (id, job_id, kind, extra_days, note, status, created_at, po_number, placement_lat, placement_lng, placement_note)
+     VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)`,
+  ).run(id, job.id, kind, extra, text(input.note, 500, { label: "Note" }), nowIso(), text(input.poNumber, 60, { label: "PO #" }), placement.placementLat, placement.placementLng, placement.placementNote);
   changed();
   return { id, status: "pending" };
 }
@@ -2889,6 +2910,18 @@ export async function resolveRequest(id, decision, user) {
   const job = jobById(request.job_id);
   if (!job) throw httpError(404, "Job not found.");
   if (decision === "approve") {
+    const requestedPin = request.placement_lat != null && request.placement_lng != null;
+    const placement = requestedPin || request.placement_note
+      ? {
+        placementLat: requestedPin ? request.placement_lat : job.placementLat,
+        placementLng: requestedPin ? request.placement_lng : job.placementLng,
+        placementNote: request.placement_note || job.placementNote || "",
+      }
+      : {
+        placementLat: job.placementLat,
+        placementLng: job.placementLng,
+        placementNote: job.placementNote || "",
+      };
     if (request.kind === "early_pickup") {
       await createJob({
         customerName: job.customerName,
@@ -2903,6 +2936,7 @@ export async function resolveRequest(id, decision, user) {
         facilityId: job.facilityId,
         scheduledDate: companyToday(),
         notes: `Customer asked for an early pickup. ${request.note || ""}`.trim(),
+        ...placement,
       });
     } else if (request.kind === "swap") {
       await createJob({
@@ -2918,6 +2952,7 @@ export async function resolveRequest(id, decision, user) {
         facilityId: job.facilityId,
         scheduledDate: companyToday(),
         notes: `Customer asked for a swap. ${request.note || ""}`.trim(),
+        ...placement,
       });
     } else {
       db.prepare("UPDATE jobs SET notes = ?, updated_at = ? WHERE id = ?").run(
@@ -2926,6 +2961,10 @@ export async function resolveRequest(id, decision, user) {
         job.id,
       );
       if (request.po_number && !job.poNumber) db.prepare("UPDATE jobs SET po_number = ? WHERE id = ?").run(request.po_number, job.id);
+      if (requestedPin || request.placement_note) {
+        db.prepare("UPDATE jobs SET placement_lat = ?, placement_lng = ?, placement_note = ?, updated_at = ? WHERE id = ?")
+          .run(placement.placementLat, placement.placementLng, placement.placementNote, nowIso(), job.id);
+      }
     }
   }
   db.prepare("UPDATE job_requests SET status = ?, resolved_at = ? WHERE id = ?").run(

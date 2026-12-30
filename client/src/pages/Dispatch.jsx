@@ -141,7 +141,7 @@ export default function Dispatch({ navigate, onOpenJob, onOpenTrip }) {
     alerts.push({
       key: `req-${request.id}`,
       tone: "info",
-      text: <>{request.customerName} asked for {request.kind.replaceAll("_", " ")}{request.poNumber || request.jobPoNumber ? ` (${poText(request.poNumber || request.jobPoNumber)})` : ""}{request.siteLabel ? ` at ${request.siteLabel}` : ""}{request.note ? ` — ${request.note}` : ""}</>,
+      text: <>{request.customerName} asked for {request.kind.replaceAll("_", " ")}{request.poNumber || request.jobPoNumber ? ` (${poText(request.poNumber || request.jobPoNumber)})` : ""}{request.siteLabel ? ` at ${request.siteLabel}` : ""}{request.note ? ` — ${request.note}` : ""}{request.placementNote ? ` · Place: ${request.placementNote}` : request.placementLat != null ? " · placement pin included" : ""}</>,
       actions: (
         <>
           <button className="btn tiny" type="button" onClick={() => api(`/api/requests/${request.id}/approve`, { method: "POST" }).then(reload).catch((e) => notify(e.message))}>Approve</button>
