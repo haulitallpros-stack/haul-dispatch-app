@@ -51,7 +51,7 @@ export default function Repeats({ onOpenJob }) {
       <div className="page-head">
         <div>
           <h1>Repeats</h1>
-          <p>Standing jobs that land on Dispatch, Jobs, and Calendar by themselves. Pause, change, or stop them here.</p>
+          <p>Standing jobs that land on Dispatch, Jobs, and Calendar by themselves. Pause takes upcoming jobs off the board and the driver's list. Resume puts back the ones from today forward. Change or stop them here.</p>
         </div>
       </div>
       {error ? <p className="error">{error}</p> : null}
@@ -79,7 +79,11 @@ export default function Repeats({ onOpenJob }) {
               <button className="btn tiny secondary" type="button" onClick={() => setEditing(s)}>Change</button>
               {s.status === "paused"
                 ? <button className="btn tiny" type="button" onClick={() => act(s.id, "resume", "Repeat resumed.")}>Resume</button>
-                : <button className="btn tiny secondary" type="button" onClick={() => act(s.id, "pause", "Repeat paused. Existing jobs stay on the board.")}>Pause</button>}
+                : <button className="btn tiny secondary" type="button" onClick={() => {
+                  if (window.confirm(`Pause the repeat for ${s.customerName}? Upcoming jobs come off Dispatch, Jobs, Calendar, and the driver's list. Resume puts back the ones from today forward.`)) {
+                    act(s.id, "pause", "Repeat paused. Upcoming jobs are off the board until you resume.");
+                  }
+                }}>Pause</button>}
               <button className="btn tiny delete-btn" type="button" onClick={() => {
                 if (window.confirm(`Stop the repeat for ${s.customerName}? Future jobs that have not started will be canceled. Finished jobs stay.`)) {
                   act(s.id, "stop", "Repeat stopped.");

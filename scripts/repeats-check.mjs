@@ -167,8 +167,14 @@ try {
   await admin("/api/state");
   assert(seriesJobs(db, weeklyJob.seriesId).length === pausedCount, "pause does not add more jobs");
   assert((await admin("/api/job-series")).series.find((s) => s.id === weeklyJob.seriesId).status === "paused", "pause is visible");
+  const pausedToday = (await admin(`/api/state?date=${today}`)).jobs.filter((j) => j.seriesId === weeklyJob.seriesId);
+  const pausedLater = (await admin(`/api/state?date=${addDays(today, 7)}`)).jobs.filter((j) => j.seriesId === weeklyJob.seriesId && j.status === "scheduled");
+  assert(pausedToday.length === 0 && pausedLater.length === 0, "pause hides unstarted jobs from the board");
+  const pausedCal = await admin(`/api/calendar?start=${today}&end=${addDays(today, 20)}`);
+  assert(!pausedCal.jobs.some((j) => j.seriesId === weeklyJob.seriesId && j.status === "scheduled"), "pause hides unstarted jobs from the calendar");
   await admin(`/api/job-series/${weeklyJob.seriesId}/resume`, { method: "POST", body: {} });
   assert((await admin("/api/job-series")).series.find((s) => s.id === weeklyJob.seriesId).status === "active", "resume turns the repeat back on");
+  assert((await admin(`/api/state?date=${addDays(today, 7)}`)).jobs.some((j) => j.seriesId === weeklyJob.seriesId && j.status === "scheduled"), "resume puts upcoming jobs back");
 
   const cancelOne = seriesJobs(db, weeklyJob.seriesId).find((r) => r.status === "scheduled" && r.scheduled_date > today);
   const cancelAsk = await admin(`/api/jobs/${cancelOne.id}/cancel`, { method: "POST", body: { reason: "rain" }, raw: true });
@@ -225,6 +231,85 @@ try {
 
   const bookingSeries = db.prepare("SELECT COUNT(*) AS n FROM job_series WHERE customer_name = 'Pat'").get().n;
   assert(bookingSeries === 0, "customer booking requests never create a repeat");
+
+  // Review fixes: schedule bounce, colliding move, single-job actions, can clear, owner cancel stays off.
+  const bounce = (await admin("/api/jobs", { method: "POST", body: {
+    customerName: "Sample Bounce", address: "30 Bounce St, Puyallup, WA", jobType: "dropoff", sizeId: size.id,
+    scheduledDate: "2027-01-05", repeatFreq: "weekly",
+  } })).job;
+  await admin(`/api/job-series/${bounce.seriesId}`, { method: "PATCH", body: { endDate: "2027-01-20" } });
+  await admin(`/api/job-series/${bounce.seriesId}`, { method: "PATCH", body: { endDate: "" } });
+  let bounceRows = seriesJobs(db, bounce.seriesId);
+  assert(bounceRows.filter((r) => r.scheduled_date >= "2027-01-26" && r.status === "scheduled").length >= 4, "clearing an end date brings later jobs back");
+  assert(!bounceRows.some((r) => r.status === "cancelled"), "schedule changes do not fill the canceled list");
+
+  const weekday = (await admin("/api/jobs", { method: "POST", body: {
+    customerName: "Sample Weekday", address: "31 Bounce St, Puyallup, WA", jobType: "dropoff", sizeId: size.id,
+    scheduledDate: "2027-01-05", repeatFreq: "weekly",
+  } })).job;
+  const tueJob = seriesJobs(db, weekday.seriesId).find((r) => r.scheduled_date === "2027-01-05");
+  await admin(`/api/jobs/${tueJob.id}`, { method: "PATCH", body: { scheduledDate: "2027-01-07", repeatScope: "future", repeatFreq: "weekly" } });
+  const thuJob = seriesJobs(db, weekday.seriesId).find((r) => r.id === tueJob.id);
+  await admin(`/api/jobs/${thuJob.id}`, { method: "PATCH", body: { scheduledDate: "2027-01-05", repeatScope: "future", repeatFreq: "weekly" } });
+  const back = seriesJobs(db, weekday.seriesId).filter((r) => r.status === "scheduled");
+  assert(back.length >= 8 && back.every((r) => r.scheduled_date >= "2027-01-05"), "changing Tuesday to Thursday and back leaves scheduled jobs");
+  assert(back.some((r) => r.scheduled_date === "2027-01-12"), "Tuesday jobs return after changing back");
+
+  const owner = seriesJobs(db, weekday.seriesId).find((r) => r.scheduled_date === "2027-01-19");
+  await admin(`/api/jobs/${owner.id}/cancel`, { method: "POST", body: { reason: "customer called", repeatScope: "this" } });
+  await admin(`/api/jobs/${tueJob.id}`, { method: "PATCH", body: { scheduledDate: "2027-01-07", repeatScope: "future", repeatFreq: "weekly" } });
+  await admin(`/api/jobs/${tueJob.id}`, { method: "PATCH", body: { scheduledDate: "2027-01-05", repeatScope: "future", repeatFreq: "weekly" } });
+  assert((await admin(`/api/jobs/${owner.id}`)).job.status === "cancelled", "a date the owner canceled stays off after a schedule bounce");
+
+  const mover = (await admin("/api/jobs", { method: "POST", body: {
+    customerName: "Sample Move", address: "32 Bounce St, Puyallup, WA", jobType: "dropoff", sizeId: size.id,
+    scheduledDate: "2027-01-05", repeatFreq: "weekly",
+  } })).job;
+  const moveFirst = seriesJobs(db, mover.seriesId).find((r) => r.scheduled_date === "2027-01-05");
+  await admin(`/api/jobs/${moveFirst.id}`, { method: "PATCH", body: { scheduledDate: "2027-01-12", repeatScope: "future", repeatFreq: "weekly" } });
+  const movedRows = seriesJobs(db, mover.seriesId).filter((r) => r.status === "scheduled");
+  assert(movedRows.filter((r) => r.scheduled_date === "2027-01-12").length === 1, "moving onto the next occurrence does not duplicate");
+  assert(movedRows.some((r) => r.scheduled_date === "2027-01-19"), "later jobs shift with the move");
+
+  const failMove = (await admin("/api/jobs", { method: "POST", body: {
+    customerName: "Sample Move Fail", address: "33 Bounce St, Puyallup, WA", jobType: "dropoff", sizeId: size.id,
+    scheduledDate: "2027-01-05", repeatFreq: "weekly",
+  } })).job;
+  const failLater = seriesJobs(db, failMove.seriesId).find((r) => r.scheduled_date === "2027-01-12");
+  const failCan = st.dumpsters.find((c) => c.sizeId === size.id && c.status === "in_yard" && !c.retired);
+  await admin(`/api/jobs/${failLater.id}`, { method: "PATCH", body: { status: "done", dumpsterId: failCan.id } });
+  const failFirst = seriesJobs(db, failMove.seriesId).find((r) => r.scheduled_date === "2027-01-05");
+  const failed = await admin(`/api/jobs/${failFirst.id}`, { method: "PATCH", body: { scheduledDate: "2027-01-12", repeatScope: "future", repeatFreq: "weekly" }, raw: true });
+  assert(failed.status === 409, "a move onto a finished occurrence is refused");
+  assert((await admin(`/api/jobs/${failFirst.id}`)).job.scheduledDate === "2027-01-05", "a failed move leaves the original date");
+  assert(seriesJobs(db, failMove.seriesId).filter((r) => r.scheduled_date === "2027-01-12").length === 1, "a failed move does not duplicate the target date");
+
+  const single = (await admin("/api/jobs", { method: "POST", body: {
+    customerName: "Sample Single", address: "34 Bounce St, Puyallup, WA", jobType: "dropoff", sizeId: size.id,
+    scheduledDate: today, repeatFreq: "weekly", notes: "Stand",
+  } })).job;
+  const singleLater = seriesJobs(db, single.seriesId).find((r) => r.scheduled_date > today);
+  const doneNoAsk = await admin(`/api/jobs/${single.id}`, { method: "PATCH", body: { status: "done", dumpsterId: failCan.id }, raw: true });
+  assert(doneNoAsk.status === 200 && doneNoAsk.data.job.status === "done", "marking done does not ask this vs future");
+  const assignNoAsk = await admin(`/api/jobs/${singleLater.id}`, { method: "PATCH", body: { driverId: "driver-maria" }, raw: true });
+  assert(assignNoAsk.status === 200, "assigning a driver does not ask this vs future");
+  const noop = await admin(`/api/jobs/${singleLater.id}`, { method: "PATCH", body: {
+    customerName: "Sample Single", address: "34 Bounce St, Puyallup, WA", jobType: "dropoff", sizeId: size.id,
+    scheduledDate: singleLater.scheduled_date, notes: "Stand", repeatFreq: "weekly",
+  }, raw: true });
+  assert(noop.status === 200, "saving a repeating job with nothing changed does not ask");
+  const laterAfterDone = (await admin(`/api/jobs/${singleLater.id}`)).job;
+  assert(laterAfterDone.status === "scheduled" && !laterAfterDone.dumpsterId, "finishing one job does not finish or assign a can on later jobs");
+
+  await admin(`/api/dumpsters/${can.id}/location`, { method: "POST", body: { placeKind: "site", address: "35 Can St, Puyallup, WA", customerName: "Sample Can Clear" } });
+  const clearJob = (await admin("/api/jobs", { method: "POST", body: {
+    customerName: "Sample Can Clear", address: "35 Can St, Puyallup, WA", jobType: "swap", sizeId: size21.id,
+    scheduledDate: today, repeatFreq: "weekly",
+  } })).job;
+  assert(clearJob.dumpsterId === can.id, "today's repeating swap starts with the can on site");
+  await admin(`/api/jobs/${clearJob.id}`, { method: "PATCH", body: { dumpsterId: null } });
+  await admin("/api/state");
+  assert(!(await admin(`/api/jobs/${clearJob.id}`)).job.dumpsterId, "clearing today's can is not filled back in");
 
   db.close();
   srv.child.kill();

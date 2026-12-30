@@ -118,6 +118,8 @@ export function calendarRange(query = {}) {
     LEFT JOIN sizes z ON z.id = j.size_id
     LEFT JOIN drivers d ON d.id = j.driver_id
     WHERE j.scheduled_date >= ? AND j.scheduled_date <= ?
+      AND NOT (j.status = 'scheduled' AND j.series_id IS NOT NULL AND js.status = 'paused')
+      AND NOT (j.status = 'cancelled' AND j.cancelled_by = 'repeat-schedule')
     ORDER BY j.scheduled_date, j.route_order, j.created_at
   `).all(start, end).map((r) => ({
     id: r.id,

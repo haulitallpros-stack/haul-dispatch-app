@@ -578,7 +578,11 @@ export function listDumpsters() {
 }
 
 export function listJobs(date) {
-  return db.prepare(`${JOB_SELECT} WHERE j.scheduled_date = ? ORDER BY j.route_order, j.created_at`).all(date).map(mapJob);
+  return db.prepare(
+    `${JOB_SELECT} WHERE j.scheduled_date = ? AND ${repeats.HIDE_PAUSED_SQL}
+     AND NOT (j.status = 'cancelled' AND j.cancelled_by = 'repeat-schedule')
+     ORDER BY j.route_order, j.created_at`,
+  ).all(date).map(mapJob);
 }
 
 export function getJob(id) {
@@ -1387,7 +1391,15 @@ export async function updateJob(id, input, user) {
     throw err;
   }
   const updatedRow = db.prepare("SELECT * FROM jobs WHERE id = ?").get(id);
-  if (user.role === "admin") repeats.afterOfficeJobUpdate(existing, updatedRow, input, user);
+  if (user.role === "admin") {
+    try {
+      repeats.afterOfficeJobUpdate(existing, updatedRow, input, user);
+    } catch (err) {
+      const cols = Object.keys(existing).filter((col) => col !== "id");
+      db.prepare(`UPDATE jobs SET ${cols.map((col) => `${col}=?`).join(",")} WHERE id=?`).run(...cols.map((col) => existing[col]), id);
+      throw err;
+    }
+  }
   changed();
   const warning = nextStatus === "done" || nextStatus === "cancelled" ? null : canBookingWarning(id, fields);
   return { job: jobById(id), effect, ...(warning ? { warning } : {}) };
@@ -1622,7 +1634,9 @@ function saveProof(jobId, proof, user) {
 export function reorderJobs(date, columns) {
   assertDate(date, "Date");
   if (!Array.isArray(columns)) throw httpError(400, "Columns are required.");
-  const all = db.prepare("SELECT id, truck_id, driver_id FROM jobs WHERE scheduled_date = ?").all(date);
+  const all = db.prepare(
+    `SELECT j.id, j.truck_id, j.driver_id FROM jobs j WHERE j.scheduled_date = ? AND ${repeats.HIDE_PAUSED_SQL}`,
+  ).all(date);
   const byId = new Map(all.map((j) => [j.id, j]));
   const seen = new Set();
   db.exec("BEGIN");
@@ -2468,6 +2482,7 @@ export function state(date) {
   const jobs = listJobs(day);
   const upcomingUnassigned = db.prepare(
     `${JOB_SELECT} WHERE j.driver_id IS NULL AND j.status IN ('scheduled','en_route') AND j.scheduled_date >= ? AND j.scheduled_date != ?
+     AND ${repeats.HIDE_PAUSED_SQL}
      ORDER BY j.scheduled_date, j.route_order LIMIT 15`,
   ).all(today, day).map(mapJob);
   return {
@@ -2551,7 +2566,7 @@ export function driverRoute(driverId, date) {
   const driver = listDrivers().find((item) => item.id === driverId);
   if (!driver) throw httpError(404, "Driver not found.");
   const jobs = db.prepare(
-    `${JOB_SELECT} WHERE j.driver_id = ? AND j.scheduled_date = ? AND j.status != 'cancelled' ORDER BY j.route_order, j.created_at`,
+    `${JOB_SELECT} WHERE j.driver_id = ? AND j.scheduled_date = ? AND j.status != 'cancelled' AND ${repeats.HIDE_PAUSED_SQL} ORDER BY j.route_order, j.created_at`,
   ).all(driverId, day).map(mapJob);
   // The pre-trip (DVIR) is always today's, even when the driver is looking at another day's stops,
   // so the lock and the "can start/finish" check never change just because the date changed.
@@ -2817,8 +2832,9 @@ function lookAhead(start, days = 14) {
     ).get(size.id).n;
   }
   const jobs = db.prepare(
-    `SELECT job_type, size_id, scheduled_date FROM jobs
-     WHERE scheduled_date >= ? AND scheduled_date < ? AND status NOT IN ('cancelled', 'done') AND size_id IS NOT NULL`,
+    `SELECT job_type, size_id, scheduled_date FROM jobs j
+     WHERE scheduled_date >= ? AND scheduled_date < ? AND status NOT IN ('cancelled', 'done') AND size_id IS NOT NULL
+     AND ${repeats.HIDE_PAUSED_SQL}`,
   ).all(start, addDays(start, days));
   const rows = [];
   for (let i = 0; i < days; i += 1) {

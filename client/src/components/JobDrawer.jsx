@@ -268,15 +268,20 @@ export default function JobDrawer({ job, defaultDate, onClose, prefill = null, o
     }
   }
 
+  function seriesFieldsChanged() {
+    const keys = ["customerName", "customerPhone", "address", "jobType", "sizeId", "scheduledDate", "notes", "customerId", "siteId", "poNumber", "returnYardId", "repeatFreq", "repeatEndDate"];
+    return keys.some((k) => String(form[k] ?? "") !== String(baseline[k] ?? ""));
+  }
+
   async function save(event) {
     event.preventDefault();
-    const needsAsk = job?.seriesId && job.status !== "done" && !job.effectApplied;
+    const needsAsk = job?.seriesId && job.status !== "done" && !job.effectApplied && seriesFieldsChanged();
     if (needsAsk) {
       pendingSave.current = true;
       setAskScope(true);
       return;
     }
-    await persist();
+    await persist(job?.seriesId ? "this" : undefined);
   }
 
   return (
