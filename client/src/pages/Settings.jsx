@@ -7,10 +7,15 @@ export default function Settings() {
   const [note, setNote] = useState("");
   const [start, setStart] = useState({ label: "", lat: "", lng: "" });
   const [driveCost, setDriveCost] = useState({ hourly: "", mph: "" });
+  const [siteAge, setSiteAge] = useState({ green: "14", yellow: "30" });
   function syncForm(st) {
     setSettings(st);
     setStart({ label: st.routeStart.label, lat: st.routeStart.lat, lng: st.routeStart.lng });
     setDriveCost({ hourly: st.drivingCostPerHour != null ? String(st.drivingCostPerHour) : "", mph: st.avgRoadMph != null ? String(st.avgRoadMph) : "35" });
+    setSiteAge({
+      green: st.siteAgeGreenMax != null ? String(st.siteAgeGreenMax) : "14",
+      yellow: st.siteAgeYellowMax != null ? String(st.siteAgeYellowMax) : "30",
+    });
   }
   useEffect(() => {
     api("/api/settings").then((d) => syncForm(d.settings)).catch((e) => setError(e.message));
@@ -28,7 +33,7 @@ export default function Settings() {
       <div className="page-head">
         <div>
           <h1>Settings</h1>
-          <p>Driver photo rule, materials hauled away, route start, and backups.</p>
+          <p>Driver photo rule, days-on-site colors, materials hauled away, route start, and backups.</p>
         </div>
       </div>
       {error ? <p className="error">{error}</p> : null}
@@ -40,6 +45,40 @@ export default function Settings() {
             onChange={(e) => save({ requirePhotos: e.target.checked }, e.target.checked ? "Photos are now required to complete a drop or pickup." : "Photos are now optional.")} />
           <span><strong>Require photos</strong><br /><span className="muted">On: the driver can't finish a drop or pickup without a photo. Off: photos are optional.</span></span>
         </label>
+      </section>
+      <section className="report-card" aria-label="Days on site colors">
+        <h2>Days on site colors</h2>
+        <p className="muted">On-site cans on Map and Dumpsters are colored by how long they have been sitting. Cans in the yard, at a dump, or in repair are not colored this way. The day count is always shown with the color.</p>
+        <form className="log-form" onSubmit={(e) => {
+          e.preventDefault();
+          if (String(siteAge.green).trim() === "" || String(siteAge.yellow).trim() === "") {
+            setError("Enter whole days from 0 to 3650.");
+            return;
+          }
+          const green = Number(siteAge.green);
+          const yellow = Number(siteAge.yellow);
+          if (!Number.isInteger(green) || !Number.isInteger(yellow) || green < 0 || yellow < 0 || green > 3650 || yellow > 3650) {
+            setError("Enter whole days from 0 to 3650.");
+            return;
+          }
+          if (yellow <= green) {
+            setError("Yellow days must be more than green days.");
+            return;
+          }
+          save({ siteAgeGreenMax: green, siteAgeYellowMax: yellow }, `Days on site colors saved: green through ${green}, yellow through ${yellow}, red after that.`);
+        }}>
+          <label className="field">Green through day
+            <input type="number" step="1" min="0" max="3650" inputMode="numeric" value={siteAge.green} onChange={(e) => setSiteAge((s) => ({ ...s, green: e.target.value }))} />
+            <small>Default 14. Cans on site this many days or fewer are green.</small>
+          </label>
+          <label className="field">Yellow through day
+            <input type="number" step="1" min="1" max="3650" inputMode="numeric" value={siteAge.yellow} onChange={(e) => setSiteAge((s) => ({ ...s, yellow: e.target.value }))} />
+            <small>Default 30. After this day, on-site cans are red. Must be more than the green day.</small>
+          </label>
+          <div className="row-actions">
+            <button className="btn" type="submit" disabled={!settings}>Save day limits</button>
+          </div>
+        </form>
       </section>
       <MaterialsList onError={setError} onNote={setNote} />
       <section className="report-card dump-cost-settings" aria-label="Dump suggestion cost">

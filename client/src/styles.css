@@ -1270,6 +1270,19 @@ th { font-weight: 600; color: var(--muted); font-size: 14px; }
 .driver-app.sun .weather-details, .driver-app.sun .weather-where { color: #fff; }
 .weather-chunk { white-space: nowrap; }
 
+/* New job: type to search saved customers. 16px keeps iPhone from zooming the page. */
+.customer-pick { display: flex; flex-direction: column; gap: 8px; }
+.customer-pick-row { display: flex; gap: 8px; align-items: stretch; }
+.customer-pick-input { flex: 1; min-width: 0; min-height: 48px; font-size: 16px; }
+.customer-pick-clear, .customer-pick-browse { min-height: 48px; font-size: 16px; }
+.customer-pick-browse { width: 100%; }
+.customer-pick-list { list-style: none; margin: 0; padding: 0; max-height: 240px; overflow: auto; border: 1px solid var(--line-strong); border-radius: 12px; background: #fff; }
+.customer-pick-option { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; width: 100%; min-height: 48px; padding: 10px 12px; border: 0; border-bottom: 1px solid var(--line); background: #fff; text-align: left; font-size: 16px; }
+.customer-pick-option.active, .customer-pick-option[aria-selected="true"] { background: #f4f7f2; }
+.customer-pick-option span { color: var(--muted); font-size: 14px; }
+.customer-pick-empty { padding: 12px; font-size: 15px; }
+.customer-pick-chosen { margin: 0; }
+
 /* Compact driver day header so the current stop is on screen without scrolling. */
 .driver-v2 .day-head { display: flex; flex-direction: column; gap: 6px; margin-bottom: 6px; }
 .driver-v2 .offline-bar { margin: 0; padding: 6px 10px; min-height: 44px; }
@@ -1359,3 +1372,22 @@ th { font-weight: 600; color: var(--muted); font-size: 14px; }
 
 .map-row-unpinned > .btn.secondary:first-child { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; text-align: left; }
 .map-row-addr { width: 100%; font-size: 12px; font-weight: 400; }
+.map-list-row > .btn.secondary:first-child { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; text-align: left; }
+.map-list-row > .btn.secondary:first-child > span:first-child { white-space: nowrap; }
+
+/* ---------- Days on site colors ---------- */
+.site-age { display: grid; gap: 8px; margin: 0 0 12px; }
+.site-age-legend { display: flex; gap: 10px 14px; flex-wrap: wrap; align-items: center; font-size: 13px; color: var(--muted); }
+.site-age-legend-title { font-weight: 600; color: var(--ink); }
+.site-age-legend span, .site-age-filter { display: inline-flex; align-items: center; gap: 6px; }
+.site-age-legend i, .site-age-filter i, .site-age-chip i { width: 10px; height: 10px; border-radius: 999px; flex: none; display: inline-block; }
+.site-age-filters { margin-bottom: 0; }
+.filters .btn[aria-pressed="true"], .site-age-filters .btn[aria-pressed="true"] { background: var(--charcoal); color: #ffffff; border-color: var(--charcoal); }
+.site-age-chip { white-space: nowrap; }
+.site-age-chip.site-age-green { background: var(--green-bg); color: var(--green-ink); }
+.site-age-chip.site-age-yellow { background: var(--amber-bg); color: var(--amber-ink); }
+.site-age-chip.site-age-red { background: var(--red-bg); color: var(--red); }
+.can.can-age { border-left-width: 5px; }
+.can.can-age-green { border-left-color: #2f9e44; }
+.can.can-age-yellow { border-left-color: #e0a800; }
+.can.can-age-red { border-left-color: #b61b00; }

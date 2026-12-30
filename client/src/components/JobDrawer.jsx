@@ -11,6 +11,7 @@ import NavigateButton from "./NavigateButton.jsx";
 import { CanceledBadge, LoadActions } from "./CancelDelete.jsx";
 import { SiteDialog, SiteTag, activeSites } from "./Sites.jsx";
 import { canChangeText } from "./CanFix.jsx";
+import CustomerPick from "./CustomerPick.jsx";
 
 // Fields kept in a draft. Photos are never part of this form, so nothing binary is stored.
 const DRAFT_FIELDS = ["customerName", "customerPhone", "address", "jobType", "sizeId", "dumpsterId", "emptyDumpsterId", "facilityId", "returnYardId", "scheduledDate", "driverId", "truckId", "notes", "status", "customerId", "siteId", "poNumber", "materialId"];
@@ -195,10 +196,7 @@ export default function JobDrawer({ job, defaultDate, onClose, prefill = null, o
       <form onSubmit={save}>
         {error ? <p className="error">{error}</p> : null}
         <Field label="Customer">
-          <select value={form.customerId || ""} onChange={(e) => pickCustomer(e.target.value)}>
-            <option value="">Type a name, or pick a saved customer</option>
-            {(data.customers || []).map((customer) => <option key={customer.id} value={customer.id}>{customer.name}</option>)}
-          </select>
+          <CustomerPick customers={data.customers || []} form={form} setForm={setForm} onPick={pickCustomer} />
         </Field>
         {form.customerId ? (
           <Field label="Job site" hint={pickable.length > 1 ? "This customer has more than one site. Pick the one this load is for." : ""}>

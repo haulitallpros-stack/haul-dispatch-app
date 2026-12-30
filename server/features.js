@@ -29,16 +29,43 @@ export function avgRoadMph() {
   const n = Number(raw);
   return Number.isFinite(n) && n >= 5 && n <= 80 ? n : 35;
 }
+const SITE_AGE_GREEN_DEFAULT = 14;
+const SITE_AGE_YELLOW_DEFAULT = 30;
+const SITE_AGE_MAX_DAYS = 3650;
+function readDayLimit(key, fallback) {
+  const raw = setting(key);
+  if (raw == null || raw === "") return fallback;
+  const n = Number(raw);
+  return Number.isInteger(n) ? n : fallback;
+}
+export function siteAgeLimits() {
+  let greenMax = readDayLimit("site_age_green_max", SITE_AGE_GREEN_DEFAULT);
+  let yellowMax = readDayLimit("site_age_yellow_max", SITE_AGE_YELLOW_DEFAULT);
+  if (greenMax < 0 || yellowMax <= greenMax || greenMax > SITE_AGE_MAX_DAYS || yellowMax > SITE_AGE_MAX_DAYS) {
+    greenMax = SITE_AGE_GREEN_DEFAULT;
+    yellowMax = SITE_AGE_YELLOW_DEFAULT;
+  }
+  return { siteAgeGreenMax: greenMax, siteAgeYellowMax: yellowMax };
+}
+function parseDayLimit(value, label) {
+  if (value === "" || value == null || typeof value === "boolean") throw httpError(400, `${label} must be a whole number of days from 0 to ${SITE_AGE_MAX_DAYS}.`);
+  const n = typeof value === "number" ? value : Number(String(value).trim());
+  if (!Number.isInteger(n) || n < 0 || n > SITE_AGE_MAX_DAYS) throw httpError(400, `${label} must be a whole number of days from 0 to ${SITE_AGE_MAX_DAYS}.`);
+  return n;
+}
 export function appSettings() {
   const yard = setting("route_start");
   let start = null;
   try { start = yard ? JSON.parse(yard) : null; } catch { start = null; }
   if (!start) start = defaultStart();
+  const age = siteAgeLimits();
   return {
     requirePhotos: requirePhotos(),
     routeStart: start,
     drivingCostPerHour: drivingCostPerHour(),
     avgRoadMph: avgRoadMph(),
+    siteAgeGreenMax: age.siteAgeGreenMax,
+    siteAgeYellowMax: age.siteAgeYellowMax,
   };
 }
 function defaultStart() {
@@ -74,6 +101,14 @@ export function updateSettings(input = {}) {
       if (!Number.isFinite(n) || n < 5 || n > 80) throw httpError(400, "Enter an average road speed between 5 and 80 mph.");
       setSetting("avg_road_mph", Math.round(n * 10) / 10);
     }
+  }
+  if (input.siteAgeGreenMax !== undefined || input.siteAgeYellowMax !== undefined) {
+    const current = siteAgeLimits();
+    const greenMax = input.siteAgeGreenMax !== undefined ? parseDayLimit(input.siteAgeGreenMax, "Green days") : current.siteAgeGreenMax;
+    const yellowMax = input.siteAgeYellowMax !== undefined ? parseDayLimit(input.siteAgeYellowMax, "Yellow days") : current.siteAgeYellowMax;
+    if (yellowMax <= greenMax) throw httpError(400, "Yellow days must be more than green days.");
+    setSetting("site_age_green_max", greenMax);
+    setSetting("site_age_yellow_max", yellowMax);
   }
   return appSettings();
 }

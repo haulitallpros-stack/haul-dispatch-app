@@ -7,11 +7,14 @@ import { Gallery, Uploader } from "../components/Gallery.jsx";
 import LocationSheet, { LocationHistory } from "../components/LocationSheet.jsx";
 import PinSheet from "../components/PinSheet.jsx";
 import { Modal } from "../components/CancelDelete.jsx";
+import { SiteAgeBar, SiteAgeChip, canPassesSiteAgeFilter } from "../components/SiteAge.jsx";
+import { siteAgeGroup, siteAgeLimitsFromSettings } from "../siteAge.js";
 
 export default function Dumpsters() {
   const { data, reload, notify } = useYard();
   const [q, setQ] = useState("");
   const [status, setStatus] = useState("all");
+  const [ageFilter, setAgeFilter] = useState("all");
   const [yardFilter, setYardFilter] = useState("all");
   const [editing, setEditing] = useState(null);
   const [creating, setCreating] = useState(false);
@@ -29,8 +32,9 @@ export default function Dumpsters() {
     if (yardFilter !== "all" && !(["in_yard", "needs_repair"].includes(c.status) && c.yardId === yardFilter)) return false;
     if (status === "retired") return c.retired;
     if (status !== "all" && (c.status !== status || c.retired)) return false;
+    if (!canPassesSiteAgeFilter(c, ageFilter, data?.settings)) return false;
     return true;
-  }).sort(byNumber), [data, q, status, yardFilter]);
+  }).sort(byNumber), [data, q, status, yardFilter, ageFilter]);
   if (!data) return <p className="loading">Loading cans…</p>;
   const active = data.dumpsters.filter((c) => !c.retired);
   const retired = data.dumpsters.filter((c) => c.retired);
@@ -136,6 +140,7 @@ export default function Dumpsters() {
           <button key={id} className="btn tiny secondary" type="button" aria-pressed={status === id} onClick={() => setStatus(id)}>{id === "all" ? `All (${active.length})` : id === "retired" ? `Retired (${retired.length})` : `${statusLabel(id)} (${active.filter((c) => c.status === id).length})`}</button>
         ))}
       </div>
+      <SiteAgeBar data={data} filter={ageFilter} onFilter={setAgeFilter} />
       {multiYard ? (
         <label className="yard-filter">Yard
           <select value={yardFilter} onChange={(e) => setYardFilter(e.target.value)}>
@@ -145,26 +150,30 @@ export default function Dumpsters() {
         </label>
       ) : null}
       <div className="can-list">
-        {shown.map((can) => (
-          <article key={can.id} className={can.retired ? "can retired" : "can"}>
-            <div className="row-actions">
-              <span className="can-no" style={{ fontSize: 22 }}>{can.number}</span>
-              <span className="chip">{can.sizeLabel}</span>
-              <span className="chip">{can.retired ? "Retired" : statusLabel(can.status)}</span>
-              {can.yardName && ["in_yard", "needs_repair"].includes(can.status) ? <span className="chip yard-chip">{can.yardName}</span> : null}
-              {!can.retired && (can.lat == null || can.lng == null) ? <span className="chip fac-no-chip">No pin</span> : null}
-            </div>
-            <div>{can.status === "on_site" ? `${can.customerName || "No customer"} · ` : can.customerName ? `${can.customerName} · ` : ""}{can.address}</div>
-            <div className="muted">{sitLabel(can)}{can.facilityName ? ` · ${can.facilityName}` : ""}</div>
-            <div className="row-actions">
-              <button className="btn tiny loc-btn" type="button" onClick={() => setLocating(can)}>Update location</button>
-              {!can.retired ? <button className="btn tiny secondary" type="button" onClick={() => setPinning(can)}>Fix pin</button> : null}
-              <button className="btn tiny secondary" type="button" onClick={() => setEditing(can)}>Edit</button>
-              <button className="btn tiny secondary" type="button" onClick={() => retire(can, !can.retired)}>{can.retired ? "Restore" : "Retire"}</button>
-              <button className="btn tiny danger" type="button" onClick={() => remove(can)}>Delete</button>
-            </div>
-          </article>
-        ))}
+        {shown.map((can) => {
+          const ageGroup = siteAgeGroup(can, siteAgeLimitsFromSettings(data.settings));
+          return (
+            <article key={can.id} className={`${can.retired ? "can retired" : "can"}${ageGroup ? ` can-age can-age-${ageGroup}` : ""}`}>
+              <div className="row-actions">
+                <span className="can-no" style={{ fontSize: 22 }}>{can.number}</span>
+                <span className="chip">{can.sizeLabel}</span>
+                <span className="chip">{can.retired ? "Retired" : statusLabel(can.status)}</span>
+                <SiteAgeChip can={can} settings={data.settings} />
+                {can.yardName && ["in_yard", "needs_repair"].includes(can.status) ? <span className="chip yard-chip">{can.yardName}</span> : null}
+                {!can.retired && (can.lat == null || can.lng == null) ? <span className="chip fac-no-chip">No pin</span> : null}
+              </div>
+              <div>{can.status === "on_site" ? `${can.customerName || "No customer"} · ` : can.customerName ? `${can.customerName} · ` : ""}{can.address}</div>
+              <div className="muted">{sitLabel(can)}{can.facilityName ? ` · ${can.facilityName}` : ""}</div>
+              <div className="row-actions">
+                <button className="btn tiny loc-btn" type="button" onClick={() => setLocating(can)}>Update location</button>
+                {!can.retired ? <button className="btn tiny secondary" type="button" onClick={() => setPinning(can)}>Fix pin</button> : null}
+                <button className="btn tiny secondary" type="button" onClick={() => setEditing(can)}>Edit</button>
+                <button className="btn tiny secondary" type="button" onClick={() => retire(can, !can.retired)}>{can.retired ? "Restore" : "Retire"}</button>
+                <button className="btn tiny danger" type="button" onClick={() => remove(can)}>Delete</button>
+              </div>
+            </article>
+          );
+        })}
       </div>
       {locating ? (
         <LocationSheet
