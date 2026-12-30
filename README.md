@@ -39,6 +39,10 @@ Import a QuickBooks customer list (.csv, .xls, or .xlsx) from QuickBooks Online 
 
 Every stop on the driver's phone has a **Navigate** button, and so do the dump facility and return yard lines on a stop, the driver's "Dump sites and yards" list, and the office stop details and Edit stop drawer. It opens turn-by-turn directions to the address (using the saved latitude and longitude when there is one). Apple Maps opens on iPhone and iPad, Google Maps everywhere else. The small arrow next to the button picks the other app and remembers it on that phone.
 
+## Days on site colors
+
+Office Map and Dumpsters color on-site cans by how long they have been sitting, using the same days-on-site count as the rest of the app. Default groups are 0–14 days green, 15–30 days yellow, and 31 or more days red. The two day limits are on **Settings**. Cans in the yard, at a dump, or in repair keep their usual status color. Each colored can also shows the day count, and both pages have a small legend plus filters for each color group.
+
 ## Monthly report
 
 Office only: **Reports** in the top menu. Pick a month (it opens on the current month, Pacific time). It shows jobs completed, tons, dumps, hourly trucking hours, the average days on site for cans picked up that month, tons and ticket fees per facility (with ticket counts), and jobs per customer by job type with tons, most jobs first. Each table has an Export CSV button, and Print gives a clean one-page-per-section layout. Ticket fees are what the company paid at the scale. Nothing here bills a customer.
