@@ -2,6 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { db } from "./db.js";
 import { httpError, text, assertDate, companyToday } from "./util.js";
+import { parsePlacement } from "./placement.js";
 
 const nowIso = () => new Date().toISOString();
 
@@ -281,6 +282,9 @@ function mapBooking(r) {
   return {
     id: r.id, name: r.name, phone: r.phone, email: r.email, address: r.address, sizeYards: r.size_yards,
     desiredDate: r.desired_date, notes: r.notes, status: r.status, jobId: r.job_id, createdAt: r.created_at, decidedAt: r.decided_at,
+    placementLat: r.placement_lat == null ? null : Number(r.placement_lat),
+    placementLng: r.placement_lng == null ? null : Number(r.placement_lng),
+    placementNote: r.placement_note || "",
   };
 }
 export function createBookingRequest(input = {}) {
@@ -296,8 +300,9 @@ export function createBookingRequest(input = {}) {
   let desiredDate = null;
   if (input.desiredDate) desiredDate = assertDate(input.desiredDate, "Date");
   const notes = text(input.notes, 2000, { label: "Notes" });
-  db.prepare("INSERT INTO booking_requests (id, name, phone, email, address, size_yards, desired_date, notes, created_at) VALUES (?,?,?,?,?,?,?,?,?)")
-    .run(randomUUID(), name, phone, email, address, sizeYards, desiredDate, notes, nowIso());
+  const placement = parsePlacement(input, null);
+  db.prepare("INSERT INTO booking_requests (id, name, phone, email, address, size_yards, desired_date, notes, created_at, placement_lat, placement_lng, placement_note) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
+    .run(randomUUID(), name, phone, email, address, sizeYards, desiredDate, notes, nowIso(), placement.placementLat, placement.placementLng, placement.placementNote);
   return { ok: true };
 }
 export function listBookingRequests() {
@@ -318,6 +323,9 @@ export function decideBookingRequest(id, decision, user) {
     scheduledDate: row.desired_date || "", sizeYards: row.size_yards,
     notes: [row.notes, row.email ? `Email: ${row.email}` : ""].filter(Boolean).join("\n"),
     bookingRequestId: row.id,
+    placementLat: row.placement_lat == null ? null : Number(row.placement_lat),
+    placementLng: row.placement_lng == null ? null : Number(row.placement_lng),
+    placementNote: row.placement_note || "",
   } : null;
   return { request: mapBooking(db.prepare("SELECT * FROM booking_requests WHERE id = ?").get(id)), draft };
 }

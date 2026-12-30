@@ -13,6 +13,7 @@ import { verifySecret } from "./util.js";
 import { monthlyReport, periodReport, periodWithInsights } from "./reports.js";
 import * as features from "./features.js";
 import { geocode } from "./geocode.js";
+import { satelliteMapConfig } from "./mapTiles.js";
 import { buildPdf } from "./pdf.js";
 import { correctCan } from "./canfix.js";
 import * as access from "./access.js";
@@ -160,6 +161,27 @@ app.post("/api/public/jobs/:token/requests", (req, res, next) => {
     next(err);
   }
 });
+app.get("/api/public/map-config", (_req, res) => {
+  res.json(satelliteMapConfig());
+});
+const publicGeoHits = new Map();
+function publicGeoOk(ip) {
+  const now = Date.now();
+  const list = (publicGeoHits.get(ip) || []).filter((t) => now - t < 60 * 60 * 1000);
+  if (list.length >= 30) { publicGeoHits.set(ip, list); return false; }
+  list.push(now);
+  publicGeoHits.set(ip, list);
+  if (publicGeoHits.size > 5000) publicGeoHits.clear();
+  return true;
+}
+app.get("/api/public/geocode", asyncRoute(async (req, res) => {
+  const ip = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim() || req.socket.remoteAddress || "unknown";
+  if (!publicGeoOk(ip)) return res.status(429).json({ error: "Too many address lookups. Please try again later." });
+  const q = String(req.query.q || "").trim().slice(0, 240);
+  if (q.length < 3) return res.json({ lat: null, lng: null });
+  const pin = await geocode(q);
+  res.json({ lat: pin?.lat ?? null, lng: pin?.lng ?? null });
+}));
 // Health check for Render and uptime monitors. Touches the database so a broken disk fails the check.
 app.get("/api/health", (_req, res) => {
   try {
@@ -438,6 +460,10 @@ app.get("/api/geocode/reverse", requireUser, asyncRoute(async (req, res) => {
 }));
 app.get("/api/geocode/search", requireUser, asyncRoute(async (req, res) => {
   res.json({ results: await searchAddresses(String(req.query.q || "")) });
+}));
+app.get("/api/geocode/locate", requireUser, asyncRoute(async (req, res) => {
+  const pin = await geocode(String(req.query.q || ""));
+  res.json({ lat: pin?.lat ?? null, lng: pin?.lng ?? null });
 }));
 
 app.post("/api/jobs/:id/timer", requireUser, (req, res) => {
