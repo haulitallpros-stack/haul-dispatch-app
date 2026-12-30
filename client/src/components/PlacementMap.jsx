@@ -41,6 +41,7 @@ export default function PlacementMap({
   height = 220,
   onPick,
   label = "Placement map",
+  zoomControl = true,
 }) {
   const el = useRef(null);
   const mapRef = useRef(null);
@@ -59,8 +60,8 @@ export default function PlacementMap({
       : hasPlacementPin(centerLat, centerLng)
         ? [Number(centerLat), Number(centerLng)]
         : fallbackCenter;
-    const zoom = hasPlacementPin(lat, lng) || hasPlacementPin(centerLat, centerLng) ? 18 : 11;
-    const map = L.map(el.current, { zoomControl: true, attributionControl: true }).setView(start, zoom);
+    const zoom = hasPlacementPin(lat, lng) || hasPlacementPin(centerLat, centerLng) ? 17 : 11;
+    const map = L.map(el.current, { zoomControl, attributionControl: true }).setView(start, zoom);
     mapRef.current = map;
     if (editable) {
       map.on("click", (e) => {

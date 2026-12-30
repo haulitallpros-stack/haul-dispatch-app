@@ -32,6 +32,7 @@ export default function PlacementView({ job, compact = true }) {
               centerLng={centerLng}
               editable={false}
               height={compact ? 156 : 220}
+              zoomControl={false}
               label="Satellite view of can placement"
             />
           ) : <div className="placement-map" style={{ height: compact ? 156 : 220 }} />}
@@ -42,7 +43,7 @@ export default function PlacementView({ job, compact = true }) {
       {open ? (
         <div className="placement-expand" role="dialog" aria-modal="true" aria-label="Can placement" onClick={() => setOpen(false)}>
           <div className="placement-expand-card" onClick={(e) => e.stopPropagation()}>
-            <div className="placement-picker-head">
+            <div className="placement-expand-head">
               <strong>Where the can sits</strong>
               <button type="button" className="btn secondary tiny" onClick={() => setOpen(false)}>Close</button>
             </div>
