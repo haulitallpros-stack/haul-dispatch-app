@@ -1,6 +1,6 @@
 import { useState } from "react";
 import PlacementPicker from "../components/PlacementPicker.jsx";
-import { placementPayload } from "../placement.js";
+import { clearPinIfAddressMoved, placementPayload } from "../placement.js";
 
 // Public booking request page (/request). Shows no existing data: sizes are a fixed list, nothing is loaded from the app.
 const SIZES = [10, 15, 20, 30, 40];
@@ -10,7 +10,18 @@ export default function BookingRequest() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [sent, setSent] = useState(false);
+  const [lookupNonce, setLookupNonce] = useState(0);
+  const [pinClearedNotice, setPinClearedNotice] = useState("");
   const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }));
+  function changeAddress(e) {
+    const nextAddress = e.target.value;
+    setForm((f) => {
+      const moved = clearPinIfAddressMoved(f.address, nextAddress, f);
+      if (moved.cleared) setPinClearedNotice("The placement pin was cleared because the address changed. The note is still here.");
+      else setPinClearedNotice("");
+      return { ...f, address: nextAddress, placementLat: moved.placementLat, placementLng: moved.placementLng, placementNote: moved.placementNote };
+    });
+  }
   async function submit(e) {
     e.preventDefault();
     setError("");
@@ -46,13 +57,16 @@ export default function BookingRequest() {
           <label className="field">Name *<input value={form.name} onChange={set("name")} autoComplete="name" maxLength={120} required /></label>
           <label className="field">Phone<input type="tel" value={form.phone} onChange={set("phone")} autoComplete="tel" maxLength={40} /></label>
           <label className="field">Email<input type="email" value={form.email} onChange={set("email")} autoComplete="email" maxLength={160} /></label>
-          <label className="field">Address where the dumpster goes *<input value={form.address} onChange={set("address")} autoComplete="street-address" maxLength={240} required /></label>
+          <label className="field">Address where the dumpster goes *<input value={form.address} onChange={changeAddress} onBlur={() => setLookupNonce((n) => n + 1)} autoComplete="street-address" maxLength={240} required /></label>
           <PlacementPicker
             publicLookup
+            customerWording
             address={form.address}
             placementLat={form.placementLat}
             placementLng={form.placementLng}
             placementNote={form.placementNote}
+            lookupNonce={lookupNonce}
+            pinClearedNotice={pinClearedNotice}
             onChange={(next) => setForm((f) => ({ ...f, ...next }))}
           />
           <label className="field">Dumpster size

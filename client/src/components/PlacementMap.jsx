@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
-import { hasPlacementPin } from "../placement.js";
+import { BUCKLEY_CITY_CENTER, hasPlacementPin } from "../placement.js";
 
 const DEFAULT_CONFIG = {
   tileUrl: "https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/{z}/{y}/{x}",
@@ -36,7 +36,7 @@ export default function PlacementMap({
   lng,
   centerLat,
   centerLng,
-  fallbackCenter = [39.7392, -104.9903],
+  fallbackCenter = BUCKLEY_CITY_CENTER,
   editable = false,
   height = 220,
   onPick,
@@ -137,6 +137,7 @@ export default function PlacementMap({
         markerRef.current = null;
       }
       if (hasPlacementPin(centerLat, centerLng)) map.setView([Number(centerLat), Number(centerLng)], Math.max(map.getZoom(), 17));
+      else map.setView(fallbackCenter, 12);
     }
   }, [lat, lng, centerLat, centerLng, editable, ready]);
 
@@ -144,6 +145,7 @@ export default function PlacementMap({
     <div className="placement-map-wrap">
       <div ref={el} className="placement-map" style={{ height }} role="application" aria-label={label} />
       {status ? <p className="placement-map-status" role="status">{status}</p> : null}
+      <p className="muted placement-age">Picture may be several years old.</p>
     </div>
   );
 }

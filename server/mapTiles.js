@@ -17,5 +17,10 @@ export function satelliteMapConfig() {
     maxZoom: Number.isFinite(maxZoom) ? maxZoom : 19,
     fallbackTileUrl: "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
     fallbackAttribution: "&copy; OpenStreetMap",
+    fallbackCenter: [47.1632, -122.0268],
+    fallbackLabel: "Buckley, WA",
+    imageryNote: "Picture may be several years old.",
+    closeUpSource: "usgs",
+    closeUpSkippedReason: "Washington statewide NAIP 2017 is listed under a custom license and for viewing only, which does not clearly allow this commercial dispatch use.",
   };
 }

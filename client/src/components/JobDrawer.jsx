@@ -13,7 +13,7 @@ import { SiteDialog, SiteTag, activeSites } from "./Sites.jsx";
 import { canChangeText } from "./CanFix.jsx";
 import CustomerPick from "./CustomerPick.jsx";
 import PlacementPicker from "./PlacementPicker.jsx";
-import { placementPayload } from "../placement.js";
+import { clearPinIfAddressMoved, placementPayload } from "../placement.js";
 
 // Fields kept in a draft. Photos are never part of this form, so nothing binary is stored.
 const DRAFT_FIELDS = ["customerName", "customerPhone", "address", "jobType", "sizeId", "dumpsterId", "emptyDumpsterId", "facilityId", "returnYardId", "scheduledDate", "driverId", "truckId", "notes", "status", "customerId", "siteId", "poNumber", "materialId"];
@@ -113,7 +113,21 @@ export default function JobDrawer({ job, defaultDate, onClose, prefill = null, o
   const [files, setFiles] = useState([]);
   const [siteDialog, setSiteDialog] = useState(false);
   const [localSites, setLocalSites] = useState([]); // sites added offline, not on the server yet
+  const [lookupNonce, setLookupNonce] = useState(0);
+  const [pinClearedNotice, setPinClearedNotice] = useState("");
+  const lastAddress = useRef(form.address);
   const set = (key) => (e) => setForm((f) => ({ ...f, [key]: e.target.value }));
+  useEffect(() => {
+    const prev = lastAddress.current;
+    lastAddress.current = form.address;
+    if (prev === form.address) return;
+    setForm((f) => {
+      const next = clearPinIfAddressMoved(prev, f.address, f);
+      if (next.cleared) setPinClearedNotice("The placement pin was cleared because the address changed. The note is still here.");
+      else setPinClearedNotice("");
+      return next.cleared ? { ...f, placementLat: null, placementLng: null, placementNote: next.placementNote } : f;
+    });
+  }, [form.address]);
 
   useEffect(() => {
     if (!job) return;
@@ -248,7 +262,7 @@ export default function JobDrawer({ job, defaultDate, onClose, prefill = null, o
         ) : null}
         <Field label="Name on the stop"><input value={form.customerName} onChange={set("customerName")} required /></Field>
         <Field label="Phone"><input value={form.customerPhone || ""} onChange={set("customerPhone")} /></Field>
-        <Field label="Address"><input value={form.address} onChange={set("address")} required /></Field>
+        <Field label="Address"><input value={form.address} onChange={set("address")} onBlur={() => setLookupNonce((n) => n + 1)} required /></Field>
         {job?.siteId && job.siteStatus === "closed" ? <p className="muted">This site is closed. The load keeps it for history.</p> : null}
         {job && form.address ? <div className="nav-row" style={{ marginTop: -6, marginBottom: 14 }}><NavigateButton address={form.address} lat={form.address === job.address ? job.lat : null} lng={form.address === job.address ? job.lng : null} label="Navigate to stop" /></div> : null}
         <PlacementPicker
@@ -258,7 +272,8 @@ export default function JobDrawer({ job, defaultDate, onClose, prefill = null, o
           placementNote={form.placementNote}
           knownLat={job && form.address === job.address ? job.lat : null}
           knownLng={job && form.address === job.address ? job.lng : null}
-          fallbackCenter={data.company?.yardLat != null ? [Number(data.company.yardLat), Number(data.company.yardLng)] : undefined}
+          lookupNonce={lookupNonce}
+          pinClearedNotice={pinClearedNotice}
           onChange={(next) => setForm((f) => ({ ...f, ...next }))}
         />
         <Field label="Job type"><div className="seg big">{JOB_TYPES.map((t) => <button type="button" key={t.id} aria-pressed={form.jobType === t.id} onClick={() => setForm((f) => ({ ...f, jobType: t.id }))}>{t.label}</button>)}</div></Field>

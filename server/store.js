@@ -7,7 +7,7 @@ const MATERIAL_TYPES = new Set(["swap", "pickup_return", "straight_pickup"]);
 import { snapshotBeforeEffect, clearSnapshots, listCanChanges, logCompletionCanChange } from "./canfix.js";
 import { recordDumpsterStatus } from "./cantrack.js";
 import { geocode, reverseGeocode } from "./geocode.js";
-import { parsePlacement } from "./placement.js";
+import { parsePlacement, placementAfterAddressChange } from "./placement.js";
 import { removeUpload, safeUploadPath, saveCertificateDataUrl, saveDataUrl } from "./files.js";
 import { listCustomers, mapSite } from "./customers.js";
 import {
@@ -1479,7 +1479,7 @@ async function jobFields(input, existing) {
     siteLabel,
     poNumber,
     returnYardId,
-    ...parsePlacement(input, existing),
+    ...placementAfterAddressChange(existing, address, parsePlacement(input, existing)),
   };
 }
 
@@ -2880,6 +2880,8 @@ export function publicJob(token) {
     placementLat: job.placementLat,
     placementLng: job.placementLng,
     placementNote: job.placementNote,
+    lat: job.lat,
+    lng: job.lng,
   };
 }
 

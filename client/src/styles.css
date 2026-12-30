@@ -967,6 +967,7 @@ th { font-weight: 600; color: var(--muted); font-size: 14px; }
 .placement-map { width: 100%; border-radius: 12px; border: 1px solid var(--line-strong); overflow: hidden; z-index: 1; background: #d9d3c5; }
 .placement-map-status { margin: 6px 0 0; font-size: 14px; color: var(--muted); }
 .placement-hint { margin: 0; font-size: 14px; }
+.placement-age { margin: 4px 0 0; font-size: 13px; }
 .placement-pin-icon { background: none; border: 0; }
 .placement-pin-icon span { display: block; width: 18px; height: 18px; border-radius: 50%; background: #f7931e; border: 3px solid #231f20; box-shadow: 0 0 0 2px #fff; }
 .placement-view { display: grid; gap: 8px; margin: 8px 0; padding: 10px; background: var(--bg); border-radius: 12px; }

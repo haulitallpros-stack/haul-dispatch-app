@@ -40,3 +40,32 @@ export function placementFromRow(row = {}) {
     placementNote: row.placement_note || "",
   };
 }
+
+export function placementAddressKey(address) {
+  return String(address || "")
+    .toLowerCase()
+    .replace(/\b(?:apt|apartment|unit|ste|suite|bldg|building|lot|spc|space)\.?\s*[a-z0-9-]+/gi, " ")
+    .replace(/#\s*[a-z0-9-]+/gi, " ")
+    .replace(/\b\d{5}(?:-\d{4})?\b/g, " ")
+    .replace(/[^a-z0-9]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function samePlacementAddress(a, b) {
+  const left = placementAddressKey(a);
+  const right = placementAddressKey(b);
+  return !!left && left === right;
+}
+
+export function placementAfterAddressChange(existing, nextAddress, parsed) {
+  if (!existing) return parsed;
+  if (samePlacementAddress(existing.address, nextAddress)) return parsed;
+  const oldLat = existing.placement_lat ?? existing.placementLat ?? null;
+  const oldLng = existing.placement_lng ?? existing.placementLng ?? null;
+  const keptOldPin = oldLat != null && oldLng != null
+    && parsed.placementLat === Number(oldLat)
+    && parsed.placementLng === Number(oldLng);
+  if (!keptOldPin) return parsed;
+  return { ...parsed, placementLat: null, placementLng: null };
+}

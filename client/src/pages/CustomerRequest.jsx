@@ -53,10 +53,13 @@ export default function CustomerRequest({ token }) {
               <label className="field">Note<textarea value={note} onChange={(e) => setNote(e.target.value)} maxLength={500} /></label>
               <PlacementPicker
                 publicLookup
+                customerWording
                 address={job.address}
                 placementLat={placement.placementLat}
                 placementLng={placement.placementLng}
                 placementNote={placement.placementNote}
+                knownLat={job.lat}
+                knownLng={job.lng}
                 onChange={setPlacement}
               />
               <button className="btn" type="submit">Send request</button>

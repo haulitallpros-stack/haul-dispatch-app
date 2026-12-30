@@ -5,9 +5,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { parsePlacement } from "../server/placement.js";
+import { parsePlacement, placementAfterAddressChange, samePlacementAddress } from "../server/placement.js";
 import { satelliteMapConfig } from "../server/mapTiles.js";
-import { hasPlacementPin, placementPayload } from "../client/src/placement.js";
+import { BUCKLEY_CITY_CENTER, PUBLIC_LOOKUP_MODE, clearPinIfAddressMoved, hasPlacementPin, mapOpenCenter, placementPayload, samePlacementAddress as sameClientAddress } from "../client/src/placement.js";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "haul-placement-"));
@@ -66,10 +66,37 @@ try {
   assert(threw, "placement note is limited");
   assert(hasPlacementPin(39.7, -104.9) && !hasPlacementPin(null, null), "client pin helper");
   assert(placementPayload({ placementLat: "", placementLng: "", placementNote: "gate" }).placementLat == null, "blank pin is sent as empty");
+  assert(samePlacementAddress("100 S Broadway, Denver, CO", "100 S Broadway, Denver, CO 80209"), "adding a ZIP is the same property");
+  assert(sameClientAddress("100 S Broadway Suite 4, Denver, CO", "100 S Broadway, Denver, CO"), "adding a suite is the same property");
+  assert(!samePlacementAddress("100 S Broadway, Denver, CO", "3455 Ringsby Ct, Denver, CO"), "a different street is a different property");
+  const kept = clearPinIfAddressMoved("100 S Broadway, Denver, CO", "100 S Broadway, Denver, CO 80209", { placementLat: 39.71, placementLng: -104.98, placementNote: "Left side" });
+  assert(!kept.cleared && kept.placementLat === 39.71 && kept.placementNote === "Left side", "ZIP edit keeps the pin and note");
+  const movedAddr = clearPinIfAddressMoved("100 S Broadway, Denver, CO", "3455 Ringsby Ct, Denver, CO", { placementLat: 39.71, placementLng: -104.98, placementNote: "Left side" });
+  assert(movedAddr.cleared && movedAddr.placementLat == null && movedAddr.placementNote === "Left side", "a property change clears the pin and keeps the note");
+  const savedWins = mapOpenCenter({ knownLat: 47.16, knownLng: -122.03, lookupHit: { lat: 39.7, lng: -104.9 } });
+  assert(savedWins.source === "saved" && savedWins.lat === 47.16, "a saved job location wins over a fresh lookup");
+  const fallback = mapOpenCenter({});
+  assert(fallback.source === "fallback" && fallback.lat === BUCKLEY_CITY_CENTER[0] && fallback.lng === BUCKLEY_CITY_CENTER[1], "maps fall back to Buckley, WA");
+  assert(PUBLIC_LOOKUP_MODE === "manual", "public address lookup is manual");
+  const pickerSrc = fs.readFileSync(path.join(root, "client/src/components/PlacementPicker.jsx"), "utf8");
+  assert(!/setTimeout\(/.test(pickerSrc) && /Find on map/.test(pickerSrc), "the picker does not look up an address while typing");
+  const bookingSrc = fs.readFileSync(path.join(root, "client/src/pages/BookingRequest.jsx"), "utf8");
+  assert(/customerWording/.test(bookingSrc) && /onBlur/.test(bookingSrc), "public booking uses customer wording and lookup on finish");
+  const mapSrc = fs.readFileSync(path.join(root, "client/src/components/PlacementMap.jsx"), "utf8");
+  assert(!/39\.7392/.test(mapSrc) && /BUCKLEY_CITY_CENTER/.test(mapSrc), "the map default is not Denver");
 
   const tiles = satelliteMapConfig();
   assert(/basemap.nationalmap.gov/.test(tiles.tileUrl) && /U.S. Geological Survey/.test(tiles.attribution), "default satellite source is USGS National Map imagery");
   assert(!/key=|token=|api[_-]?key/i.test(tiles.tileUrl), "default tiles need no key");
+  assert(tiles.maxNativeZoom === 16 && tiles.closeUpSource === "usgs", "close-up zooms stay on USGS");
+  assert(tiles.fallbackTileUrl.includes("openstreetmap") && /several years old/.test(tiles.imageryNote), "imagery fallback and age notice are configured");
+  assert(tiles.fallbackCenter[0] === 47.1632, "map config fallback is Buckley, WA");
+  const stale = placementAfterAddressChange(
+    { address: "100 S Broadway, Denver, CO", placement_lat: 39.71, placement_lng: -104.98 },
+    "3455 Ringsby Ct, Denver, CO",
+    { placementLat: 39.71, placementLng: -104.98, placementNote: "Left side" },
+  );
+  assert(stale.placementLat == null && stale.placementNote === "Left side", "server drops a pin that survived a property change");
 
   const admin = client();
   await admin("/api/auth/login", { method: "POST", body: { username: "admin", password: "dispatch" } });
@@ -80,7 +107,7 @@ try {
 
   const size20 = state.sizes.find((s) => s.yards === 20);
   const created = (await admin("/api/jobs", { method: "POST", body: {
-    customerName: "Sample Placement", address: "100 S Broadway, Denver, CO 80209", jobType: "dropoff", sizeId: size20.id,
+    customerName: "Sample Placement", address: "100 S Broadway, Denver, CO", jobType: "dropoff", sizeId: size20.id,
     scheduledDate: state.today, placementLat: 39.7148, placementLng: -104.9872, placementNote: "Left side of the driveway",
   } })).job;
   assert(created.placementNote === "Left side of the driveway" && created.placementLat === 39.7148, "office can save a placement pin");
@@ -90,11 +117,23 @@ try {
     ...created, placementLat: 39.7149, placementLng: -104.9871, placementNote: "Right side",
   } })).job;
   assert(moved.placementNote === "Right side" && moved.lat === addrLat && moved.lng === addrLng, "moving the placement pin does not change the address pin");
+  const zipKeep = (await admin(`/api/jobs/${created.id}`, { method: "PATCH", body: {
+    ...moved, address: "100 S Broadway, Denver, CO 80209", placementLat: moved.placementLat, placementLng: moved.placementLng, placementNote: moved.placementNote,
+  } })).job;
+  assert(zipKeep.placementLat === moved.placementLat && zipKeep.placementNote === "Right side", "adding a ZIP keeps the placement pin");
+  const movedProperty = (await admin(`/api/jobs/${created.id}`, { method: "PATCH", body: {
+    ...zipKeep, address: "3455 Ringsby Ct, Denver, CO 80216", placementLat: zipKeep.placementLat, placementLng: zipKeep.placementLng, placementNote: zipKeep.placementNote,
+  } })).job;
+  assert(movedProperty.placementLat == null && movedProperty.placementLng == null && movedProperty.placementNote === "Right side", "changing the property clears the pin and keeps the note");
+  const rePinned = (await admin(`/api/jobs/${created.id}`, { method: "PATCH", body: {
+    ...movedProperty, placementLat: 39.7718, placementLng: -104.9822, placementNote: "Alley side",
+  } })).job;
+  assert(rePinned.placementNote === "Alley side", "a new pin can be dropped after the address change");
   const wiped = (await admin(`/api/jobs/${created.id}`, { method: "PATCH", body: {
-    ...moved, placementLat: null, placementLng: null, placementNote: "",
+    ...rePinned, placementLat: null, placementLng: null, placementNote: "",
   } })).job;
   assert(wiped.placementLat == null && wiped.placementLng == null && wiped.placementNote === "", "office can clear the placement pin");
-  assert(wiped.lat === addrLat && wiped.lng === addrLng, "clearing placement leaves the address pin");
+  assert(wiped.lat === rePinned.lat && wiped.lng === rePinned.lng, "clearing placement leaves the address pin");
 
   const rejected = await admin(`/api/jobs/${created.id}`, { method: "PATCH", body: { ...wiped, placementLat: 999, placementLng: 0 }, raw: true });
   assert(rejected.status === 400, "invalid placement coordinates are rejected");
@@ -130,7 +169,8 @@ try {
   const tokenJob = (await admin("/api/state")).jobs.find((j) => j.id === "job-highlands");
   const pubJob = await (await fetch(`${base}/api/public/jobs/${tokenJob.requestToken}`)).json();
   assert(pubJob.job.customerName && pubJob.job.address, "customer link still shows the stop");
-  assert(!("customerPhone" in pubJob.job) && !("lat" in pubJob.job) && !("driverId" in pubJob.job), "public job payload stays limited");
+  assert(!("customerPhone" in pubJob.job) && !("driverId" in pubJob.job), "public job payload stays limited");
+  assert("lat" in pubJob.job && "lng" in pubJob.job, "customer link can open the map on the job's saved location");
   const asked = await fetch(`${base}/api/public/jobs/${tokenJob.requestToken}/requests`, {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ kind: "swap", note: "need a swap", placementLat: 39.7647, placementLng: -105.0108, placementNote: "Left of the garage" }),

@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import PlacementMap from "./PlacementMap.jsx";
-import { PLACEMENT_NOTE_MAX, hasPlacementPin } from "../placement.js";
+import { BUCKLEY_CITY_CENTER, PLACEMENT_NOTE_MAX, hasPlacementPin, mapOpenCenter } from "../placement.js";
 
 async function locateAddress(address, { publicLookup = false } = {}) {
   const q = String(address || "").trim();
@@ -28,58 +28,82 @@ export default function PlacementPicker({
   publicLookup = false,
   knownLat = null,
   knownLng = null,
-  fallbackCenter,
+  fallbackCenter = BUCKLEY_CITY_CENTER,
+  lookupNonce = 0,
+  customerWording = false,
+  pinClearedNotice = "",
 }) {
-  const [center, setCenter] = useState(() => (
-    hasPlacementPin(knownLat, knownLng) ? { lat: Number(knownLat), lng: Number(knownLng) } : null
-  ));
-  const [locateState, setLocateState] = useState("idle");
+  const saved = hasPlacementPin(knownLat, knownLng);
+  const [lookupHit, setLookupHit] = useState(null);
+  const [locateState, setLocateState] = useState(saved ? "saved" : "idle");
+  const looking = useRef(false);
 
   useEffect(() => {
-    let alive = true;
+    if (saved) {
+      setLookupHit(null);
+      setLocateState("saved");
+    }
+  }, [saved, knownLat, knownLng]);
+
+  async function findOnMap() {
     const q = String(address || "").trim();
-    if (hasPlacementPin(knownLat, knownLng) && !q) {
-      setCenter({ lat: Number(knownLat), lng: Number(knownLng) });
-      setLocateState("ok");
-      return undefined;
+    if (saved) {
+      setLocateState("saved");
+      return;
     }
     if (q.length < 5) {
       setLocateState(q ? "short" : "idle");
-      return undefined;
+      return;
     }
+    if (looking.current) return;
+    looking.current = true;
     setLocateState("looking");
-    const timer = setTimeout(() => {
-      locateAddress(q, { publicLookup }).then((hit) => {
-        if (!alive) return;
-        if (hit) {
-          setCenter(hit);
-          setLocateState("ok");
-        } else if (hasPlacementPin(knownLat, knownLng)) {
-          setCenter({ lat: Number(knownLat), lng: Number(knownLng) });
-          setLocateState("ok");
-        } else {
-          setCenter(null);
-          setLocateState("missing");
-        }
-      });
-    }, 450);
-    return () => { alive = false; clearTimeout(timer); };
-  }, [address, knownLat, knownLng, publicLookup]);
+    const hit = await locateAddress(q, { publicLookup });
+    looking.current = false;
+    if (hit) {
+      setLookupHit(hit);
+      setLocateState("ok");
+    } else {
+      setLookupHit(null);
+      setLocateState("missing");
+    }
+  }
 
+  useEffect(() => {
+    if (!lookupNonce || saved) return undefined;
+    findOnMap();
+    return undefined;
+  }, [lookupNonce]);
+
+  const center = mapOpenCenter({
+    knownLat: saved ? knownLat : null,
+    knownLng: saved ? knownLng : null,
+    lookupHit,
+    fallback: fallbackCenter,
+  });
   const pinned = hasPlacementPin(placementLat, placementLng);
   return (
     <div className="placement-picker">
       <div className="placement-picker-head">
         <strong>Where the can should sit</strong>
-        <span className="muted">Optional. Separate from the address pin and from Fix pin.</span>
+        <span className="muted">
+          {customerWording
+            ? "Optional. Tap the map to show where on the property the dumpster should go."
+            : "Optional. Separate from the address pin and from Fix pin."}
+        </span>
       </div>
+      {pinClearedNotice ? <p className="muted" role="status">{pinClearedNotice}</p> : null}
       {locateState === "looking" ? <p className="muted">Finding the address on the map…</p> : null}
       {locateState === "missing" ? <p className="muted" role="status">That address couldn't be located. You can still add a placement note, or pan the map and drop a pin.</p> : null}
+      {locateState === "short" ? <p className="muted">Finish the address, then find it on the map.</p> : null}
+      {!saved ? (
+        <button type="button" className="btn secondary tiny" onClick={findOnMap}>Find on map</button>
+      ) : null}
       <PlacementMap
         lat={pinned ? placementLat : null}
         lng={pinned ? placementLng : null}
-        centerLat={center?.lat}
-        centerLng={center?.lng}
+        centerLat={center.source === "fallback" ? null : center.lat}
+        centerLng={center.source === "fallback" ? null : center.lng}
         fallbackCenter={fallbackCenter}
         editable
         height={240}
